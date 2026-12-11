@@ -75,6 +75,7 @@ BASE_PACKAGE = Path(importlib.util.find_spec("sima_demo_board").submodule_search
 # The board user's ids, which a host running as root gives what the board reads and writes.
 BOARD_IDS = "id -u && id -g"
 NO_ID = 2**32 - 1  # (uid_t)-1, which chown reads as "leave as it is"; ids are below it
+ID_DIGITS = len(str(NO_ID))  # an answer longer than this is no id (and not read as a number)
 
 
 # A DevKit's NVMe drive, when it has one; the board's data (models, voices, venvs) goes there.
@@ -406,7 +407,8 @@ class Context:
         two ids (numbers below `NO_ID`) raises BoardError."""
         answer = self.remote.run(BOARD_IDS).stdout.split()
         if len(answer) != 2 or not all(
-            word.isascii() and word.isdigit() and int(word) < NO_ID for word in answer
+            word.isascii() and word.isdigit() and len(word) <= ID_DIGITS and int(word) < NO_ID
+            for word in answer
         ):
             raise BoardError(
                 f"the board {self.board.ssh_target} answered {BOARD_IDS!r} with "
@@ -482,7 +484,7 @@ class Context:
         uid, gid = self._board_ids
         in_place(self.host_state)
         if not os.path.lexists(folder):
-            folder.mkdir()
+            folder.mkdir(mode=0o755)
         owner = os.lstat(in_place(folder)).st_uid
         if owner == uid:
             return  # given by an earlier up
@@ -491,7 +493,7 @@ class Context:
                 f"the app's folder {folder} belongs to user {owner}, not to the board's user "
                 f"{uid}: ./demo.py down, then remove {folder}"
             )
-        logs.mkdir(exist_ok=True)
+        logs.mkdir(mode=0o755, exist_ok=True)
         for path in (logs, folder):  # the folder last, while it is still root's
             self.host.chown(str(in_place(path)), uid, gid)
 

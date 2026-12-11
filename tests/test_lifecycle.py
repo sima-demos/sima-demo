@@ -13,6 +13,7 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1584,7 +1585,7 @@ def test_setup_check_uses_the_settings_of_up_the_recorded_ones_and_the_explicit_
     assert "missing   seen: channel 0" in world.run(demo, "setup", "--check").out
 
 
-# --- running as root: the board user gets what the board reads and writes -------------------------
+# --- running as root: the board user gets the app's folder ----------------------------------------
 
 BOARD_IDS = "1001\n1002\n"  # the board user's `id -u` and `id -g`
 
@@ -1623,6 +1624,21 @@ def test_up_as_root_gives_nothing_once_the_app_s_folder_is_the_board_users(world
     assert world.run(demo, "up").code == 0
     assert (app_folder(world) / "logs").is_dir()
     assert world.given == [] and world.started()
+
+
+def test_up_as_root_makes_the_app_s_folder_and_its_logs_readable_by_all_whatever_the_umask(
+    world: World,
+):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    umask = os.umask(0)
+    try:
+        assert world.run(demo, "up").code == 0
+    finally:
+        os.umask(umask)
+    app = app_folder(world)
+    assert [stat.S_IMODE(path.stat().st_mode) for path in (app, app / "logs")] == [0o755] * 2
 
 
 def test_up_as_root_gives_an_app_folder_root_made_but_never_gave_and_makes_its_logs(world: World):
@@ -1763,6 +1779,7 @@ def test_up_as_root_in_copy_mode_gives_nothing(world: World):
         "4294967295\n1002\n",  # (uid_t)-1: chown's "leave as it is"
         "1001\n4294967295\n",
         "99999999999999999999999\n1002\n",  # too big for chown: OverflowError
+        "1" * 5000 + "\n1002\n",  # too long for int(): ValueError
     ],
 )
 def test_up_as_root_fails_before_the_start_when_the_board_user_s_ids_are_no_numbers(
