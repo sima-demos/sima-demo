@@ -8,6 +8,7 @@ inside the test's checkout (the remover refuses anything else).
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -56,6 +57,11 @@ with open(f"{tree}/configured.json", "w") as file:
 """
 
 
+COMPILER = """#!/bin/sh
+cat "$STUB/compiler-version" 2>/dev/null || echo "g++ 12.2"
+"""
+
+
 class Rig:
     """A checkout with a C++ source folder and a stubbed cmake on the host's PATH."""
 
@@ -68,7 +74,7 @@ class Rig:
         (source / "main.cpp").write_text("int main() { return 0; }\n")
         self.stub = root / "stub"
         self.base_environ = {
-            **stub_executables(self.stub, {"cmake": CMAKE}),
+            **stub_executables(self.stub, {"cmake": CMAKE, "aarch64-linux-gnu-g++": COMPILER}),
             "STUB": str(self.stub),
         }
         self.step = step or cmake_cross(SOURCE, TARGET)
@@ -99,7 +105,7 @@ class Rig:
 
     @property
     def tree(self) -> Path:
-        return self.checkout / ".demo" / "cmake" / TARGET
+        return self.checkout / ".demo" / "cmake" / "trees" / TARGET
 
 
 @pytest.fixture
@@ -125,7 +131,7 @@ def test_the_build_is_missing_until_the_fix_configures_and_builds_it(rig: Rig):
     assert rig.calls() == [
         f"cmake -S {rig.checkout / SOURCE} -B {rig.tree} "
         f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={rig.tree / 'bin'}",
-        f"cmake --build {rig.tree} --target {TARGET} --parallel",
+        f"cmake --build {rig.tree} --target {TARGET} --parallel {os.cpu_count() or 1}",
     ]
     assert rig.binary.read_text().endswith("built by aarch64-linux-gnu-g++ -O2\n")
     assert rig.binary.stat().st_mode & 0o111
@@ -172,6 +178,57 @@ def test_a_changed_build_environment_builds_again(rig: Rig, changed: dict[str, s
     build(rig, ctx)
     if "CXXFLAGS" in changed:
         assert rig.binary.read_text().endswith(f"{changed['CXXFLAGS']}\n")
+
+
+def test_a_changed_compiler_builds_again(rig: Rig):
+    build(rig)
+    (rig.stub / "compiler-version").write_text("g++ 13.1\n")
+    assert rig.step.check(rig.ctx) is not None
+    build(rig)
+
+
+def test_a_changed_path_builds_again(rig: Rig):
+    build(rig)
+    other = rig.base_environ["PATH"] + ":/opt/tools"
+    assert rig.step.check(rig.context({**CROSS_ENV, "PATH": other})) is not None
+
+
+def test_a_compiler_that_is_not_there_does_not_fail_the_check(rig: Rig):
+    ctx = rig.context({**CROSS_ENV, "CXX": "no-such-g++"})
+    build(rig, ctx)
+
+
+def test_the_default_compiler_is_asked_for_its_version_when_cxx_is_unset(tmp_path: Path):
+    rig = Rig(tmp_path, cmake_cross(SOURCE, TARGET, toolchain="cmake/aarch64.cmake"))
+    toolchain = rig.checkout / "cmake" / "aarch64.cmake"
+    toolchain.parent.mkdir()
+    toolchain.write_text("set(CMAKE_SYSTEM_NAME Linux)\n")
+    ctx = rig.context({})
+    build(rig, ctx)
+    (rig.stub / "compiler-version").write_text("g++ 13.1\n")
+    assert rig.step.check(ctx) is not None
+
+
+def test_the_build_is_run_with_as_many_jobs_as_the_host_has_cpus(rig: Rig, monkeypatch):
+    monkeypatch.setattr("os.cpu_count", lambda: 6)
+    rig.step.fix(rig.ctx)
+    assert rig.calls()[1].endswith("--parallel 6")
+    monkeypatch.setattr("os.cpu_count", lambda: None)
+    rig.clear_calls()
+    rig.step.fix(rig.ctx)
+    assert rig.calls()[1].endswith("--parallel 1")
+
+
+def test_a_target_named_like_another_targets_hash_file_does_not_collide(tmp_path: Path):
+    first = Rig(tmp_path, cmake_cross(SOURCE, "x"))
+    build(first)
+    other = cmake_cross(SOURCE, "x.hash")
+    other_demo = Demo("gestures", "gestures_demo", steps=[other])
+    ctx = make_context(other_demo, first.checkout, environ=first.ctx.host.environ)
+    assert other.check(ctx) is not None
+    other.fix(ctx)
+    assert other.check(ctx) is None
+    assert first.step.check(first.ctx) is None
 
 
 def test_an_unrelated_variable_does_not_build_again(rig: Rig):
@@ -266,6 +323,8 @@ def test_setup_lists_the_build_under_its_target(rig: Rig):
         ((SOURCE, TARGET), {"build_dir": "../build"}),
         ((SOURCE, TARGET), {"build_dir": f"{SOURCE}/build"}),
         ((SOURCE, TARGET), {"build_dir": SOURCE}),
+        ((SOURCE, TARGET), {"build_dir": ".demo/build"}),
+        ((SOURCE, TARGET), {"build_dir": ".demo"}),
         ((SOURCE, TARGET), {"toolchain": "/opt/toolchain.cmake"}),
     ],
 )

@@ -3,7 +3,7 @@
 The build runs where `./demo.py` runs, in the Neat SDK container, whose login shell (`bash -l`)
 sets the cross compiler and its flags (`CXX`, `CXXFLAGS`, `LDFLAGS`, `SYSROOT`, pkg-config's
 variables); CMake takes them from the environment, or from a toolchain file the demo names. The
-build tree is the checkout's `.demo/cmake/<target>`, made afresh for every build, so a changed
+build tree is the checkout's `.demo/cmake/trees/<target>`, made afresh for every build, so a changed
 environment always reaches the compiler; the program is then put into the checkout's
 `<build_dir>/<target>`, where the board runs it (straight from the checkout, or from its copy).
 """
@@ -13,21 +13,26 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import shutil
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+from sima_demo.context import HOST_STATE
 from sima_demo.steps import Problem, StepFailed
 from sima_demo.steps._files import checkout_file, hash_files, read_value, write_value
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
 
-CMAKE = "cmake"  # in the checkout's .demo: the build trees and the hashes of their inputs
+CMAKE = "cmake"  # in the checkout's .demo: the hashes of the builds' inputs and their trees
+TREES = "trees"  # in CMAKE: one build tree per target, apart from the hash files
+DEFAULT_COMPILER = "aarch64-linux-gnu-g++"  # what the SDK's login shell sets as $CXX
 TARGET = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*")  # a CMake target that is a file name
 # What the SDK's login shell sets for a cross build and CMake (or pkg-config under it) reads: a
-# change to any of them means building again.
+# change to any of them means building again. (PATH is hashed too, as is the compiler's version.)
 BUILD_ENV = (
+    "PATH",
     "CC",
     "CXX",
     "CFLAGS",
@@ -56,12 +61,17 @@ class _CMakeCross:
                 f"the build folder {build_dir!r} is inside the source folder {source!r}, whose "
                 "every file the build depends on"
             )
+        if PurePosixPath(self.build_dir).parts[:1] == (HOST_STATE,):
+            raise ValueError(
+                f"the build folder {build_dir!r} is inside {HOST_STATE}, which the library "
+                "empties and which a copy of the checkout leaves out"
+            )
         self.toolchain = None if toolchain is None else checkout_file(toolchain, "toolchain file")
         self.target = target
         self.name = target
 
     def _tree(self, ctx: Context) -> Path:
-        return ctx.host_state / CMAKE / self.target
+        return ctx.host_state / CMAKE / TREES / self.target
 
     def _hash_file(self, ctx: Context) -> Path:
         return ctx.host_state / CMAKE / f"{self.target}.hash"
@@ -77,15 +87,24 @@ class _CMakeCross:
                 return f"{path} is missing: check out the whole repository"
         return None
 
+    def _compiler_version(self, ctx: Context) -> str:
+        """What the compiler (`$CXX`, else the SDK's default) says to `--version`; empty when it
+        does not run, which the fix reports as no cross compiler or a failed build."""
+        compiler = shlex.split(ctx.host.environ.get("CXX") or DEFAULT_COMPILER)
+        result = ctx.host.runner([*compiler, "--version"], env=ctx.host.environ)
+        return result.stdout if result.returncode == 0 else ""
+
     def _inputs_hash(self, ctx: Context) -> str:
-        """What the program depends on: the source folder's files, the toolchain file and the
-        build environment."""
+        """What the program depends on: the source folder's files, the toolchain file, the build
+        environment and the compiler's version. Not covered: the sysroot's contents (a changed
+        `SYSROOT` path is)."""
         files = list((ctx.checkout / self.source).rglob("*"))
         if self.toolchain:
             files.append(ctx.checkout / self.toolchain)
         digest = hashlib.sha256(hash_files(ctx.checkout, files).encode())
         for name in BUILD_ENV:
             digest.update(f"{name}={ctx.host.environ.get(name, '')}\0".encode())
+        digest.update(f"compiler={self._compiler_version(ctx)}\0".encode())
         return digest.hexdigest()
 
     def check(self, ctx: Context) -> Problem | None:
@@ -121,7 +140,8 @@ class _CMakeCross:
             configure.append(f"-DCMAKE_TOOLCHAIN_FILE={ctx.checkout / self.toolchain}")
         configure.append(f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={tree / 'bin'}")
         ctx.run_logged(configure)
-        ctx.run_logged(["cmake", "--build", str(tree), "--target", self.target, "--parallel"])
+        build = ["cmake", "--build", str(tree), "--target", self.target]
+        ctx.run_logged([*build, "--parallel", str(os.cpu_count() or 1)])
         built = tree / "bin" / self.target
         if not built.is_file():
             raise StepFailed(
