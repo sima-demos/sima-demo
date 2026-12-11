@@ -5,7 +5,13 @@ from pathlib import Path
 import pytest
 
 from sima_demo import Demo, StepFailed
-from sima_demo.testing import BOARD_ADDRESS, FakeBoard, make_context, stub_executables
+from sima_demo.testing import (
+    BOARD_ADDRESS,
+    CheckoutRemover,
+    FakeBoard,
+    make_context,
+    stub_executables,
+)
 
 FETCH_CATS = """#!/bin/sh
 echo "$@" >> "$HOME/fetch-cats.calls"
@@ -66,3 +72,51 @@ def test_the_whole_demo_runs_its_setup_on_the_fake_board(tmp_path):
     assert "missing   cats: the cats are missing [README.md, Requirements: Cats]" in (
         ctx.host.stdout.getvalue()
     )
+
+
+def test_host_time_moves_only_when_the_code_sleeps(tmp_path):
+    ctx = make(tmp_path)
+    before = ctx.host.clock()
+    assert ctx.host.clock() == before
+    ctx.host.sleep(5)
+    assert ctx.host.clock() == before + 5
+
+
+@pytest.mark.parametrize(
+    "inside", ["..", "../elsewhere", ".demo/../../elsewhere", "", ".", ".demo/.."]
+)
+def test_the_test_remover_refuses_paths_that_leave_the_checkout(tmp_path, inside):
+    remover = CheckoutRemover(tmp_path / "checkout")
+    with pytest.raises(AssertionError, match="a test deletes only inside its checkout"):
+        remover.check(f"{tmp_path / 'checkout'}/{inside}")
+    assert remover.removed == []
+
+
+def test_the_test_remover_refuses_a_path_through_a_symlink_out_of_the_checkout(tmp_path):
+    (tmp_path / "checkout").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "checkout" / "link").symlink_to(tmp_path / "elsewhere")
+    remover = CheckoutRemover(tmp_path / "checkout")
+    with pytest.raises(AssertionError, match="a test deletes only inside its checkout"):
+        remover.check(str(tmp_path / "checkout" / "link" / "file"))
+    assert remover.check(str(tmp_path / "checkout" / "link")) == str(
+        tmp_path / "checkout" / "link"
+    )  # the link itself is inside: deleting it leaves its target alone
+    assert remover.check(str(tmp_path / "checkout" / ".demo" / "x")) == str(
+        tmp_path / "checkout" / ".demo" / "x"
+    )
+
+
+def test_up_and_down_of_an_app_that_never_answers_end_after_their_timeouts(tmp_path):
+    fake = FakeBoard()
+    fake.on("grep -lzx DEMO_INSTANCE=", stdout="4242\n")  # the app runs and ignores TERM
+    ctx = make(tmp_path, fake)
+    board = ["--board", f"sima@{BOARD_ADDRESS}"]
+
+    assert ctx.demo.run(["up", *board], host=ctx.host) == 1
+    assert ctx.demo.run(["down"], host=ctx.host) == 1
+
+    errors = ctx.host.stderr.getvalue()
+    assert f"the demo gave no result in {ctx.demo.up_timeout_s} s" in errors
+    assert "could not make sure the app stopped (processes 4242" in errors
+    assert ctx.host.clock.slept >= ctx.demo.up_timeout_s + ctx.demo.stop_timeout_s

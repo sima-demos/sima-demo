@@ -25,6 +25,7 @@ from sima_demo.context import BASE_PACKAGE
 from sima_demo.remote import COPY_EXCLUDES, CommandFailed, Completed, copy_fingerprint
 from sima_demo.safety import UnsafeDelete, board_delete_command
 from sima_demo.state import load_up
+from sima_demo.testing import Clock
 
 BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
 OTHER_IP = "192.0.2.99"
@@ -40,21 +41,6 @@ export CONTAINER_HOST_IP={HOST_IP}
 export DEVKIT_SYNC_DEVKIT_USER=sima
 export DEVKIT_SYNC_DEVKIT_PORT=22
 """
-
-
-class Clock:
-    """Time that passes only when the code sleeps."""
-
-    def __init__(self):
-        self.now = 1000.0
-        self.slept = 0.0
-
-    def __call__(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.now += seconds
-        self.slept += seconds
 
 
 @dataclass

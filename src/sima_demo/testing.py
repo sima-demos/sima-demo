@@ -5,6 +5,8 @@
   on a PATH of their own.
 - `HostTools`: the host's runner for a test: ssh, rsync and bash go to the `FakeBoard`, every
   other tool runs its stub.
+- `Clock`: host time that moves only when the code sleeps.
+- `CheckoutRemover`: the host's remover for a test, which deletes only inside the checkout.
 - `make_context`: a `Context` for a demo in a temporary checkout, wired to these.
 
 ```python
@@ -34,6 +36,8 @@ __all__ = [
     "BOARD_ADDRESS",
     "UNREACHABLE",
     "Call",
+    "CheckoutRemover",
+    "Clock",
     "FakeBoard",
     "HostTools",
     "make_context",
@@ -156,6 +160,53 @@ class HostTools:
         return run_process(argv, input=input, cwd=cwd, env=self.environ if env is None else env)
 
 
+class Clock:
+    """Host time that passes only when the code sleeps: `clock` for `Host.clock`, `sleep` for
+    `Host.sleep`. A wait with a timeout ends after its timeout without taking real time."""
+
+    def __init__(self, now: float = 1000.0):
+        self.now = now
+        self.slept = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.slept += seconds
+
+
+@dataclass
+class CheckoutRemover:
+    """The host's remover for a test: deletes a path only strictly inside `checkout` (`check`)
+    and records each path it deleted in `removed`."""
+
+    checkout: Path
+    removed: list[str] = field(default_factory=list)
+
+    def check(self, path: str) -> str:
+        """`path`, when it is strictly inside the checkout: absolute, without `..`, and inside
+        once the folders above it are resolved (a symlink in them may lead out; the last part
+        may be a symlink, which a delete removes without following)."""
+        refused = f"a test deletes only inside its checkout ({self.checkout}), not {path!r}"
+        assert isinstance(path, str) and os.path.isabs(path), refused
+        assert ".." not in path.split("/"), refused
+        normalised = os.path.normpath(path)
+        parent, name = os.path.split(normalised)
+        resolved = Path(os.path.realpath(parent)) / name
+        root = Path(os.path.realpath(self.checkout))
+        assert name and resolved != root and resolved.is_relative_to(root), refused
+        return path
+
+    def __call__(self, path: str) -> None:
+        self.check(path)
+        self.removed.append(path)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+
+
 def stub_executables(folder: Path, scripts: Mapping[str, str]) -> dict[str, str]:
     """Write each script (name to full text, shebang included) as an executable into
     `folder/bin`; returns an environment (`PATH` with only that folder and the system's, `HOME`
@@ -181,21 +232,15 @@ def make_context(
     """A `Context` for `demo` in the folder `checkout` (made when missing) and a board played by
     `fake` (a new FakeBoard by default).
 
-    Host time stands still and `sleep` returns at once; deletes happen only inside `checkout`.
-    Output goes to `ctx.host.stdout` and `.stderr` (StringIO); `ctx.host.runner.calls` lists the
-    host tools run. The board's answers are `fake`'s rules (`fake.on(...)`).
+    Host time moves only when the code sleeps (`Clock`), so a wait ends after its timeout at
+    once; deletes happen only inside `checkout` (`ctx.host.remover.removed` lists them). Output
+    goes to `ctx.host.stdout` and `.stderr` (StringIO); `ctx.host.runner.calls` lists the host
+    tools run. The board's answers are `fake`'s rules (`fake.on(...)`).
     """
     checkout.mkdir(parents=True, exist_ok=True)
     fake = fake if fake is not None else FakeBoard()
     environ = {"PATH": "/usr/bin:/bin", "HOME": str(checkout)} if environ is None else environ
-
-    def remove(path: str) -> None:
-        inside = Path(path).is_relative_to(checkout) and Path(path) != checkout
-        assert inside, f"a test deletes only inside its checkout, not {path}"
-        if os.path.isdir(path) and not os.path.islink(path):
-            shutil.rmtree(path)
-        else:
-            os.unlink(path)
+    clock = Clock()
 
     def no_fetch(url: str) -> str:
         raise OSError(f"no answer for {url} (give make_context a fetch)")
@@ -204,9 +249,9 @@ def make_context(
         environ=environ,
         runner=HostTools(fake, environ),
         fetch=fetch or no_fetch,
-        clock=lambda: 0.0,
-        sleep=lambda seconds: None,
-        remover=remove,
+        clock=clock,
+        sleep=clock.sleep,
+        remover=CheckoutRemover(checkout),
         checkout=checkout,
         stdout=io.StringIO(),
         stderr=io.StringIO(),

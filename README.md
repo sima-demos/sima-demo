@@ -211,8 +211,9 @@ def test_cats_fix(tmp_path):
 ```
 
 `demo.run(["setup", "--check", "--board", "sima@192.0.2.10"], host=ctx.host)` runs a whole verb
-against the fake; its output is in `ctx.host.stdout`. Deletes in such a context happen only inside
-the checkout.
+against the fake; its output is in `ctx.host.stdout`. Host time in such a context moves only when the
+code sleeps, so `up` and `down` reach their timeouts at once; deletes happen only inside the
+checkout, and `ctx.host.remover.removed` lists them.
 
 ## Access while the repository is private
 

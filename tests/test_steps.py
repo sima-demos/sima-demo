@@ -17,7 +17,7 @@ import platform
 import shutil
 import tarfile
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -30,6 +30,7 @@ from sima_demo.steps.board import checkout, neat, pairing
 from sima_demo.steps.insight import INSIGHT_URL, insight, source
 from sima_demo.steps.models import model_browser, release_models
 from sima_demo.steps.page import node, page
+from sima_demo.testing import make_context, stub_executables
 
 BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
 BOARD_FOLDER = "/home/sima/sima-demo/demo-template"
@@ -148,11 +149,11 @@ class Rig:
     insight_up: bool = True
     channels: int = 48
     slots: list[dict] = field(default_factory=lambda: [{"n": 1, "state": "live"}])
-    removed: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         self.checkout = self.root / "workspace" / "demo-template"
         (self.checkout / "board" / "tracker_demo").mkdir(parents=True)
+        (self.checkout / "board" / "tracker_demo" / "__main__.py").write_text("# the app\n")
         ui = self.checkout / "ui"
         (ui / "src").mkdir(parents=True)
         (ui / "vendor").mkdir()
@@ -161,21 +162,34 @@ class Rig:
         (ui / "vendor" / "kit.tgz").write_text("kit")
         (ui / "src" / "main.ts").write_text("// page")
         self.stub = self.root / "stub"
-        (self.stub / "bin").mkdir(parents=True)
-        for name, body in STUBS.items():
-            (self.stub / "bin" / name).write_text(body)
-            (self.stub / "bin" / name).chmod(0o755)
-        self.set("node-version", "24.15.0")
         self.home = self.root / "home"
         self.home.mkdir()
         self.environ = {
-            "PATH": f"{self.stub / 'bin'}:/usr/bin:/bin",
+            **stub_executables(self.stub, STUBS),
             "HOME": str(self.home),
             "STUB": str(self.stub),
             "STUB_TOKEN": TOKEN,
         }
-        self.tools = HostTools(self.fake, self.environ)
+        self.set("node-version", "24.15.0")
+        self._base = make_context(
+            make_demo(),
+            self.checkout,
+            board=Board(host=BOARD_IP),
+            fake=self.fake,
+            environ=self.environ,
+            fetch=self.fetch,
+        )
         self.fake.on("import pyneat", stdout="0.6.2\n")
+
+    @property
+    def tools(self) -> HostTools:
+        """The host's tools, shared by every context and run of this rig."""
+        return self._base.host.runner
+
+    @property
+    def removed(self) -> list[str]:
+        """Every host delete, in order (only inside the checkout)."""
+        return self._base.host.remover.removed
 
     # --- the stubs' state ---
 
@@ -209,27 +223,9 @@ class Rig:
             return json.dumps({"slots": self.slots})
         raise OSError("nothing answers")
 
-    def remove(self, path: str) -> None:
-        """Deletes only inside the test's temporary folder; records every delete."""
-        assert Path(path).is_relative_to(self.root) and Path(path) != self.root, path
-        self.removed.append(path)
-        if os.path.isdir(path) and not os.path.islink(path):
-            shutil.rmtree(path)
-        else:
-            os.unlink(path)
-
     def host(self) -> Host:
-        return Host(
-            environ=self.environ,
-            runner=self.tools,
-            fetch=self.fetch,
-            clock=lambda: 0.0,
-            sleep=lambda seconds: None,
-            remover=self.remove,
-            checkout=self.checkout,
-            stdout=io.StringIO(),
-            stderr=io.StringIO(),
-        )
+        """The rig's host with output of its own."""
+        return replace(self._base.host, stdout=io.StringIO(), stderr=io.StringIO())
 
     def ctx(self, demo: Demo | None = None) -> Context:
         return Context(demo or make_demo(), self.host(), Board(host=BOARD_IP), {})
