@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, Protocol, TextIO
 
 from sima_demo.boards import Board, BoardError, check_board
 from sima_demo.remote import Remote
@@ -76,12 +76,19 @@ def check_instance(instance: str) -> str:
     return instance
 
 
+def open_own(path: Path, flags: int) -> TextIO:
+    """Open the library's own file `path` in the checkout's `.demo` for writing, created when
+    missing, with `flags` (os.O_APPEND, os.O_TRUNC or 0), never through a symlink: an earlier
+    version gave `.demo` to the board user, who could have put one there."""
+    return open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | flags, 0o644), "w")
+
+
 def save_up(path: Path, record: UpRecord) -> None:
     """Write `record` to `path` atomically: a reader sees the old record or the new, never half."""
     check_instance(record.instance)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    with open(temporary, "w") as file:
+    with open_own(temporary, os.O_TRUNC) as file:
         file.write(json.dumps(asdict(record), indent=2) + "\n")
         file.flush()
         os.fsync(file.fileno())
@@ -204,7 +211,7 @@ def checkout_lock(state_dir: Path) -> Iterator[None]:
     """Hold `<state_dir>/lock` (flock, not waiting) for the block: one up, down or setup at a
     time in a checkout, since two would start two apps or lose one's record."""
     state_dir.mkdir(parents=True, exist_ok=True)
-    with open(state_dir / "lock", "w") as lock:
+    with open_own(state_dir / "lock", 0) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

@@ -47,7 +47,16 @@ from sima_demo.safety import (
     check_delete_path,
     guarded_delete,
 )
-from sima_demo.state import Failing, Fetch, Health, StateError, UpRecord, health, urlopen_fetch
+from sima_demo.state import (
+    Failing,
+    Fetch,
+    Health,
+    StateError,
+    UpRecord,
+    health,
+    open_own,
+    urlopen_fetch,
+)
 from sima_demo.steps import StepFailed
 
 if TYPE_CHECKING:
@@ -149,6 +158,35 @@ class Host:
 
     def warn(self, text: str) -> None:
         print(text, file=self.err, flush=True)
+
+
+def take_back_demo_folder(host: Host) -> None:
+    """Run as root: the checkout's `.demo` and `.demo/logs` are root's again when someone else
+    than root and the checkout's owner owns them (sima-demo v0.2.4 gave them to the board user
+    in nfs mode), so the board user can no longer plant a symlink where root writes. Each must be
+    a folder of its own (no symlink); else StateError. As any other user nothing happens."""
+    if host.euid() != 0:
+        return
+    state = host.checkout / HOST_STATE
+    owners = (0, os.stat(host.checkout).st_uid)
+    for path in (state, state / "logs"):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise StateError(
+                f"{path} is no folder of its own (a symlink, or a file): remove it, then run "
+                "./demo.py again"
+            )
+        if info.st_uid not in owners:
+            host.chown(str(path), 0, 0)
+            host.warn(
+                f"the checkout's {path.relative_to(host.checkout)} belonged to user "
+                f"{info.st_uid} (sima-demo v0.2.4 gave it to the board's user): it is root's "
+                "again; remove .demo after ./demo.py down if the board's user may have put "
+                "something in it"
+            )
 
 
 @dataclass(frozen=True)
@@ -338,7 +376,7 @@ class Context:
         """Append `text` as a line to setup.log."""
         log = self.log_path("setup")
         log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("a") as file:
+        with open_own(log, os.O_APPEND) as file:
             file.write(text.rstrip("\n") + "\n")
 
     def run_logged(

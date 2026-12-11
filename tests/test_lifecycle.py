@@ -1903,3 +1903,94 @@ def test_a_python_that_raises_is_a_problem_of_the_step_that_needs_it_in_setup(wo
     result = world.run(demo, "setup", "--check")
     assert result.code == 1
     assert "venv could not be checked: the demo's python: KeyError: 'channel'" in result.out
+
+
+# --- a checkout whose .demo v0.2.4 gave to the board user -----------------------------------------
+
+
+def owned_by(monkeypatch, owners: dict[Path, int]) -> None:
+    """os.lstat reports `owners`' user id for those paths (a test cannot chown); nothing else
+    changes."""
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        result = real(path, *args, **kwargs)
+        uid = owners.get(Path(os.fspath(path)))
+        if uid is None:
+            return result
+        fields = list(result)
+        fields[4] = uid  # st_uid
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+@pytest.mark.parametrize("verb", ["setup", "up", "down"])
+def test_root_takes_back_a_demo_folder_and_logs_that_the_board_user_owns(
+    world: World, monkeypatch, verb: str
+):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    state = world.checkout / ".demo"
+    owned_by(monkeypatch, {state: 1001, state / "logs": 1001})
+    result = world.run(demo, verb)
+    assert result.code == 0, result.err
+    assert world.given[:2] == [(str(state), 0, 0, 0), (str(state / "logs"), 0, 0, 0)]
+    assert "the checkout's .demo belonged to user 1001" in result.err
+
+
+def test_root_leaves_a_demo_folder_of_the_checkouts_owner_or_of_root_as_it_is(
+    world: World, monkeypatch
+):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    assert world.run(demo, "setup").code == 0  # .demo is the checkout owner's, as tests run
+    state = world.checkout / ".demo"
+    owned_by(monkeypatch, {state: 0, state / "logs": 0})
+    assert world.run(demo, "setup").code == 0
+    assert world.given == []
+
+
+def test_another_user_takes_nothing_back(world: World, monkeypatch):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    state = world.checkout / ".demo"
+    owned_by(monkeypatch, {state: 1001, state / "logs": 1001})
+    assert world.run(demo, "setup").code == 0
+    assert world.given == []
+
+
+@pytest.mark.parametrize("which", ["demo folder", "logs"])
+def test_root_refuses_a_demo_folder_or_logs_that_is_a_symlink(world: World, which: str):
+    demo, _ = make_demo(world)
+    outside = world.root / "outside"
+    outside.mkdir()
+    if which == "demo folder":
+        (world.checkout / ".demo").symlink_to(outside)
+    else:
+        (world.checkout / ".demo").mkdir()
+        (world.checkout / ".demo" / "logs").symlink_to(outside)
+    as_root(world)
+    result = world.run(demo, "setup")
+    assert result.code == 1 and "is no folder of its own" in result.err
+    assert world.given == [] and list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["lock", "logs/setup.log", "up.json.tmp"])
+def test_the_librarys_own_files_in_the_demo_folder_are_never_written_through_a_symlink(
+    world: World, name: str
+):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    target = world.root / "outside" / "file"
+    target.parent.mkdir()
+    target.write_text("root's file\n")
+    planted = world.checkout / ".demo" / name
+    planted.unlink(missing_ok=True)
+    planted.symlink_to(target)
+    result = world.run(demo, "up")
+    assert result.code == 1 and "symbolic links" in result.err
+    assert target.read_text() == "root's file\n"
+    assert world.started() == []

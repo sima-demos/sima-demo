@@ -131,8 +131,8 @@ and `lib` (the board-side base). A change in the checkout is copied again by the
 interrupted copy is copied in full again.
 
 Everything the library deletes goes through `sima_demo.safety`, which refuses anything not strictly
-inside `<checkout>/.demo` on the host (and refuses the app's folder, `.demo/app`) or the demo's board
-folder on the board.
+inside `<checkout>/.demo` on the host (and refuses the app's folder, `.demo/app`) or the demo's
+board folder on the board.
 
 ### Running as root in the SDK container
 
@@ -152,6 +152,11 @@ downloads and tools. That is the boundary: after giving the app's folder away, t
 writes and deletes nothing in it (its guarded deletes refuse it), and `./demo.py logs app` reads the
 log there without following a symlink. As any other user, or in copy mode (the board then owns its
 copy on the board), nothing is given and nothing checked.
+
+sima-demo v0.2.4 gave the whole `.demo` and `.demo/logs` to the board's user. As root, `setup`,
+`up` and `down` take them back first (when someone else than root and the checkout's owner owns
+them) and say so; the library opens its own files there without following a symlink. If the
+board's user may have put something into `.demo` meanwhile, remove it after `./demo.py down`.
 
 A demo whose own steps make files the app reads in the checkout calls
 `ctx.give_to_board(path, ...)` for them, e.g. for its key and certificate:

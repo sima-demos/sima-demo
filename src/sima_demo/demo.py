@@ -17,6 +17,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
@@ -28,7 +29,14 @@ from sima_demo.boards import (
     resolve_board,
 )
 from sima_demo.cli import USAGE, Args, UsageError, parse
-from sima_demo.context import HOST_STATE, Context, Host, Layout, demo_code
+from sima_demo.context import (
+    HOST_STATE,
+    Context,
+    Host,
+    Layout,
+    demo_code,
+    take_back_demo_folder,
+)
 from sima_demo.remote import (
     COPY_EXCLUDES,
     DEMO_NAME,
@@ -305,6 +313,11 @@ class _Session:
             self.demo, self.host, record.board, settings, layout=Layout.of_record(record)
         )
 
+    def _lock(self) -> AbstractContextManager[None]:
+        """The checkout's lock, in a `.demo` that is root's again when root runs this."""
+        take_back_demo_folder(self.host)
+        return checkout_lock(self.state)
+
     def _forget(self) -> None:
         forget_up(self.up_file, self.last_up_file)
 
@@ -319,7 +332,7 @@ class _Session:
                 return 1
             self.host.say("ready")
             return 0
-        with checkout_lock(self.state):
+        with self._lock():
             ctx = self._context(board, self._settings_over(load_up(self.up_file)))
             if self._run_setup(ctx, fix=True):
                 raise Failed("setup is not complete: fix what is listed above, then run it again")
@@ -385,7 +398,7 @@ class _Session:
 
     def up(self) -> int:
         board = self._board()
-        with checkout_lock(self.state):
+        with self._lock():
             record = load_up(self.up_file)
             if record is not None and not same_board(record.board, board):
                 raise Failed(f"the demo is up on {describe(record.board)}: ./demo.py down first")
@@ -574,7 +587,7 @@ class _Session:
     # --- down --------------------------------------------------------------------------------
 
     def down(self) -> int:
-        with checkout_lock(self.state):
+        with self._lock():
             record = load_up(self.up_file)
             if record is None:
                 self.host.say("nothing is up")
