@@ -5,11 +5,18 @@ import shlex
 
 import pytest
 
-from sima_demo.safety import UnsafeDelete, board_delete_command, check_delete_path, guarded_delete
+from sima_demo.safety import (
+    UnsafeDelete,
+    board_delete_command,
+    check_delete_path,
+    check_delete_root,
+    guarded_delete,
+)
 
 HOME = "/nonexistent-sima-demo-test/home/ann"
 ROOT = "/nonexistent-sima-demo-test/checkout/.demo"
-BOARD_ROOT = "/nonexistent-sima-demo-test/home/sima/sima-demo/hand-pose"
+BOARD_HOME = "/home/sima"
+BOARD_ROOT = "/home/sima/sima-demo/hand-pose"
 
 
 class Recorder:
@@ -118,10 +125,12 @@ def test_root_is_compared_normalised():
     assert check_delete_path(ROOT + "/a", ROOT + "//./", home=HOME) == ROOT + "/a"
 
 
-def test_board_root_inside_the_board_home_is_accepted():
-    board_home = "/nonexistent-sima-demo-test/home/sima"
-    path = BOARD_ROOT + "/app"
-    assert check_delete_path(path, BOARD_ROOT, home=board_home) == path
+def test_check_delete_root():
+    assert check_delete_root("/data//demos/", homes=()) == "/data/demos"
+    assert check_delete_root(BOARD_ROOT, homes=[BOARD_HOME]) == BOARD_ROOT
+    for root in REFUSED_ROOTS:
+        with pytest.raises(UnsafeDelete):
+            check_delete_root(root, homes=[HOME])
 
 
 def test_the_message_names_the_path_and_the_reason():
@@ -210,32 +219,52 @@ def test_a_real_folder_inside_the_tree_is_accepted(tree, tmp_path):
 
 # The board-side command: tested as a string, never run.
 
+BOARD_PATH = BOARD_ROOT + "/app"
 
-def test_board_delete_command_checks_on_the_board_before_rm():
-    path = BOARD_ROOT + "/app"
-    command = board_delete_command(path, BOARD_ROOT)
-    assert command.startswith(f"if [ -L {path} ]; then ")
-    assert f"elif [ ! -e {path} ]; then true; " in command
-    assert f'elif [ "$(cd -P {BOARD_ROOT} && pwd -P)" != {BOARD_ROOT} ]; then ' in command
-    assert f'case "$HOME/" in {path}/*) ' in command
-    assert command.endswith(f"*) rm -rf -- {path};; esac; fi")
+
+def test_board_delete_command_is_exactly_this():
+    p, d = BOARD_PATH, BOARD_ROOT
+
+    def refuse(reason):
+        message = shlex.quote(f"sima-demo: refusing to delete {p} on the board: {reason}")
+        return f"printf '%s\\n' {message} >&2; false"
+
+    assert board_delete_command(p, d, home=BOARD_HOME) == (
+        f"if [ ! -e {p} ] && [ ! -L {p} ]; then true; "
+        f'elif [ ! -L {p} ] && [ "$(cd -P {d} 2>/dev/null && pwd -P)" = {d} ] '
+        f'&& [ -n "$HOME" ]; then '
+        f'case "$HOME/" in {p}/*) {refuse("it is or contains $HOME")};; '
+        f'*) case "$(cd -P "$HOME" 2>/dev/null && pwd -P)/" in '
+        f"{p}/*) {refuse('it is or contains $HOME')};; "
+        f"/?*/) rm -rf -- {p};; "
+        f"*) {refuse('$HOME does not resolve to a folder below /')};; esac;; esac; "
+        f"else {refuse('it or a folder above it is a symlink, or $HOME is not set')}; fi"
+    )
+
+
+def test_board_delete_command_reaches_rm_only_after_every_check_succeeded():
+    command = board_delete_command(BOARD_PATH, BOARD_ROOT, home=BOARD_HOME)
     assert command.count("rm ") == 1
-    assert command.index("[ -L ") < command.index("cd -P") < command.index("rm -rf")
-
-
-def test_board_delete_command_refusals_print_a_reason_and_fail():
-    command = board_delete_command(BOARD_ROOT + "/app", BOARD_ROOT)
-    assert command.count("; false") == 3
-    assert "it is a symlink" in command
-    assert "a folder above it is a symlink" in command
-    assert "it is or contains $HOME" in command
+    before_rm = command[: command.index("rm -rf")]
+    # rm sits in the branch of the one positive `elif ... && ...; then`, never after an `else`:
+    # a test that errors (exit status 2) makes its condition false and leads to a refusal.
+    assert "else" not in before_rm.replace("elif", "")
+    checks = before_rm[before_rm.index("elif ") : before_rm.index("; then case")]
+    assert checks.count("&&") == 3  # two join the three tests, one is inside $(cd ... && pwd)
+    assert f"[ ! -L {BOARD_PATH} ]" in checks
+    assert f'"$(cd -P {BOARD_ROOT} 2>/dev/null && pwd -P)" = {BOARD_ROOT}' in checks
+    assert '[ -n "$HOME" ]' in checks
+    # $HOME, given and resolved, is compared before rm; an unresolvable one is refused.
+    assert before_rm.index('case "$HOME/" in') < before_rm.index('"$(cd -P "$HOME"')
+    assert command.index("rm -rf") < command.index("$HOME does not resolve")
+    assert command.count("; false") == 4
 
 
 def test_board_delete_command_quotes_every_path():
     path = BOARD_ROOT + "/it's a $(dir)"
-    command = board_delete_command(path, BOARD_ROOT)
+    command = board_delete_command(path, BOARD_ROOT, home=BOARD_HOME)
     quoted = shlex.quote(path)
-    assert f"[ -L {quoted} ]" in command
+    assert f"[ ! -L {quoted} ]" in command
     assert f"rm -rf -- {quoted};;" in command
     assert f'case "$HOME/" in {quoted}/*)' in command
     assert "rm -rf -- " + path not in command
@@ -243,19 +272,42 @@ def test_board_delete_command_quotes_every_path():
     assert tokens[tokens.index("-L") + 1] == path
 
 
+def test_board_delete_command_normalises_the_path():
+    command = board_delete_command(BOARD_ROOT + "//app/./", BOARD_ROOT + "/", home=BOARD_HOME)
+    assert command == board_delete_command(BOARD_PATH, BOARD_ROOT, home=BOARD_HOME)
+
+
 @pytest.mark.parametrize(
-    "path",
+    ("path", "root", "home"),
     [
-        BOARD_ROOT,
-        BOARD_ROOT + "/",
-        BOARD_ROOT + "//app",
-        BOARD_ROOT + "/app/",
-        BOARD_ROOT + "/../app",
-        "/elsewhere/app",
-        "app",
-        "",
+        ("/usr", "/", BOARD_HOME),
+        ("/etc/x", "/etc", BOARD_HOME),
+        ("/home/sima/x", "/home/sima", BOARD_HOME),  # the board home as root
+        ("/home/sima/x", "/home/sima/", BOARD_HOME),
+        ("/home/sima/sima-demo/x", "/home", BOARD_HOME),
+        ("/data/users/sima/x", "/data/users", "/data/users/sima"),  # a root above the home
+        (BOARD_ROOT, BOARD_ROOT, BOARD_HOME),
+        (BOARD_ROOT + "/", BOARD_ROOT, BOARD_HOME),
+        (BOARD_ROOT + "/../app", BOARD_ROOT, BOARD_HOME),
+        ("/elsewhere/app", BOARD_ROOT, BOARD_HOME),
+        ("app", BOARD_ROOT, BOARD_HOME),
+        ("", BOARD_ROOT, BOARD_HOME),
+        (BOARD_PATH, BOARD_ROOT, ""),
+        (BOARD_PATH, BOARD_ROOT, "~"),
     ],
 )
-def test_board_delete_command_takes_only_a_checked_path(path):
+def test_board_delete_command_refuses(path, root, home):
+    with pytest.raises(UnsafeDelete, match="refusing to delete"):
+        board_delete_command(path, root, home=home)
+
+
+@pytest.mark.parametrize("path", REFUSED_PATHS)
+def test_board_delete_command_refuses_what_check_delete_path_refuses(path):
     with pytest.raises(UnsafeDelete):
-        board_delete_command(path, BOARD_ROOT)
+        board_delete_command(path, ROOT, home=HOME)
+
+
+@pytest.mark.parametrize("root", REFUSED_ROOTS)
+def test_board_delete_command_refuses_the_roots_check_delete_path_refuses(root):
+    with pytest.raises(UnsafeDelete):
+        board_delete_command(f"{root}/a/b", root, home=HOME)
