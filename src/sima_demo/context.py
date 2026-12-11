@@ -386,19 +386,20 @@ class Context:
         return int(answer[0]), int(answer[1])
 
     def give_to_board(self, *paths: Path | str) -> None:
-        """Give files and folders in the checkout (absolute, or relative to it) to the board
-        user, when this host runs as root and the board sees the checkout (nfs).
+        """Give files in the checkout (absolute, or relative to it) to the board user, when this
+        host runs as root and the board sees the checkout (nfs).
 
         The Neat SDK container runs ./demo.py as root, and the host exports the checkout to the
         board without squashing root, so what root makes there is root's on the board too: the
-        board user's app cannot write into a folder of it nor read a file only its owner may
-        read (a key, 0600). A demo's own step calls this for such files it makes (a key and
-        certificate for its page); the library does it for what it makes itself. As any other
-        user, or in copy mode, nothing changes and the board is not asked.
+        board user's app cannot read a file only its owner may read (a key, 0600). A demo's own
+        step calls this for such files it makes (a key and certificate for its page). As any
+        other user, or in copy mode, nothing changes and the board is not asked.
 
-        Each path must exist and lie strictly inside the checkout once resolved (a symlink
-        leading out is refused with StepFailed, whoever runs this); a symlink inside it gives its
-        target. Every path is checked before any changes owner.
+        Each path must exist, be a file and lie strictly inside the checkout once resolved, and
+        outside its `.demo`, which stays root's (up gives the app's folder there itself); else
+        StepFailed, whoever runs this. Never a folder: in one the board user owns, it could swap
+        what root writes there later. A symlink inside the checkout gives its target. Every
+        path is checked before any changes owner.
         """
         root = Path(os.path.realpath(self.checkout))
         checked = []
@@ -407,6 +408,11 @@ class Context:
             if resolved == root or not resolved.is_relative_to(root):
                 raise StepFailed(
                     f"give_to_board gives only what lies inside the checkout ({root}), not "
+                    f"{path} ({resolved})"
+                )
+            if resolved.is_relative_to(root / HOST_STATE) or not resolved.is_file():
+                raise StepFailed(
+                    f"give_to_board gives only files outside the checkout's {HOST_STATE}, not "
                     f"{path} ({resolved})"
                 )
             checked.append(resolved)

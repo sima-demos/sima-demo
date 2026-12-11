@@ -160,11 +160,13 @@ A demo whose own steps make files the app reads in the checkout calls
 @demo.step("tls").fix
 def make_certificate(ctx):
     ...  # writes tls/key.pem (0600) and tls/cert.pem
-    ctx.give_to_board("tls", "tls/key.pem", "tls/cert.pem")
+    ctx.give_to_board("tls/key.pem", "tls/cert.pem")
 ```
 
-Paths are absolute or relative to the checkout and must exist and lie inside it once resolved (a
-symlink leading out is refused); each gets a plain `chown`, never a recursive one. As any other
+Paths are absolute or relative to the checkout and must be files that lie inside it, outside
+`.demo`, once resolved (a symlink leading out is refused); each gets a plain `chown`. Never a
+folder: in a folder the board's user owns, it could swap a file root writes there later for a
+symlink. What the app writes goes to `DEMO_STATE_DIR`. As any other
 user, or in copy mode (the board then owns its copy), nothing changes and the board is not asked.
 Files the board only reads and anyone may read (the board-side base in `.demo/board-lib`, models,
 a built program) are left as they are.

@@ -1760,12 +1760,11 @@ def test_give_to_board_gives_the_demos_own_files_in_the_checkout_to_the_board_us
     (tls / "cert.pem").write_text("cert")
     (world.checkout / "cert-link.pem").symlink_to(tls / "cert.pem")  # a symlink inside
     ctx = root_context(world)
-    ctx.give_to_board("tls/key.pem", tls / "cert.pem", world.checkout / "cert-link.pem", tls)
+    ctx.give_to_board("tls/key.pem", tls / "cert.pem", world.checkout / "cert-link.pem")
     assert world.given == [
         (str(tls / "key.pem"), 1001, 1002, 0),
         (str(tls / "cert.pem"), 1001, 1002, 0),
         (str(tls / "cert.pem"), 1001, 1002, 0),
-        (str(tls), 1001, 1002, 0),
     ]
     assert id_probes(world) == ["id -u && id -g"]
 
@@ -1805,6 +1804,29 @@ def test_give_to_board_refuses_what_lies_outside_the_checkout(world: World, root
     assert world.given == []
 
 
+@pytest.mark.parametrize("root", [False, True])
+@pytest.mark.parametrize(
+    "path", ["tls", ".demo/up.json", ".demo/board-lib/sima_demo_board/__init__.py", "demo-link"]
+)
+def test_give_to_board_gives_only_files_outside_the_demo_folder(
+    world: World, root: bool, path: str
+):
+    """A folder given away lets the board user swap what root writes in it later; `.demo` is
+    root's (the app's folder is given by up)."""
+    if root:
+        as_root(world)
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.given.clear()
+    (world.checkout / "tls").mkdir()
+    (world.checkout / "demo-link").symlink_to(world.checkout / ".demo" / "up.json")
+    ctx = root_context(world)
+    with pytest.raises(StepFailed, match="only files outside"):
+        ctx.give_to_board(path)
+    assert world.given == []
+
+
 def test_give_to_board_fails_for_a_path_that_is_not_there(world: World):
     ctx = root_context(world)
     with pytest.raises(FileNotFoundError):
@@ -1825,12 +1847,11 @@ def test_a_step_that_gives_its_files_to_the_board_user_in_setup(world: World):
         key.parent.mkdir()
         key.write_text("key")
         key.chmod(0o600)
-        ctx.give_to_board(key.parent, key)
+        ctx.give_to_board(key)
 
     as_root(world)
     assert world.run(demo, "setup").code == 0
-    tls = world.checkout / "tls"
-    assert world.given == [(str(tls), 1001, 1002, 0), (str(tls / "key.pem"), 1001, 1002, 0)]
+    assert world.given == [(str(world.checkout / "tls" / "key.pem"), 1001, 1002, 0)]
 
 
 # --- a demo's python or env that raises -----------------------------------------------------------
