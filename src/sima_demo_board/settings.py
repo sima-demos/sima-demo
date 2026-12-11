@@ -1,4 +1,9 @@
-"""A demo's settings from the environment `./demo.py up` sets: one `DEMO_<NAME>` variable each."""
+"""A demo's settings in the app's environment: one `DEMO_<NAME>` variable each.
+
+`./demo.py up` sets `DEMO_PORT` (the page's port); every other variable comes from the demo's
+`Demo(env=...)` in its demo.py, which passes the settings the app needs. Settings are not
+exported by themselves.
+"""
 
 import os
 from collections.abc import Callable, Mapping
@@ -30,5 +35,7 @@ def env_settings(
         else:
             missing.append(variable)
     if missing:
-        raise SystemExit(f"not set: {', '.join(missing)} (demo.py up sets them)")
+        raise SystemExit(
+            f"not set: {', '.join(missing)} (the demo's demo.py passes them: Demo(env=...))"
+        )
     return values

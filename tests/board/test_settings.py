@@ -27,7 +27,9 @@ def test_missing_variables_are_named_together():
         env_settings(
             {"port": int, "source": str, "channel": int}, {"DEMO_PORT": "1", "DEMO_CHANNEL": ""}
         )
-    assert str(stopped.value) == "not set: DEMO_SOURCE, DEMO_CHANNEL (demo.py up sets them)"
+    assert str(stopped.value) == (
+        "not set: DEMO_SOURCE, DEMO_CHANNEL (the demo's demo.py passes them: Demo(env=...))"
+    )
 
 
 def test_defaults_make_a_variable_optional():

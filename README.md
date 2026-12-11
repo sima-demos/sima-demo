@@ -39,6 +39,12 @@ demo = Demo(
     "my-demo",  # the board folder's name in copy mode
     "my_app",  # the board app: board/my_app/__main__.py in the checkout
     steps=[pairing(), checkout(), neat("0.6.2")],
+    settings={"channel": "0"},
+    # What the app gets beyond what up sets; settings are not passed by themselves.
+    env=lambda ctx: {
+        "DEMO_CHANNEL": ctx.settings["channel"],
+        "DEMO_OFFER_URL": f"https://{ctx.host_address}:9900/api/channels/{{channel}}/offer",
+    },
 )
 
 if __name__ == "__main__":
@@ -46,7 +52,20 @@ if __name__ == "__main__":
 ```
 
 Make it executable (`chmod +x demo.py`) and run `./demo.py --help`. The checkout is the folder of
-the running `demo.py`.
+the running `demo.py`; a `demo.py` refuses to run in a folder without its
+`board/<app>/__main__.py`.
+
+`Demo` takes, besides its name, app and steps:
+
+| Option | Default | What it is |
+|---|---|---|
+| `settings` | none | The demo's settings and their defaults (see [Settings](#settings)). |
+| `env` | none | `ctx -> {name: value}`: the variables the app gets beyond the ones `up` sets (see [The app's environment](#the-apps-environment)). |
+| `page_port` | `8090` | The port of the app's page on the board. `up` passes it as `DEMO_PORT` and waits on `http://<board>:<page_port>/api/health`. |
+| `up_timeout_s` | `120` | How long `up` waits for the app's first results before it fails. An app that loads a model needs more (the template's tracker: 180). |
+| `stop_timeout_s` | `30` | How long `down` waits for the app to end after `TERM` before it kills it. |
+| `python` | `~/pyneat/bin/python` | The board's Python the app runs with (absolute or `~/`), the one `neat()` checks. |
+| `status_parts` | the steps with a status | The parts `./demo.py status` shows beside the app. |
 
 ## The verbs
 
@@ -60,8 +79,9 @@ the running `demo.py`.
 
 Exit codes: 0 done, 1 failed (the message says why and what to do), 2 usage error.
 
-`--set KEY=VALUE` overrides a setting for this run (see [Settings](#settings)). Only one command
-runs in a checkout at a time; a second one is refused.
+`setup` and `up` take `--set KEY=VALUE`, which overrides a setting for this run (see
+[Settings](#settings)). Only one `setup`, `up` or `down` runs in a checkout at a time; a second
+one is refused (`status` and `logs` run any time).
 
 ## Boards
 
@@ -121,11 +141,17 @@ def fetch_cats(ctx):
 ```
 
 `readme` names the section of your demo's README, under Requirements, that explains the step; the
-message points to it. `fixable=False` makes a step that only reports. A step with a `status(ctx)`
-(a `StatusPart`) gets a line in `./demo.py status`.
+message points to it. `fixable=False` makes a step that only reports.
+
+A step with a line of its own in `./demo.py status` needs a class: one with a `name` and a
+`status(ctx)` that returns `OK` or what is wrong in a few words (a `StatusPart`), given in `steps`
+(with `fixable`, `check` and `fix`) or in `status_parts`. The function steps of `demo.step` have
+no status.
 
 The `ctx` gives the board (`ctx.board`, `ctx.remote.run("...")`), the checkout and where the demo
 lives on the board (`ctx.mode`, `ctx.board_dir`, `ctx.state_dir`), the settings (`ctx.settings`),
+the host's address as the board reaches it (`ctx.host_address`, see
+[The app's environment](#the-apps-environment)), the page's address (`ctx.page_url`),
 `ctx.run_logged(argv)` for host tools (output goes to `setup.log`), and the guarded deletes
 `ctx.delete_host(path)` and `ctx.delete_board(path)`.
 
@@ -145,13 +171,38 @@ Ready-made steps, in `sima_demo.steps`:
 
 ## Settings
 
-A demo declares settings with their defaults (`Demo(..., settings={"channel": "0"})`). Override
-one with `--set channel=3` or the environment variable `SIMA_DEMO_CHANNEL=3`; read them in steps
-as `ctx.settings["channel"]`, and give the app what it needs with `Demo(env=lambda ctx: {...})`.
+A demo declares settings with their defaults (`Demo(..., settings={"channel": "0"})`); their
+keys are lower case letters, digits and `_`. Override one with `--set channel=3` (on `setup` and
+`up`) or the environment variable `SIMA_DEMO_CHANNEL=3`, and read them in steps as
+`ctx.settings["channel"]`. `up` records the settings it started the app with; `down`, `status`
+and `logs` use those, and an `up` with other settings stops the app and starts it again.
 
-**Settings are recorded in `.demo/up.json` in plain text, so secrets never go through settings.**
-`GH_TOKEN` (for a private release) comes from the environment only, is passed to tools on stdin or
-in their environment, never on a command line, and is never logged.
+The app does not get the settings by themselves: the demo's `env` passes the ones it needs
+(`Demo(env=lambda ctx: {"DEMO_CHANNEL": ctx.settings["channel"]})`).
+
+**Settings are recorded in `.demo/up.json` in plain text, and the `env` values travel to the board
+on ssh's command line (its process list shows them), so secrets go through neither.** `GH_TOKEN`
+(for a private release) comes from the environment only, is passed to tools on stdin or in their
+environment, never on a command line, and is never logged.
+
+## The app's environment
+
+`up` starts the app as `<python> -u -m <app>` in the checkout's `board` folder on the board, in
+the background, with:
+
+| Variable | What it is |
+|---|---|
+| `DEMO_INSTANCE` | `up`'s mark for this start; the page's health answers with it, and `down` finds the app's processes by it. |
+| `DEMO_PORT` | The page's port (`page_port`). |
+| `DEMO_STATE_DIR` | The folder the app may write to on the board; its log is `logs/app.log` there. The checkout's `.demo` (nfs) or the board folder's `state` (copy). |
+| `PYTHONPATH` | The board-side base first, then what the board had. |
+| what `env` returns | The demo's own: a name of letters, digits and `_`, none of the four above. |
+
+What the app needs from the host comes from its address as the board reaches it,
+`ctx.host_address`: Insight's offer URL `https://<host_address>:9900/api/channels/{channel}/offer`
+or an RTSP source `rtsp://<host_address>:8554/src1`. On the board the SDK is paired with it is the
+pairing's `CONTAINER_HOST_IP`; on any other board (or without that value) it is the address the
+board sees this host's ssh connection come from (its `$SSH_CLIENT`).
 
 ## The board side
 
@@ -159,12 +210,14 @@ in their environment, never on a command line, and is never logged.
 
 ```python
 # board/my_app/__main__.py
+import threading
 from pathlib import Path
 
-from sima_demo_board.server import ApiError, PageServer
+from sima_demo_board.server import PageServer
 from sima_demo_board.settings import env_settings
 
-settings = env_settings({"channel": int}, defaults={"channel": 0})  # DEMO_CHANNEL, set by up
+# DEMO_PORT comes from up; DEMO_CHANNEL and DEMO_OFFER_URL from the demo's env.
+settings = env_settings({"port": int, "channel": int, "offer_url": str})
 state = {"ready": False}
 
 
@@ -173,14 +226,17 @@ def hello(request):
 
 
 server = PageServer(
-    8090,
+    settings["port"],
     page_dir=Path(__file__).parents[2] / "ui" / "dist",
-    offer_url="https://localhost:9900/api/channels/{channel}/offer",
+    offer_url=settings["offer_url"],  # Insight's, with {channel}
     config=lambda: {"channel": settings["channel"]},
     health=lambda: {"ready": state["ready"]},
     routes={("GET", "/api/hello"): hello},
-).start()
+).start()  # serves in the background
 server.every(1.0, lambda: {"type": "stats"})  # published to every page that listens
+
+state["ready"] = True  # once the first results are there
+threading.Event().wait()  # or the app's own loop: the app ends when this returns
 ```
 
 Built in: `GET /api/config`, `GET /api/health` (200 once `ready`; `up` waits for it, `status`
