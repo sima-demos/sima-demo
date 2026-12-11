@@ -1,4 +1,5 @@
 import json
+import os
 import ssl
 import subprocess
 import threading
@@ -474,3 +475,17 @@ def test_a_certificate_for_a_plain_http_page_is_refused(tmp_path: Path):
     cert, _ = make_cert(tmp_path / "page", "IP:127.0.0.1")
     with pytest.raises(ValueError, match="https"):
         urlopen_fetch("http://127.0.0.1:9/api/health", cafile=str(cert))
+
+
+@pytest.mark.parametrize("kind", ["directory", "unreadable"])
+def test_a_pinned_page_whose_certificate_file_cannot_be_read_says_so(tmp_path: Path, kind: str):
+    cert = tmp_path / "cert.pem"
+    if kind == "directory":
+        cert.mkdir()
+    else:
+        cert.write_text("x")
+        cert.chmod(0)
+        if os.access(cert, os.R_OK):
+            pytest.skip("this user reads files whatever their mode (root)")
+    with pytest.raises(PageCertificateError, match=f"cannot read the certificate {cert}"):
+        urlopen_fetch("https://127.0.0.1:9/api/health", cafile=str(cert))

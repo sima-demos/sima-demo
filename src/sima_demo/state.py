@@ -18,11 +18,11 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from sima_demo.boards import Board, BoardError, check_board
 from sima_demo.remote import Remote
@@ -32,9 +32,13 @@ INSTANCE = re.compile(r"[A-Za-z0-9-]+")
 HEALTH_TIMEOUT = 3  # seconds
 
 Health = Literal["ready", "starting", "other", "none"]
-# The body of a URL; raises OSError when nothing answers. Called as `fetch(url)`, and as
-# `fetch(url, cafile=<path>)` for a page with a certificate of its own (`urlopen_fetch`).
-Fetch = Callable[..., str]
+
+
+class Fetch(Protocol):
+    """The body of a URL; raises OSError when nothing answers. Called as `fetch(url)`, and as
+    `fetch(url, cafile=<path>)` for a page with a certificate of its own (`urlopen_fetch`)."""
+
+    def __call__(self, url: str, *, cafile: str | None = None) -> str: ...
 
 
 class StateError(Exception):
@@ -240,6 +244,10 @@ def _pinned_context(url: str, cafile: str) -> ssl.SSLContext:
         ) from None
     except ssl.SSLError as error:
         raise PageCertificateError(f"{cafile} is not a certificate: {error}") from None
+    except OSError as error:
+        raise PageCertificateError(
+            f"cannot read the certificate {cafile}: {error.strerror or error}"
+        ) from None
     return context
 
 
