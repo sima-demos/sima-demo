@@ -131,6 +131,8 @@ class FakeBoard:
 
 def _reaches_board(call: Call) -> bool:
     tool = call.argv[0]
+    if tool == "ssh" and "-G" in call.argv:
+        return False  # ssh only says what its config sets
     if tool in ("ssh", "rsync"):
         return "--version" not in call.argv
     return tool == "bash" and "ssh " in call.text

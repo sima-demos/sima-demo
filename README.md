@@ -71,7 +71,10 @@ recorded in `.demo/up.json`.
 - Default: the board the SDK is paired with, from `~/.devkit-sync.rc` (`DEVKIT_SYNC_DEVKIT_IP`,
   `DEVKIT_SYNC_DEVKIT_USER` (default `sima`), `DEVKIT_SYNC_DEVKIT_PORT` (default 22),
   `CONTAINER_HOST_IP`). The file is read, never executed, and wins over the environment.
-- `--board sima@192.0.2.10:2222`, `--board 192.0.2.10` or `--board my-ssh-host`.
+- `--board sima@192.0.2.10:2222`, `--board 192.0.2.10` or `--board my-ssh-host`. A user or port
+  left out is the one your ssh config sets for that host (`ssh -G`), else `sima` and 22; ssh
+  gets the name as given, so the rest of its config applies too, and the page's address is the
+  config's `HostName`.
 - `--board NAME` for a board named in `~/.config/sima-demo/boards.toml`, which all demos share:
 
 ```toml

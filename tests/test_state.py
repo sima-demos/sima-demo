@@ -46,6 +46,13 @@ def test_record_round_trips_with_an_int_port(tmp_path: Path):
     assert not path.with_name("up.json.tmp").exists()
 
 
+def test_a_record_keeps_the_boards_hostname(tmp_path: Path):
+    path = tmp_path / "up.json"
+    alias = record(board=Board(host="devkit", user="ann", port=2222, hostname="192.0.2.10"))
+    save_up(path, alias)
+    assert load_up(path) == alias
+
+
 def test_nfs_record_without_transport_round_trips(tmp_path: Path):
     path = tmp_path / "up.json"
     nfs = record(
@@ -110,6 +117,7 @@ def test_damaged_record_names_the_file(tmp_path: Path, text: str):
         {"board": {"host": "b", "user": "sima", "port": 22, "folder": "relative"}},
         {"board": {"host": "b", "user": "sima", "port": 22, "folder": "/data/../x"}},
         {"board": {"host": "b", "user": "sima", "port": 22, "name": "a\nb"}},
+        {"board": {"host": "b", "user": "sima", "port": 22, "hostname": "-oProxyCommand=x"}},
         {"started": "now\x1b[0m"},
         {"transport": "tar\n"},
         {"state_dir": 5},

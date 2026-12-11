@@ -20,7 +20,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
-from sima_demo.boards import Board
+from sima_demo.boards import Board, BoardError, check_address, container_host_ip, paired_board
 from sima_demo.remote import (
     BOARD_BASE,
     BOARD_CHECKOUT,
@@ -90,6 +90,11 @@ class Host:
     @property
     def home(self) -> str:
         return self.environ.get("HOME") or str(Path.home())
+
+    @property
+    def pairing_file(self) -> Path:
+        """The SDK's pairing file: `$DEVKIT_SYNC_RC`, else `~/.devkit-sync.rc`."""
+        return Path(self.environ.get("DEVKIT_SYNC_RC") or Path(self.home) / ".devkit-sync.rc")
 
     def say(self, text: str) -> None:
         print(text, file=self.out, flush=True)
@@ -201,7 +206,33 @@ class Context:
 
     @property
     def page_url(self) -> str:
-        return f"http://{self.board.host}:{self.demo.page_port}"
+        return f"http://{self.board.address}:{self.demo.page_port}"
+
+    @cached_property
+    def host_address(self) -> str:
+        """This host's address as the board reaches it, for what the app on the board asks the
+        host for (Insight's offer URL `https://<host_address>:9900/...`, an RTSP source
+        `rtsp://<host_address>:8554/src<n>`).
+
+        On the board the SDK is paired with, the pairing's CONTAINER_HOST_IP; on any other, or
+        without it, the address the board sees this host's ssh connection come from (the first
+        field of its `$SSH_CLIENT`). Asked once per context; a value commands or URLs could not
+        carry as it is raises BoardError.
+        """
+        paired = paired_board(self.host.pairing_file, self.host.environ)
+        board = self.board
+        if paired is not None and (
+            paired.host in (board.host, board.address)
+            and (paired.user, paired.port) == (board.user, board.port)
+        ):
+            address = container_host_ip(self.host.pairing_file, self.host.environ)
+            if address is not None:
+                return address
+        seen = self.remote.run('printf %s "${SSH_CLIENT%% *}"').stdout.strip()
+        where = f"the board {board.ssh_target}'s $SSH_CLIENT (where this host's ssh comes from)"
+        if not seen:
+            raise BoardError(f"{where} is empty: pass the host's address to the app yourself")
+        return check_address(seen, where)
 
     def say(self, text: str) -> None:
         self.host.say(text)

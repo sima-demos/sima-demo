@@ -240,9 +240,12 @@ class _Session:
 
     def _board(self) -> Board:
         env = self.host.environ
-        pairing = Path(env.get("DEVKIT_SYNC_RC") or Path(self.host.home) / ".devkit-sync.rc")
         return resolve_board(
-            self.args.board, pairing=pairing, boards_file=default_boards_file(env), env=env
+            self.args.board,
+            pairing=self.host.pairing_file,
+            boards_file=default_boards_file(env),
+            env=env,
+            runner=self.host.runner,
         )
 
     def _context(self, board: Board) -> Context:

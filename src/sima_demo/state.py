@@ -130,6 +130,7 @@ def _parse(data: object) -> UpRecord:
                 port=board.get("port"),
                 folder=_folder(board, "folder", optional=True),
                 name=_text(board, "name", optional=True),
+                hostname=_text(board, "hostname", optional=True),
             )
         )
         instance = check_instance(_text(data, "instance"))

@@ -20,7 +20,7 @@ import pytest
 from fakes import UNREACHABLE, Call, FakeBoard
 
 from sima_demo import Context, Demo, Host, Problem, StepFailed
-from sima_demo.boards import Board
+from sima_demo.boards import Board, BoardError
 from sima_demo.context import BASE_PACKAGE
 from sima_demo.remote import COPY_EXCLUDES, CommandFailed, Completed, copy_fingerprint
 from sima_demo.safety import UnsafeDelete, board_delete_command
@@ -224,8 +224,10 @@ def make_demo(world: World, **options) -> tuple[Demo, Parts]:
     options.setdefault(
         "env",
         lambda ctx: {
-            "DEMO_INSIGHT_HOST": HOST_IP,
-            "DEMO_INSIGHT_OFFER_URL": f"https://{HOST_IP}:9900/api/channels/{{channel}}/offer",
+            "DEMO_INSIGHT_HOST": ctx.host_address,
+            "DEMO_INSIGHT_OFFER_URL": (
+                f"https://{ctx.host_address}:9900/api/channels/{{channel}}/offer"
+            ),
             "DEMO_CHANNEL": ctx.settings["CHANNEL"],
             "DEMO_PORT": str(ctx.demo.page_port),
         },
@@ -609,7 +611,7 @@ def test_up_on_another_board_is_refused(world: World):
     result = world.run(demo, "up", "--board", f"sima@{OTHER_IP}")
     assert result.code == 1
     assert f"the demo is up on {TARGET}:22: ./demo.py down first" in result.err
-    assert world.fake.calls == []
+    assert world.fake.remote_commands == []
 
 
 def test_up_does_not_take_another_apps_answer_for_its_own(world: World):
@@ -826,6 +828,69 @@ def test_logs(world: World):
     assert world.run(demo, "logs", "setup").out == "built\n"
     world.environ["DEMO_LOG_LINES"] = "many"
     assert world.run(demo, "logs").code == 2
+
+
+# --- the board and the host's address -----------------------------------------------------------
+
+
+def test_the_host_address_on_the_paired_board_is_the_pairings(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    assert world.run(demo, "up").code == 0
+    assert f"DEMO_INSIGHT_HOST={HOST_IP} " in world.started()[0]
+    assert f"https://{HOST_IP}:9900/api/channels/{{channel}}/offer" in world.started()[0]
+    assert not [command for command in world.fake.remote_commands if "SSH_CLIENT" in command]
+
+
+def test_the_host_address_without_one_in_the_pairing_is_where_the_boards_ssh_comes_from(
+    world: World,
+):
+    world.pairing.write_text(PAIRING.replace(f"export CONTAINER_HOST_IP={HOST_IP}\n", ""))
+    world.fake.on("SSH_CLIENT", stdout="192.0.2.77")
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    assert world.run(demo, "up").code == 0
+    assert "DEMO_INSIGHT_HOST=192.0.2.77 " in world.started()[0]
+    probes = [command for command in world.fake.remote_commands if "SSH_CLIENT" in command]
+    assert probes == ['printf %s "${SSH_CLIENT%% *}"']
+
+
+def test_the_host_address_on_another_board_is_where_its_ssh_comes_from(world: World):
+    demo, _ = make_demo(world)
+    world.fake.on("SSH_CLIENT", stdout="192.0.2.77")
+    other = Context(demo, world.host(), Board(host=OTHER_IP), {})
+    assert other.host_address == "192.0.2.77"
+    on_another_port = Context(demo, world.host(), Board(host=BOARD_IP, port=2222), {})
+    assert on_another_port.host_address == "192.0.2.77"
+    paired = Context(demo, world.host(), Board(host=BOARD_IP), {})
+    assert paired.host_address == HOST_IP
+
+
+@pytest.mark.parametrize("answer", ["", "-oProxyCommand=x", "fe80::1", "a;b"])
+def test_a_host_address_the_board_reports_that_commands_cannot_carry_is_refused(
+    world: World, answer: str
+):
+    demo, _ = make_demo(world)
+    world.fake.on("SSH_CLIENT", stdout=answer)
+    with pytest.raises(BoardError, match="SSH_CLIENT"):
+        _ = Context(demo, world.host(), Board(host=OTHER_IP), {}).host_address
+
+
+def test_an_ssh_host_runs_as_its_config_says_and_its_page_is_at_its_address(world: World):
+    world.fake.on("ssh -G board-alias", stdout=f"hostname {BOARD_IP}\nuser sima\nport 22\n")
+    world.fake.on(
+        "ssh -F /dev/null -G board-alias", stdout="hostname board-alias\nuser me\nport 22\n"
+    )
+    demo, _ = make_demo(world)
+    result = world.run(demo, "up", "--board", "board-alias")
+    assert result.code == 0, result.out + result.err
+    assert result.lines[-1] == f"the demo is up: {PAGE}"
+    targets = {call.argv[call.argv.index("--") + 1] for call in world.fake.calls if call.remote}
+    assert targets == {"sima@board-alias"}
+    assert load_up(world.up_file).board == Board(host="board-alias", hostname=BOARD_IP)
+    assert f"page       {PAGE}" in world.run(demo, "status").lines
+    # the paired board by another name: the pairing's host address
+    assert f"DEMO_INSIGHT_HOST={HOST_IP} " in world.started()[0]
 
 
 # --- the board up used ----------------------------------------------------------------------------

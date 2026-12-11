@@ -7,8 +7,12 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sima_demo.safety import UnsafeDelete, check_delete_root
+
+if TYPE_CHECKING:
+    from sima_demo.remote import Runner
 
 DEFAULT_USER = "sima"
 DEFAULT_PORT = 22
@@ -22,6 +26,7 @@ PAIRING_NAMES = (PAIRING_IP, PAIRING_USER, PAIRING_PORT, PAIRING_CONTAINER_HOST)
 # Users and hosts as ssh, rsync and scp pass them on without a shell or option parser misreading
 # them: letters, digits, `.`, `_` and `-`, not starting with `-`.
 SSH_WORD = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")
+SSH_CONFIG_KEYS = ("hostname", "user", "port")  # what `ssh -G` says that a board takes
 
 
 class BoardError(Exception):
@@ -30,15 +35,21 @@ class BoardError(Exception):
 
 @dataclass(frozen=True)
 class Board:
-    host: str
+    host: str  # as ssh is given it: an address, or a name its config may resolve
     user: str = DEFAULT_USER
     port: int = DEFAULT_PORT
     folder: str | None = None  # the board folder for a copy, when a named board sets one
     name: str | None = None
+    hostname: str | None = None  # the ssh config's HostName for `host`, when it has another
 
     @property
     def ssh_target(self) -> str:
         return f"{self.user}@{self.host}"
+
+    @property
+    def address(self) -> str:
+        """The board's address for anything but ssh (its page): `host` as ssh resolves it."""
+        return self.hostname or self.host
 
 
 def default_boards_file(env: Mapping[str, str]) -> Path:
@@ -81,7 +92,11 @@ def container_host_ip(pairing: Path, env: Mapping[str, str]) -> str | None:
     value = _pairing_values(pairing, env).get(PAIRING_CONTAINER_HOST)
     if value is None:
         return None
-    where = f"{PAIRING_CONTAINER_HOST} in {pairing} or the environment"
+    return check_address(value, f"{PAIRING_CONTAINER_HOST} in {pairing} or the environment")
+
+
+def check_address(value: str, where: str) -> str:
+    """`value`, when it is an address or host name commands and URLs can carry as it is."""
     return _check_ssh_word(value, "address or host name", where)
 
 
@@ -107,28 +122,73 @@ def check_board(board: Board, where: str = "board") -> Board:
     """
     _check_ssh_word(board.host, "host", where)
     _check_ssh_word(board.user, "user", where)
+    if board.hostname is not None:
+        _check_ssh_word(board.hostname, "host", where)
     if isinstance(board.port, bool) or not isinstance(board.port, int):
         raise BoardError(f"{where}: {board.port!r} is not a port (1-65535)")
     _port(str(board.port), where)
     return board
 
 
-def _parse_board_string(text: str, *, where: str, user: str, port: int) -> Board:
+def _parse_board_string(text: str, *, where: str) -> tuple[str, str | None, int | None]:
+    """The host, user and port in `user@host[:port]` or `host`; None for what it leaves out."""
     user_part, at, host_part = text.rpartition("@")
     if at and not user_part:
         raise BoardError(f"{where}: {text!r} has no user before the '@'")
     host, colon, port_text = host_part.partition(":")
     if "[" in host_part or ":" in port_text:
         raise BoardError(f"{where}: {text!r}: IPv6 addresses are not supported yet, use a name")
-    if colon:
-        port = _port(port_text, where)
+    port = _port(port_text, where) if colon else None
     if not host:
         raise BoardError(f"{where}: {text!r} has no host (expected user@host[:port] or host)")
-    return Board(
-        host=_check_ssh_word(host, "host", where),
-        user=_check_ssh_word(user_part or user, "user", where),
-        port=port,
-    )
+    host = _check_ssh_word(host, "host", where)
+    user = _check_ssh_word(user_part, "user", where) if user_part else None
+    return host, user, port
+
+
+def _ssh_says(host: str, options: list[str], runner: Runner) -> dict[str, str]:
+    """`ssh -G host`'s hostname, user and port (with `options` before `-G`)."""
+    argv = ["ssh", *options, "-G", host]
+    result = runner(argv)
+    if result.returncode != 0:
+        lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+        why = f": {lines[-1]}" if lines else ""
+        raise BoardError(f"{' '.join(argv)} failed with exit status {result.returncode}{why}")
+    said = {}
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if key in SSH_CONFIG_KEYS:
+            said[key] = value.strip()
+    return said
+
+
+def _ssh_config(host: str, runner: Runner) -> dict[str, str]:
+    """The hostname, user and port the host's ssh config sets for `host`: what `ssh -G` says
+    where it differs from its answer without a config (`-F /dev/null`), which is `host` itself,
+    the local user and 22."""
+    configured = _ssh_says(host, [], runner)
+    plain = _ssh_says(host, ["-F", "/dev/null"], runner)
+    return {key: value for key, value in configured.items() if plain.get(key) != value}
+
+
+def _board_from_string(text: str, *, where: str, runner: Runner, port: int | None = None) -> Board:
+    """The board `text` names (`user@host[:port]` or `host`), as ssh reaches it: a user or port
+    not given (`port` wins over one in `text`) is the ssh config's for the host, else sima and
+    22; the config's HostName becomes the board's `hostname`. ssh keeps getting `host`, so the
+    rest of its config for it (keys, jumps) still applies."""
+    host, user, written_port = _parse_board_string(text, where=where)
+    config = _ssh_config(host, runner)
+    from_config = f"{where}: ssh's config for {host}"
+    if port is None:
+        port = written_port
+    if port is None:
+        port = _port(config["port"], from_config) if "port" in config else DEFAULT_PORT
+    if user is None:
+        user = _check_ssh_word(config.get("user", DEFAULT_USER), "user", from_config)
+    hostname = config.get("hostname")
+    if hostname is not None:
+        hostname = _check_ssh_word(hostname, "host", from_config)
+    return Board(host=host, user=user, port=port, hostname=hostname)
 
 
 def _named_boards(boards_file: Path) -> dict[str, dict]:
@@ -143,14 +203,13 @@ def _named_boards(boards_file: Path) -> dict[str, dict]:
     return boards if isinstance(boards, dict) else {}
 
 
-def _named_board(name: str, entry: object, boards_file: Path) -> Board:
+def _named_board(name: str, entry: object, boards_file: Path, runner: Runner) -> Board:
     where = f"board {name!r} in {boards_file}"
     if not isinstance(entry, dict) or not isinstance(entry.get("address"), str):
         raise BoardError(f'{where} needs an address = "user@host"')
-    board = _parse_board_string(entry["address"], where=where, user=DEFAULT_USER, port=DEFAULT_PORT)
     port = entry.get("port")
-    if port is not None:
-        board = replace(board, port=_port(str(port), where))
+    port = None if port is None else _port(str(port), where)
+    board = _board_from_string(entry["address"], where=where, runner=runner, port=port)
     folder = entry.get("folder")
     if folder is not None:
         if not isinstance(folder, str):
@@ -162,26 +221,41 @@ def _named_board(name: str, entry: object, boards_file: Path) -> Board:
     return replace(board, folder=folder, name=name)
 
 
+def paired_board(pairing: Path, env: Mapping[str, str]) -> Board | None:
+    """The board the SDK is paired with, None when it is paired with none. The pairing names its
+    address, user and port, so the ssh config is not asked."""
+    values = _pairing_values(pairing, env)
+    host = values.get(PAIRING_IP)
+    if not host:
+        return None
+    where = str(pairing)
+    port = _port(values[PAIRING_PORT], where) if PAIRING_PORT in values else DEFAULT_PORT
+    return Board(
+        host=_check_ssh_word(host, "host", where),
+        user=_check_ssh_word(values.get(PAIRING_USER, DEFAULT_USER), "user", where),
+        port=port,
+    )
+
+
 def resolve_board(
-    arg: str | None, *, pairing: Path, boards_file: Path, env: Mapping[str, str]
+    arg: str | None,
+    *,
+    pairing: Path,
+    boards_file: Path,
+    env: Mapping[str, str],
+    runner: Runner,
 ) -> Board:
-    """The board for `--board arg` (a name, `user@host[:port]` or `host`); None: the pairing."""
+    """The board for `--board arg` (a name, `user@host[:port]` or `host`); None: the pairing.
+    `runner` runs `ssh -G` for a board named by its host."""
     if arg is None:
-        values = _pairing_values(pairing, env)
-        host = values.get(PAIRING_IP)
-        if not host:
+        board = paired_board(pairing, env)
+        if board is None:
             raise BoardError(
                 f"no board: {PAIRING_IP} is not set in {pairing} or the environment. Pair the "
                 "SDK with the board, or pass --board <name | user@host[:port] | host>."
             )
-        where = str(pairing)
-        port = _port(values[PAIRING_PORT], where) if PAIRING_PORT in values else DEFAULT_PORT
-        return Board(
-            host=_check_ssh_word(host, "host", where),
-            user=_check_ssh_word(values.get(PAIRING_USER, DEFAULT_USER), "user", where),
-            port=port,
-        )
+        return board
     named = _named_boards(boards_file)
     if arg in named:
-        return _named_board(arg, named[arg], boards_file)
-    return _parse_board_string(arg, where="--board", user=DEFAULT_USER, port=DEFAULT_PORT)
+        return _named_board(arg, named[arg], boards_file, runner)
+    return _board_from_string(arg, where="--board", runner=runner)

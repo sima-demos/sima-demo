@@ -11,6 +11,29 @@ from sima_demo.boards import (
     read_pairing,
     resolve_board,
 )
+from sima_demo.remote import Completed
+
+LOCAL_USER = "localuser"  # ssh's user without a config: the one who runs it
+
+
+def ssh_config(configured: dict[str, str] | None = None, *, fails: str | None = None):
+    """A runner that answers `ssh -G NAME` as ssh does with a config that sets `configured` for
+    every name, and `ssh -F /dev/null -G NAME` as ssh does without one; it records the calls."""
+    calls: list[list[str]] = []
+
+    def run(argv, *, input=None, cwd=None, env=None):
+        calls.append(list(argv))
+        assert argv[0] == "ssh" and argv[-2] == "-G", argv
+        if fails is not None:
+            return Completed(255, "", fails)
+        values = {"user": LOCAL_USER, "hostname": argv[-1].lower(), "port": "22"}
+        if "-F" not in argv:
+            values.update(configured or {})
+        values["identityfile"] = "~/.ssh/id_ed25519"
+        return Completed(0, "".join(f"{key} {value}\n" for key, value in values.items()), "")
+
+    run.calls = calls
+    return run
 
 
 def write(path: Path, text: str) -> Path:
@@ -18,14 +41,16 @@ def write(path: Path, text: str) -> Path:
     return path
 
 
-def resolve(arg, tmp_path, *, pairing_text=None, boards_text=None, env=None):
+def resolve(arg, tmp_path, *, pairing_text=None, boards_text=None, env=None, runner=None):
     pairing = tmp_path / "pairing.rc"
     if pairing_text is not None:
         write(pairing, pairing_text)
     boards = tmp_path / "boards.toml"
     if boards_text is not None:
         write(boards, boards_text)
-    return resolve_board(arg, pairing=pairing, boards_file=boards, env=env or {})
+    return resolve_board(
+        arg, pairing=pairing, boards_file=boards, env=env or {}, runner=runner or ssh_config()
+    )
 
 
 def test_read_pairing_never_executes(tmp_path):
@@ -293,3 +318,62 @@ def test_check_board_accepts_what_resolve_board_makes(tmp_path):
 def test_check_board_refuses_a_board_built_past_resolve_board(board):
     with pytest.raises(BoardError):
         check_board(board)
+
+
+ALIAS = {"hostname": "192.0.2.10", "user": "ann", "port": "2222"}
+
+
+def test_an_ssh_host_takes_its_hostname_user_and_port_from_the_ssh_config(tmp_path):
+    runner = ssh_config(ALIAS)
+    board = resolve("devkit", tmp_path, runner=runner)
+    # ssh goes to the name, so the rest of its config (keys, jumps) still applies; the page is
+    # at the address ssh resolves it to.
+    assert board == Board(host="devkit", user="ann", port=2222, hostname="192.0.2.10")
+    assert (board.ssh_target, board.address) == ("ann@devkit", "192.0.2.10")
+    assert runner.calls == [["ssh", "-G", "devkit"], ["ssh", "-F", "/dev/null", "-G", "devkit"]]
+
+
+def test_a_host_the_ssh_config_does_not_name_keeps_sima_and_22(tmp_path):
+    for name in ("192.0.2.10", "Devkit"):
+        board = resolve(name, tmp_path)
+        assert board == Board(host=name) and board.address == name
+
+
+def test_the_user_and_port_given_win_over_the_ssh_config(tmp_path):
+    board = resolve("bob@devkit:2200", tmp_path, runner=ssh_config(ALIAS))
+    assert board == Board(host="devkit", user="bob", port=2200, hostname="192.0.2.10")
+
+
+def test_a_named_boards_address_is_resolved_with_the_ssh_config_too(tmp_path):
+    boards_text = '[boards.lab]\naddress = "devkit"\nport = 2300\n'
+    board = resolve("lab", tmp_path, boards_text=boards_text, runner=ssh_config(ALIAS))
+    assert board == Board(host="devkit", user="ann", port=2300, hostname="192.0.2.10", name="lab")
+
+
+def test_the_pairing_is_used_as_it_is(tmp_path):
+    runner = ssh_config(ALIAS)
+    board = resolve(
+        None, tmp_path, pairing_text="export DEVKIT_SYNC_DEVKIT_IP=10.0.0.5\n", runner=runner
+    )
+    assert board == Board(host="10.0.0.5") and runner.calls == []
+
+
+def test_an_ssh_config_ssh_cannot_read_is_a_board_error(tmp_path):
+    runner = ssh_config(fails="/home/me/.ssh/config: line 3: Bad configuration option: x\n")
+    with pytest.raises(BoardError, match="ssh -G devkit failed .*Bad configuration option"):
+        resolve("devkit", tmp_path, runner=runner)
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [{"hostname": "-oProxyCommand=x"}, {"hostname": "a;b"}, {"user": "-lroot"}, {"port": "0"}],
+)
+def test_what_the_ssh_config_says_is_checked_like_the_command_line(tmp_path, configured):
+    with pytest.raises(BoardError, match="ssh's config for devkit"):
+        resolve("devkit", tmp_path, runner=ssh_config(configured))
+
+
+def test_check_board_checks_the_hostname():
+    assert check_board(Board(host="devkit", hostname="192.0.2.10")).address == "192.0.2.10"
+    with pytest.raises(BoardError):
+        check_board(Board(host="devkit", hostname="-oProxyCommand=x"))
