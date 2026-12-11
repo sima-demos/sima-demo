@@ -243,20 +243,29 @@ class _Session:
         self.state = host.checkout / HOST_STATE
         self.up_file = self.state / "up.json"
         self.last_up_file = self.state / "last-up.json"
-        self.settings = self._settings()
+        self.explicit = self._explicit_settings()
+        self.settings = {**self.demo.settings, **self.explicit}
 
-    def _settings(self) -> dict[str, str]:
-        settings = dict(self.demo.settings)
-        for key in settings:
+    def _explicit_settings(self) -> dict[str, str]:
+        """The values given in this run: `SIMA_DEMO_<KEY>` in the environment, then `--set`."""
+        explicit = {}
+        for key in self.demo.settings:
             value = self.host.environ.get(SETTINGS_ENV_PREFIX + key.upper())
             if value is not None:
-                settings[key] = value
+                explicit[key] = value
         for key, value in self.args.settings:
-            if key not in settings:
-                known = ", ".join(sorted(settings)) or "none"
+            if key not in self.demo.settings:
+                known = ", ".join(sorted(self.demo.settings)) or "none"
                 raise UsageError(f"no such setting: {key} (the demo's settings: {known})")
-            settings[key] = value
-        return settings
+            explicit[key] = value
+        return explicit
+
+    def _settings_over(self, record: UpRecord | None) -> dict[str, str]:
+        """The settings `up` runs with: the demo's defaults, the recorded ones (they stay until
+        `down`) and the values given in this run."""
+        recorded = {} if record is None else record.settings
+        kept = {key: value for key, value in recorded.items() if key in self.demo.settings}
+        return {**self.demo.settings, **kept, **self.explicit}
 
     def run(self) -> int:
         verbs = {
@@ -280,8 +289,8 @@ class _Session:
             runner=self.host.runner,
         )
 
-    def _context(self, board: Board) -> Context:
-        return Context(self.demo, self.host, board, self.settings)
+    def _context(self, board: Board, settings: Mapping[str, str] | None = None) -> Context:
+        return Context(self.demo, self.host, board, self.settings if settings is None else settings)
 
     def _recorded(self, record: UpRecord) -> Context:
         """The context up used: its board, layout and settings (a later --set changes none)."""
@@ -373,7 +382,7 @@ class _Session:
             record = load_up(self.up_file)
             if record is not None and not same_board(record.board, board):
                 raise Failed(f"the demo is up on {describe(record.board)}: ./demo.py down first")
-            ctx = self._context(board)
+            ctx = self._context(board, self._settings_over(record))
             if self._run_setup(ctx, fix=True):
                 raise Failed(
                     "setup is not complete: fix what is listed above, then run ./demo.py up again"
@@ -389,7 +398,7 @@ class _Session:
                         "still run there; ./demo.py status, or ./demo.py down when it answers"
                     ) from None
                 if pids:
-                    why = self._why_restart(record)
+                    why = self._why_restart(record, ctx.settings)
                     if why is None:
                         self._wait_ready(recorded, record)
                         return 0
@@ -405,14 +414,22 @@ class _Session:
             self._wait_ready(ctx, record)
         return 0
 
-    def _why_restart(self, record: UpRecord) -> str | None:
+    def _why_restart(self, record: UpRecord, settings: Mapping[str, str]) -> str | None:
         """Why the app `record` started cannot be kept running (what up says before it stops
-        it), None when it can: the checkout up copied changed since, or the settings did."""
-        if record.mode == "copy" and record.pushed != copy_fingerprint(
+        it), None when it can: the checkout up copied changed since, or the settings (`settings`,
+        what this up runs with) did."""
+        checkout = record.mode == "copy" and record.pushed != copy_fingerprint(
             self.host.checkout, COPY_EXCLUDES
-        ):
+        )
+        changed = record.settings != dict(settings)
+        if checkout and changed:
+            return (
+                "the checkout and the settings changed since up copied and started the demo: "
+                "stopping it to copy it again"
+            )
+        if checkout:
             return "the checkout changed since up copied it: stopping the demo to copy it"
-        if record.settings != self.settings:
+        if changed:
             return "the settings changed since up started the demo: stopping it"
         return None
 

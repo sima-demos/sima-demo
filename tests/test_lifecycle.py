@@ -726,6 +726,70 @@ def test_up_starts_the_app_again_when_the_settings_changed(world: World):
     assert again.code == 0 and world.started() == [] and world.kills() == []
 
 
+def test_a_plain_up_keeps_the_recorded_settings(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up", "--set", "channel=3")
+    world.clear_calls()
+    plain = world.run(demo, "up")
+    assert plain.code == 0, plain.out + plain.err
+    assert world.started() == [] and world.kills() == []  # kept running, not restarted
+    assert load_up(world.up_file).settings == {"channel": "3"}
+
+
+def test_a_plain_up_of_a_gone_app_starts_it_with_the_recorded_settings(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up", "--set", "channel=3")
+    world.app = None
+    world.clear_calls()
+    assert world.run(demo, "up").code == 0
+    [started] = world.started()
+    assert "DEMO_CHANNEL=3 " in started
+
+
+def test_an_explicit_value_beats_the_recorded_one_and_then_stays(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up", "--set", "channel=3")
+    world.clear_calls()
+    world.environ["SIMA_DEMO_CHANNEL"] = "5"
+    result = world.run(demo, "up")
+    assert "the settings changed since up started the demo: stopping it" in result.lines
+    [started] = world.started()
+    assert "DEMO_CHANNEL=5 " in started
+    del world.environ["SIMA_DEMO_CHANNEL"]
+    world.clear_calls()
+    assert world.run(demo, "up").code == 0
+    assert world.started() == [] and load_up(world.up_file).settings == {"channel": "5"}
+
+
+def test_the_defaults_apply_again_after_down(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up", "--set", "channel=3")
+    assert world.run(demo, "down").code == 0
+    world.clear_calls()
+    assert world.run(demo, "up").code == 0
+    assert load_up(world.up_file).settings == {"channel": "0"}
+    [started] = world.started()
+    assert "DEMO_CHANNEL=0 " in started
+
+
+def test_a_changed_checkout_and_changed_settings_are_both_named(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    (world.checkout / "board" / "tracker_demo" / "server.py").write_text("# changed\n")
+    result = world.run(demo, "up", "--set", "channel=3")
+    assert result.code == 0, result.out + result.err
+    assert (
+        "the checkout and the settings changed since up copied and started the demo: "
+        "stopping it to copy it again"
+    ) in result.lines
+
+
 @pytest.mark.parametrize("trouble", ["a bad env name", "no host address"])
 @pytest.mark.parametrize("change", ["settings", "copied checkout"])
 def test_a_restart_whose_env_fails_keeps_the_running_app_and_its_record(
