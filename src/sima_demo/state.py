@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -45,6 +45,7 @@ class UpRecord:
     transport: str | None
     started: str
     pushed: str | None = None  # copy mode: `copy_fingerprint` of the checkout up copied
+    settings: dict[str, str] = field(default_factory=dict)  # the demo's settings at up
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,16 @@ def _folder(data: dict, key: str, *, optional: bool = False) -> str | None:
     return value
 
 
+def _settings(data: dict) -> dict[str, str]:
+    """The recorded settings: text to text (values reach the board only shell-quoted)."""
+    settings = data.get("settings", {})
+    if not isinstance(settings, dict) or not all(
+        isinstance(value, str) for value in settings.values()
+    ):
+        raise ValueError("settings is not a table of texts")
+    return dict(settings)
+
+
 def _parse(data: object) -> UpRecord:
     if not isinstance(data, dict) or not isinstance(data.get("board"), dict):
         raise ValueError("not a record")
@@ -130,6 +141,7 @@ def _parse(data: object) -> UpRecord:
         transport=_text(data, "transport", optional=True),
         started=_text(data, "started"),
         pushed=_text(data, "pushed", optional=True),
+        settings=_settings(data),
     )
 
 

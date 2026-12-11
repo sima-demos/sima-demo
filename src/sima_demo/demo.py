@@ -159,6 +159,12 @@ class Demo:
         self._add(step)
         return StepBuilder(step)
 
+    def _check_steps(self) -> None:
+        """Every own step has what it needs to run (a demo author's mistake otherwise)."""
+        for step in self.steps:
+            if isinstance(step, FunctionStep) and (missing := step.missing()):
+                raise ValueError(missing)
+
     def main(self, argv: list[str] | None = None, *, host: Host | None = None) -> NoReturn:
         """Run the command line `argv` (default: the script's) and exit with its code."""
         raise SystemExit(self.run(argv, host=host))
@@ -167,14 +173,12 @@ class Demo:
         """Run the command line `argv`; returns the exit code (0, 1 failed, 2 usage error)."""
         host = host or Host()
         argv = list(sys.argv[1:] if argv is None else argv)
-        for step in self.steps:
-            if isinstance(step, FunctionStep) and (missing := step.missing()):
-                raise ValueError(missing)
         try:
             args = parse(argv)
             if args is None:
                 print(USAGE, end="", file=host.out)
                 return 0
+            self._check_steps()
             return _Session(self, host, args).run()
         except UsageError as error:
             if not argv:
@@ -240,11 +244,15 @@ class _Session:
             self.args.board, pairing=pairing, boards_file=default_boards_file(env), env=env
         )
 
-    def _context(self, board: Board, layout: Layout | None = None) -> Context:
-        return Context(self.demo, self.host, board, self.settings, layout=layout)
+    def _context(self, board: Board) -> Context:
+        return Context(self.demo, self.host, board, self.settings)
 
     def _recorded(self, record: UpRecord) -> Context:
-        return self._context(record.board, Layout.of_record(record))
+        """The context up used: its board, layout and settings (a later --set changes none)."""
+        settings = {**self.settings, **record.settings}
+        return Context(
+            self.demo, self.host, record.board, settings, layout=Layout.of_record(record)
+        )
 
     def _forget(self) -> None:
         forget_up(self.up_file, self.last_up_file)
@@ -261,7 +269,6 @@ class _Session:
             self.host.say("ready")
             return 0
         with checkout_lock(self.state):
-            ctx.log_path("setup").parent.mkdir(parents=True, exist_ok=True)
             if self._run_setup(ctx, fix=True):
                 raise Failed("setup is not complete: fix what is listed above, then run it again")
         self.host.say("setup done: ./demo.py up starts the demo")
@@ -269,12 +276,20 @@ class _Session:
 
     def _run_setup(self, ctx: Context, *, fix: bool) -> bool:
         """Every step's check, and its fix when `fix` and it has one; lists what is left.
-        True when something is left."""
+        True when something is left. With `fix`, setup.log gets what was found and done."""
         left = False
+        if fix:
+            now = datetime.now().astimezone().isoformat(timespec="seconds")
+            ctx.log_setup(f"\n--- {now}: ./demo.py {self.args.verb} on {describe(ctx.board)}")
         for step in self.demo.steps:
             problem = self._check(ctx, step)
-            if problem is not None and fix and step.fixable:
-                problem = self._fix(ctx, step, problem)
+            if problem is not None and fix:
+                if step.fixable:
+                    ctx.log_setup(f"{step.name}: {problem.message}: fixing")
+                    problem = self._fix(ctx, step, problem)
+                    ctx.log_setup(f"{step.name}: {problem.message if problem else 'fixed'}")
+                else:
+                    ctx.log_setup(f"{step.name}: {problem.message} (setup cannot fix this)")
             if problem is None:
                 if not fix:
                     self.host.say(f"  {'ok':<9} {step.name}")
@@ -291,6 +306,9 @@ class _Session:
             return step.check(ctx)
         except BoardUnreachable as error:
             return Problem(str(error), "Pairing")
+        except (CommandFailed, StepFailed, OSError) as error:
+            readme = getattr(step, "readme", None) or step.name
+            return Problem(f"{step.name} could not be checked: {error}", readme)
 
     def _fix(self, ctx: Context, step: Step, problem: Problem) -> Problem | None:
         try:
@@ -315,14 +333,19 @@ class _Session:
             if record is not None and not same_board(record.board, board):
                 raise Failed(f"the demo is up on {describe(record.board)}: ./demo.py down first")
             ctx = self._context(board)
-            ctx.log_path("setup").parent.mkdir(parents=True, exist_ok=True)
             if self._run_setup(ctx, fix=True):
                 raise Failed(
                     "setup is not complete: fix what is listed above, then run ./demo.py up again"
                 )
             if record is not None:
                 recorded = self._recorded(record)
-                pids = self._pids_or_fail(recorded, record)
+                try:
+                    pids = app_pids(recorded.remote, record.instance)
+                except BoardUnreachable:
+                    raise Failed(
+                        f"the board does not answer at {describe(record.board)}: the demo may "
+                        "still run there; ./demo.py status, or ./demo.py down when it answers"
+                    ) from None
                 if pids and not self._copy_is_stale(record):
                     self._wait_ready(recorded, record)
                     return 0
@@ -363,6 +386,7 @@ class _Session:
             transport=transport,
             started=datetime.now().astimezone().isoformat(timespec="seconds"),
             pushed=pushed,
+            settings=dict(ctx.settings),
         )
         save_up(self.up_file, record)  # before anything starts: down finds what did
         try:
@@ -459,7 +483,7 @@ class _Session:
 
     def _unreachable(self, board: Board) -> Failed:
         return Failed(
-            f"the board does not answer at {board.host}: the demo may still run there; run "
+            f"the board does not answer at {describe(board)}: the demo may still run there; run "
             "./demo.py down again"
         )
 

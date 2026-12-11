@@ -7,8 +7,9 @@ call (rsync, the tar pipeline, a host tool's version check) by its argv joined i
 from __future__ import annotations
 
 import shlex
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from sima_demo.remote import Completed
 
@@ -19,6 +20,8 @@ UNREACHABLE = Completed(255, "", "ssh: connect to host board port 22: No route t
 class Call:
     argv: list[str]
     input: bytes | None
+    cwd: Path | None = None
+    env: Mapping[str, str] | None = None
 
     @property
     def remote(self) -> str | None:
@@ -63,8 +66,15 @@ class FakeBoard:
         what `respond` returns for the call)."""
         self._rules.append((text, raises or respond or Completed(returncode, stdout, stderr)))
 
-    def __call__(self, argv: Sequence[str], *, input: bytes | None = None) -> Completed:
-        call = Call(list(argv), input)
+    def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        input: bytes | None = None,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Completed:
+        call = Call(list(argv), input, cwd, env)
         self.calls.append(call)
         if self.unreachable and _reaches_board(call):
             return UNREACHABLE

@@ -15,11 +15,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
-from fakes import Call, FakeBoard
+from fakes import UNREACHABLE, Call, FakeBoard
 
 from sima_demo import Context, Demo, Host, Problem, StepFailed
 from sima_demo.boards import Board
-from sima_demo.remote import COPY_EXCLUDES, Completed, copy_fingerprint
+from sima_demo.remote import COPY_EXCLUDES, CommandFailed, Completed, copy_fingerprint
 from sima_demo.safety import UnsafeDelete, board_delete_command
 from sima_demo.state import load_up
 
@@ -385,12 +385,96 @@ def test_a_step_that_fixes_nothing_is_reported_after_its_fix(world: World):
 def test_a_demo_step_needs_a_check_and_a_fix_unless_it_only_reports(world: World):
     demo, _ = make_demo(world)
     demo.step("half", readme="Half")
+    assert world.run(demo, "--help").code == 0  # help needs no complete steps
     with pytest.raises(ValueError, match="half"):
         world.run(demo, "setup", "--check")
     with pytest.raises(ValueError, match="readme"):
         demo.step("unknown")
     with pytest.raises(ValueError, match="only reports"):
         demo.step("report", readme="Report", fixable=False).fix(lambda ctx: None)
+
+
+def test_a_check_that_fails_is_listed_as_a_problem(world: World):
+    demo, _ = make_demo(world)
+    failures = {
+        "board-tool": CommandFailed("`probe` on the board failed with exit status 3: no probe", 3),
+        "own-check": StepFailed("the cats folder is unreadable"),
+        "host-file": PermissionError(13, "Permission denied", "/workspace/x"),
+    }
+    for name, error in failures.items():
+
+        def fails(ctx: Context, error: Exception = error) -> None:
+            raise error
+
+        demo.step(name, readme="Odd", fixable=False).check(fails)
+    result = world.run(demo, "setup", "--check")
+    assert result.code == 1
+    assert result.lines[-3:] == [
+        "  missing   board-tool: board-tool could not be checked: `probe` on the board failed "
+        "with exit status 3: no probe [README.md, Requirements: Odd]",
+        "  missing   own-check: own-check could not be checked: the cats folder is unreadable "
+        "[README.md, Requirements: Odd]",
+        "  missing   host-file: host-file could not be checked: [Errno 13] Permission denied: "
+        "'/workspace/x' [README.md, Requirements: Odd]",
+    ]
+
+
+def test_setup_log_has_each_run_and_what_its_fixes_did(world: World):
+    demo, parts = make_demo(world)
+    parts.download_fails = True
+    assert world.run(demo, "setup").code == 1
+    log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
+    assert f"./demo.py setup on {TARGET}:22\n" in log
+    assert "model: models/m.bin is missing: fixing\n" in log
+    assert (
+        "model: model could not be made ready: the download failed (./demo.py logs setup)\n" in log
+    )
+    parts.download_fails = False
+    parts.insight.up = False
+    assert world.run(demo, "up").code == 1
+    log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
+    assert f"./demo.py up on {TARGET}:22\n" in log
+    assert "model: fixed\n" in log
+    assert f"insight: Insight does not answer at {HOST_IP} (setup cannot fix this)\n" in log
+
+
+def test_a_fix_runs_its_tools_with_their_output_in_the_setup_log(world: World):
+    demo, _ = make_demo(world)
+    world.fake.on("npm run build", returncode=1, stdout="building\n", stderr="npm ERR! no src\n")
+
+    @demo.step("page", readme="Page").check
+    def page_built(ctx: Context) -> str | None:
+        return "the page is not built"
+
+    @demo.step("page").fix
+    def build_page(ctx: Context) -> None:
+        ctx.run_logged(["npm", "ci"], cwd=ctx.checkout / "ui", input=b"a-secret-token")
+        ctx.run_logged(["npm", "run", "build"], cwd=ctx.checkout / "ui", env={"PATH": "/node"})
+
+    result = world.run(demo, "setup")
+    assert (
+        "  missing   page: page could not be made ready: npm failed with exit status 1: npm ERR! "
+        "no src (./demo.py logs setup) [README.md, Requirements: Page]" in result.lines
+    )
+    log = world.run(demo, "logs", "setup").out
+    ui = world.checkout / "ui"
+    assert f"$ npm ci (in {ui})\n[exit status 0]\n" in log
+    assert f"$ npm run build (in {ui})\nbuilding\nnpm ERR! no src\n[exit status 1]\n" in log
+    assert "a-secret-token" not in log
+    ci, build = [call for call in world.fake.calls if call.argv[0] == "npm"][:2]
+    assert (ci.cwd, ci.env, ci.input) == (ui, None, b"a-secret-token")
+    assert build.env == {**world.environ, "PATH": "/node"}
+
+
+def test_ctrl_c_outside_the_wait_ends_with_130(world: World):
+    demo, _ = make_demo(world)
+
+    @demo.step("slow", readme="Slow", fixable=False).check
+    def interrupted(ctx: Context) -> None:
+        raise KeyboardInterrupt
+
+    result = world.run(demo, "setup", "--check")
+    assert result.code == 130 and result.err.endswith("demo.py: interrupted\n")
 
 
 # --- up -------------------------------------------------------------------------------------------
@@ -549,6 +633,36 @@ def test_down_stops_an_app_whose_start_lost_its_connection(world: World):
     assert world.run(demo, "down").code == 0 and world.app is None
 
 
+def test_up_keeps_its_record_while_the_recorded_board_does_not_answer(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.fake.on("grep -lzx", respond=lambda call: UNREACHABLE)  # silent since setup's checks
+    world.clear_calls()
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert result.err == (
+        f"demo.py: the board does not answer at {TARGET}:22: the demo may still run there; "
+        "./demo.py status, or ./demo.py down when it answers\n"
+    )
+    assert world.up_file.exists() and world.started() == []
+
+
+def test_up_records_the_settings_that_status_and_down_use(world: World):
+    class Channel:
+        name = "channel"
+
+        def status(self, ctx: Context) -> str:
+            return f"OK on {ctx.settings['CHANNEL']}"
+
+    demo, _ = make_demo(world, status_parts=[Channel()])
+    ready(world, demo)
+    assert world.run(demo, "up", "--set", "CHANNEL=3").code == 0
+    assert load_up(world.up_file).settings == {"CHANNEL": "3"}
+    world.environ["SIMA_DEMO_CHANNEL"] = "4"
+    assert "channel    OK on 3" in world.run(demo, "status", "--set", "CHANNEL=5").lines
+
+
 # --- down -----------------------------------------------------------------------------------------
 
 
@@ -696,6 +810,8 @@ def test_logs(world: World):
     demo, _ = make_demo(world)
     no_log = world.run(demo, "logs")
     assert no_log.code == 1 and "no app log yet" in no_log.err
+    no_setup_log = world.run(demo, "logs", "setup")
+    assert no_setup_log.code == 1 and "no setup log yet" in no_setup_log.err
     ready(world, demo)
     world.run(demo, "up")
     log = world.checkout / ".demo" / "logs" / "app.log"
@@ -706,7 +822,7 @@ def test_logs(world: World):
     del world.environ["DEMO_LOG_LINES"]
     world.environ["LINES"] = "5"  # a terminal's LINES
     assert len(world.run(demo, "logs", "app").lines) == 50
-    assert world.run(demo, "logs", "setup").code == 1  # the steps wrote nothing to it
+    assert f"./demo.py setup on {TARGET}:22" in world.run(demo, "logs", "setup").out
     (world.checkout / ".demo" / "logs" / "setup.log").write_text("built\n")
     assert world.run(demo, "logs", "setup").out == "built\n"
     world.environ["DEMO_LOG_LINES"] = "many"
@@ -824,6 +940,37 @@ def test_copy_mode_stops_the_app_before_it_copies_a_changed_checkout(world: Worl
     start = next(i for i, text in enumerate(texts) if "setsid nohup" in text)
     assert term < rsync < start
     assert world.app not in (None, first)
+
+
+def test_copy_mode_keeps_the_app_when_only_python_caches_appear(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    cache = world.checkout / "board" / "tracker_demo" / "__pycache__"
+    cache.mkdir()
+    (cache / "__main__.cpython-313.pyc").write_bytes(b"cache")
+    (world.checkout / "board" / "loose.pyc").write_bytes(b"cache")
+    world.clear_calls()
+    assert world.run(demo, "up").code == 0
+    assert world.started() == [] and world.kills() == []
+
+
+def test_copy_mode_keeps_its_record_and_copies_nothing_when_the_app_does_not_stop(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    running = world.app
+    (world.checkout / "board" / "tracker_demo" / "server.py").write_text("# changed\n")
+    world.stubborn = True
+    world.fake.on("kill -KILL", returncode=0)  # and KILL does not end it either
+    world.clear_calls()
+    result = world.run(demo, "up")
+    assert result.code == 1 and "could not make sure the app stopped" in result.err
+    assert load_up(world.up_file).instance == running
+    assert not [argv for argv in world.fake.host_commands if argv[0] == "rsync" and "-a" in argv]
+    assert world.started() == []
 
 
 def test_copy_mode_logs_come_from_the_board_also_after_down(world: World):

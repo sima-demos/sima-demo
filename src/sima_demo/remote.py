@@ -13,7 +13,7 @@ import posixpath
 import re
 import shlex
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -84,18 +84,39 @@ class Completed:
 
 
 class Runner(Protocol):
-    def __call__(self, argv: Sequence[str], *, input: bytes | None = None) -> Completed: ...
+    def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        input: bytes | None = None,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Completed: ...
 
 
 def _text(output: bytes) -> str:
     return output.decode("utf-8", errors="replace")
 
 
-def run_process(argv: Sequence[str], *, input: bytes | None = None) -> Completed:
-    """The real Runner: `argv` without a shell, stdin from `input` (empty when None), output
-    captured. A program that is not installed exits 127, as in a shell."""
+def run_process(
+    argv: Sequence[str],
+    *,
+    input: bytes | None = None,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Completed:
+    """The real Runner: `argv` without a shell, stdin from `input` (empty when None), in `cwd`
+    with the environment `env` (None: this process's), output captured. A program that is not
+    installed exits 127, as in a shell."""
     try:
-        done = subprocess.run(list(argv), input=input or b"", capture_output=True, check=False)
+        done = subprocess.run(
+            list(argv),
+            input=input or b"",
+            capture_output=True,
+            check=False,
+            cwd=cwd,
+            env=None if env is None else dict(env),
+        )
     except FileNotFoundError:
         return Completed(127, "", f"{argv[0]}: command not found\n")
     return Completed(done.returncode, _text(done.stdout), _text(done.stderr))
@@ -213,9 +234,16 @@ def check_board_folder(folder: str, *, home: str) -> str:
     return folder
 
 
+FINGERPRINT_SKIPS = ("__pycache__",)  # folders Python writes as it runs, wherever they are
+
+
 def copy_fingerprint(src: Path, excludes: Sequence[str]) -> str:
-    """A hash of what a push of `src` without `excludes` copies: every path's name, type, size
-    and modification time. It changes when a file is added, removed or written."""
+    """A hash of the files a push of `src` without `excludes` copies: each file's (and symlink's)
+    path, type, size and modification time, so it changes when one is added, removed or written.
+
+    Folders' own times are left out, and so are Python's caches (`__pycache__`, `*.pyc`), which
+    an app run over NFS writes into the checkout without changing what it is.
+    """
     excluded = {_exclude(path) for path in excludes}
     digest = hashlib.sha256()
     for top, folders, files in os.walk(src):
@@ -224,8 +252,16 @@ def copy_fingerprint(src: Path, excludes: Sequence[str]) -> str:
         def inside(name: str, relative: str = relative) -> str:
             return name if relative == "." else f"{relative}/{name}"
 
-        folders[:] = sorted(name for name in folders if inside(name) not in excluded)
-        for name in sorted([*folders, *(name for name in files if inside(name) not in excluded)]):
+        folders[:] = sorted(
+            name
+            for name in folders
+            if inside(name) not in excluded and name not in FINGERPRINT_SKIPS
+        )
+        linked = [name for name in folders if os.path.islink(os.path.join(top, name))]
+        kept = [
+            name for name in files if inside(name) not in excluded and not name.endswith(".pyc")
+        ]
+        for name in sorted([*linked, *kept]):
             info = os.lstat(os.path.join(top, name))
             entry = f"{inside(name)}\0{info.st_mode}\0{info.st_size}\0{info.st_mtime_ns}\n"
             digest.update(entry.encode("utf-8", errors="surrogateescape"))

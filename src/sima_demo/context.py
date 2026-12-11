@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import os
 import posixpath
+import shlex
 import shutil
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -22,6 +23,7 @@ from sima_demo.boards import Board
 from sima_demo.remote import (
     COPY_EXCLUDES,
     CheckoutMode,
+    Completed,
     Remote,
     Runner,
     board_folder,
@@ -31,6 +33,7 @@ from sima_demo.remote import (
 )
 from sima_demo.safety import board_delete_command, guarded_delete
 from sima_demo.state import Fetch, StateError, UpRecord, urlopen_fetch
+from sima_demo.steps import StepFailed
 
 if TYPE_CHECKING:
     from sima_demo.demo import Demo
@@ -200,6 +203,38 @@ class Context:
     def log_path(self, part: str) -> Path:
         """The host's log of `part` (e.g. setup), which `./demo.py logs <part>` shows."""
         return self.host_state / "logs" / f"{part}.log"
+
+    def log_setup(self, text: str) -> None:
+        """Append `text` as a line to setup.log."""
+        log = self.log_path("setup")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as file:
+            file.write(text.rstrip("\n") + "\n")
+
+    def run_logged(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        input: bytes | None = None,
+        check: bool = True,
+    ) -> Completed:
+        """Run a host tool for a fix, its command line and output appended to setup.log.
+
+        `env` adds to the host's environment; `input` (where a secret goes) is never logged. A
+        failure raises StepFailed naming the tool, unless `check` is False.
+        """
+        environment = None if env is None else {**self.host.environ, **env}
+        result = self.host.runner(list(argv), input=input, cwd=cwd, env=environment)
+        where = f" (in {cwd})" if cwd is not None else ""
+        status = f"exit status {result.returncode}"
+        self.log_setup(f"$ {shlex.join(argv)}{where}\n{result.stdout}{result.stderr}[{status}]")
+        if check and result.returncode != 0:
+            lines = [line for line in result.stderr.splitlines() if line.strip()]
+            why = f": {lines[-1].strip()}" if lines else ""
+            raise StepFailed(f"{argv[0]} failed with {status}{why}")
+        return result
 
     def delete_host(self, path: Path | str) -> None:
         """Delete `path` on the host, only strictly inside the checkout's `.demo`."""

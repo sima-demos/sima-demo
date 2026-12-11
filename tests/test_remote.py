@@ -18,6 +18,7 @@ from sima_demo.remote import (
     TarTransfer,
     board_folder,
     choose_transfer,
+    copy_fingerprint,
     probe_checkout,
     run_process,
 )
@@ -424,3 +425,23 @@ def test_a_failing_swap_is_a_command_failure_and_the_last_step(transfer_type, st
         push(fake, transfer_type)
     assert "mv --" in fake.calls[-1].text
     assert len(fake.calls) == 4
+
+
+def test_the_fingerprint_follows_files_not_folders_or_python_caches(tmp_path: Path):
+    (tmp_path / "board" / "app").mkdir(parents=True)
+    (tmp_path / "board" / "app" / "__main__.py").write_text("main")
+    (tmp_path / ".demo").mkdir()
+    fingerprint = copy_fingerprint(tmp_path, COPY_EXCLUDES)
+    (tmp_path / "board" / "app" / "__pycache__").mkdir()
+    (tmp_path / "board" / "app" / "__pycache__" / "x.cpython-313.pyc").write_bytes(b"c")
+    (tmp_path / "board" / "x.pyc").write_bytes(b"c")
+    (tmp_path / "board" / "empty").mkdir()
+    (tmp_path / ".demo" / "up.json").write_text("{}")
+    assert copy_fingerprint(tmp_path, COPY_EXCLUDES) == fingerprint
+    (tmp_path / "board" / "empty" / "new.py").write_text("new")
+    added = copy_fingerprint(tmp_path, COPY_EXCLUDES)
+    assert added != fingerprint
+    (tmp_path / "board" / "empty" / "new.py").unlink()
+    assert copy_fingerprint(tmp_path, COPY_EXCLUDES) == fingerprint
+    (tmp_path / "board" / "app" / "__main__.py").write_text("changed")
+    assert copy_fingerprint(tmp_path, COPY_EXCLUDES) != fingerprint
