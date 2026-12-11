@@ -469,11 +469,13 @@ class Context:
         """In nfs mode, run as root: give the app's folder and its `logs` to the board user, so
         the app can write its log and state there (up calls it before every start).
 
-        Root makes them inside its own `.demo` when the folder is not there yet; in a folder
-        that is there it makes nothing (the board's start makes `logs`). Each must be a folder
-        exactly where it should be (no symlink, resolved); `logs` gets the board user first, the
-        folder last, never following a symlink. As any other user, or in copy mode, nothing
-        happens and nothing is checked: the board's start makes them.
+        Only while the folder is root's: root makes it inside its own `.demo` when it is not
+        there, adds `logs` and gives `logs` first, the folder last, never following a symlink. A
+        folder the board user owns already is left alone (the board's start makes `logs` in it);
+        one another user owns (another board's) is refused, since root changes no owner in
+        someone else's folder. Each must be a folder exactly where it should be (no symlink,
+        resolved). As any other user, or in copy mode, nothing happens and nothing is checked:
+        the board's start makes them.
         """
         if self.host.euid() != 0 or self.mode != "nfs":
             return
@@ -487,13 +489,19 @@ class Context:
 
         folder, logs = self.app_folder, self.app_folder / "logs"
         uid, gid = self._board_ids
-        in_place(self.host_state)  # root's: what root makes in it stays there
+        in_place(self.host_state)
         if not os.path.lexists(folder):
             folder.mkdir()
-            logs.mkdir()
-        children = [logs] if os.path.lexists(logs) else []
-        # The folder last; it is root's only on the up that made it, later the board user's.
-        for path in (*children, folder):
+        owner = os.lstat(in_place(folder)).st_uid
+        if owner == uid:
+            return  # given by an earlier up
+        if owner != 0:
+            raise StepFailed(
+                f"the app's folder {folder} belongs to user {owner}, not to the board's user "
+                f"{uid}: ./demo.py down, then remove {folder}"
+            )
+        logs.mkdir(exist_ok=True)
+        for path in (logs, folder):  # the folder last, while it is still root's
             self.host.chown(str(in_place(path)), uid, gid)
 
     def _host_delete_path(self, path: Path | str) -> str:

@@ -144,14 +144,16 @@ root-owned folder nor read a file only its owner may read, such as a page's key 
 So the board writes to one folder only, the app's: `.demo/app` (`DEMO_STATE_DIR`, with its
 `logs/app.log`). When `./demo.py` runs as root and the checkout is nfs, `up` gives that folder and
 its `logs` to the board's user (its user and group ids, asked once per run) before the app starts:
-it makes them inside `.demo` when the folder is not there yet (in one that is, it makes nothing: the
-app's start makes `logs`), checks that each is a folder exactly where it should be (no symlink) and
-changes the owner of `logs` first and of the folder last, never through a symlink. Everything else
-in `.demo` stays root's: the lock, `up.json`, `logs/setup.log`, the board-side base in `board-lib`,
-downloads and tools. That is the boundary: after giving the app's folder away, the library makes,
-writes and deletes nothing in it (its guarded deletes refuse it), and `./demo.py logs app` reads the
-log there without following a symlink. As any other user, or in copy mode (the board then owns its
-copy on the board), nothing is given and nothing checked.
+it makes the folder when it is missing and, while the folder is root's (never given), adds `logs`,
+checks that each is a folder exactly where it should be (no symlink) and changes the owner of `logs`
+first and of the folder last, never through a symlink. A folder the board's user owns already is
+left alone (the app's start makes `logs` in it); one another user owns (another board's) is refused:
+`./demo.py down`, then remove `.demo/app`. Everything else in `.demo` stays root's: the lock,
+`up.json`, `logs/setup.log`, the board-side base in `board-lib`, downloads and tools. That is the
+boundary: after giving the app's folder away, the library makes, writes and deletes nothing in it
+(its guarded deletes refuse it), and `./demo.py logs app` reads the log there without following a
+symlink. As any other user, or in copy mode (the board then owns its copy on the board), nothing is
+given and nothing checked.
 
 sima-demo v0.2.4 gave the whole `.demo` and `.demo/logs` to the board's user. As root, `setup`,
 `up` and `down` take them back first (when someone else than root and the checkout's owner owns

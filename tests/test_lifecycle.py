@@ -83,6 +83,10 @@ class World:
     certificate_fails: bool = False  # the page shows another certificate than the demo's
     euid: int = 1000  # the host's user: root is 0
     given: list[tuple[str, int, int, int]] = field(default_factory=list)  # chown: path, ids, starts
+    # As root (`as_root`): the owners os.lstat reports in the test's folder, which a test cannot
+    # chown; a path not listed is root's. The host's chown updates them.
+    owners: dict[Path, int] = field(default_factory=dict)
+    monkeypatch: pytest.MonkeyPatch | None = None
 
     def __post_init__(self):
         self.checkout = self.root / "workspace" / "demo-template"
@@ -174,8 +178,26 @@ class World:
 
     def chown(self, path: str, uid: int, gid: int) -> None:
         """The host's chown: records the path, the ids and how many starts came before; changes
-        nothing."""
+        only the owner os.lstat reports as root (`owners`)."""
         self.given.append((path, uid, gid, len(self.started())))
+        self.owners[Path(path)] = uid
+
+    def run_as_root(self) -> None:
+        """The host runs as root: what it made in the test's folder is root's, unless `owners`
+        says otherwise."""
+        self.euid = 0
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            result = real(path, *args, **kwargs)
+            where = Path(os.fspath(path))
+            if not where.is_relative_to(self.root):
+                return result
+            fields = list(result)
+            fields[4] = self.owners.get(where, 0)  # st_uid
+            return os.stat_result(fields)
+
+        self.monkeypatch.setattr(os, "lstat", lstat)
 
     def started(self) -> list[str]:
         return [command for command in self.fake.remote_commands if "setsid nohup" in command]
@@ -279,8 +301,8 @@ def make_demo(world: World, **options) -> tuple[Demo, Parts]:
 
 
 @pytest.fixture
-def world(tmp_path: Path) -> World:
-    return World(tmp_path)
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    return World(tmp_path, monkeypatch=monkeypatch)
 
 
 def ready(world: World, demo: Demo) -> None:
@@ -1568,7 +1590,7 @@ BOARD_IDS = "1001\n1002\n"  # the board user's `id -u` and `id -g`
 
 
 def as_root(world: World) -> None:
-    world.euid = 0
+    world.run_as_root()
     world.fake.on("id -u", stdout=BOARD_IDS)
 
 
@@ -1591,20 +1613,40 @@ def test_up_as_root_in_nfs_mode_gives_the_board_user_the_app_s_folder_and_its_lo
     assert world.started() and f"DEMO_STATE_DIR={app} " in world.started()[0]
 
 
-def test_up_as_root_gives_the_app_s_folder_again_and_creates_nothing_in_it_once_made(world: World):
+def test_up_as_root_gives_nothing_once_the_app_s_folder_is_the_board_users(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)
     as_root(world)
     world.run(demo, "up")
     world.given.clear()
-    assert world.run(demo, "up").code == 0  # adopts the running app: nothing changes
-    assert world.given == []
-    app = app_folder(world)
-    (app / "logs").rmdir()  # what the board's start makes again itself
-    world.app = None
+    world.app = None  # a new start
     assert world.run(demo, "up").code == 0
-    assert world.given == [(str(app), 1001, 1002, 1)]
-    assert not (app / "logs").exists()
+    assert (app_folder(world) / "logs").is_dir()
+    assert world.given == [] and world.started()
+
+
+def test_up_as_root_gives_an_app_folder_root_made_but_never_gave_and_makes_its_logs(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    app = app_folder(world)
+    app.mkdir()  # an up that stopped before its chown
+    assert world.run(demo, "up").code == 0
+    assert world.given == [(str(app / "logs"), 1001, 1002, 0), (str(app), 1001, 1002, 0)]
+
+
+def test_up_as_root_refuses_an_app_folder_of_another_user_and_gives_nothing_in_it(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    app = app_folder(world)
+    (app / "logs").mkdir(parents=True)
+    world.owners[app] = 4242  # the user of another board
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert "belongs to user 4242, not to the board's user 1001" in result.err
+    assert "./demo.py down, then remove" in result.err
+    assert world.given == [] and world.started() == [] and not world.up_file.exists()
 
 
 @pytest.mark.parametrize("where", ["folder", "logs"])
