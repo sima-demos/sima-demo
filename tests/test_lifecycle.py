@@ -1933,11 +1933,12 @@ def test_root_takes_back_a_demo_folder_and_logs_that_the_board_user_owns(
     ready(world, demo)
     as_root(world)
     state = world.checkout / ".demo"
-    owned_by(monkeypatch, {state: 1001, state / "logs": 1001})
+    stranger = os.getuid() + 4242  # neither root nor the checkout's owner, whoever runs the test
+    owned_by(monkeypatch, {state: stranger, state / "logs": stranger})
     result = world.run(demo, verb)
     assert result.code == 0, result.err
     assert world.given[:2] == [(str(state), 0, 0, 0), (str(state / "logs"), 0, 0, 0)]
-    assert "the checkout's .demo belonged to user 1001" in result.err
+    assert f"the checkout's .demo belonged to user {stranger}" in result.err
 
 
 def test_root_leaves_a_demo_folder_of_the_checkouts_owner_or_of_root_as_it_is(
@@ -1957,7 +1958,8 @@ def test_another_user_takes_nothing_back(world: World, monkeypatch):
     demo, _ = make_demo(world)
     ready(world, demo)
     state = world.checkout / ".demo"
-    owned_by(monkeypatch, {state: 1001, state / "logs": 1001})
+    stranger = os.getuid() + 4242
+    owned_by(monkeypatch, {state: stranger, state / "logs": stranger})
     assert world.run(demo, "setup").code == 0
     assert world.given == []
 
