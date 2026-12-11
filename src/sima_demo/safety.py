@@ -53,6 +53,8 @@ def _root_parts(root: str, homes: Sequence[str]) -> list[str]:
 
 def check_delete_root(root: str, *, homes: Sequence[str]) -> str:
     """`root` normalised, when deletes may happen inside it (the checks on strings alone)."""
+    if isinstance(homes, str):
+        raise TypeError("homes is a sequence of home folders, not one string")
     return _join(_root_parts(root, homes))
 
 
@@ -93,9 +95,10 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
     `path` and `root` get the same string checks as in `check_delete_path`, with `home` the board
     user's home folder. On the board the command does nothing if `path` does not exist, and
     deletes it only after all of these succeeded: `path` is not a symlink, its parent folder
-    resolves to exactly its own name (no symlink anywhere above it), `$HOME` is set and resolves,
-    and neither `$HOME` nor its resolved form is `path` or inside it. Anything else, including a
-    test that errors, ends in a refusal on stderr and a failing exit status.
+    resolves to exactly its own name (no symlink anywhere above it), `$HOME` is an absolute path
+    that resolves, and neither `$HOME` nor its resolved form is `path` or inside it. `cd` runs
+    with an empty `CDPATH`, so it prints nothing a comparison could trip over. Anything else,
+    including a test that errors, ends in a refusal on stderr and a failing exit status.
     """
     parts, _ = _checked_parts(path, root, home)
     normalised = _join(parts)
@@ -110,11 +113,12 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
     return (
         f"if [ ! -e {target} ] && [ ! -L {target} ]; then true; "
         f"elif [ ! -L {target} ] "
-        f'&& [ "$(cd -P {parent} 2>/dev/null && pwd -P)" = {parent} ] '
-        f'&& [ -n "$HOME" ]; then '
+        f'&& [ "$(CDPATH= cd -P {parent} 2>/dev/null && pwd -P)" = {parent} ] '
+        f'&& case "$HOME" in /*) true;; *) false;; esac; then '
         f'case "$HOME/" in {target}/*) {contains_home};; '
-        f'*) case "$(cd -P "$HOME" 2>/dev/null && pwd -P)/" in {target}/*) {contains_home};; '
+        f'*) case "$(CDPATH= cd -P "$HOME" 2>/dev/null && pwd -P)/" in '
+        f"{target}/*) {contains_home};; "
         f"/?*/) rm -rf -- {target};; "
         f"*) {refuse('$HOME does not resolve to a folder below /')};; esac;; esac; "
-        f"else {refuse('it or a folder above it is a symlink, or $HOME is not set')}; fi"
+        f"else {refuse('it or a folder above it is a symlink, or $HOME is not absolute')}; fi"
     )

@@ -125,6 +125,11 @@ def test_root_is_compared_normalised():
     assert check_delete_path(ROOT + "/a", ROOT + "//./", home=HOME) == ROOT + "/a"
 
 
+def test_check_delete_root_takes_homes_as_a_sequence_not_a_string():
+    with pytest.raises(TypeError, match="not one string"):
+        check_delete_root(ROOT, homes=HOME)
+
+
 def test_check_delete_root():
     assert check_delete_root("/data//demos/", homes=()) == "/data/demos"
     assert check_delete_root(BOARD_ROOT, homes=[BOARD_HOME]) == BOARD_ROOT
@@ -231,14 +236,14 @@ def test_board_delete_command_is_exactly_this():
 
     assert board_delete_command(p, d, home=BOARD_HOME) == (
         f"if [ ! -e {p} ] && [ ! -L {p} ]; then true; "
-        f'elif [ ! -L {p} ] && [ "$(cd -P {d} 2>/dev/null && pwd -P)" = {d} ] '
-        f'&& [ -n "$HOME" ]; then '
+        f'elif [ ! -L {p} ] && [ "$(CDPATH= cd -P {d} 2>/dev/null && pwd -P)" = {d} ] '
+        f'&& case "$HOME" in /*) true;; *) false;; esac; then '
         f'case "$HOME/" in {p}/*) {refuse("it is or contains $HOME")};; '
-        f'*) case "$(cd -P "$HOME" 2>/dev/null && pwd -P)/" in '
+        f'*) case "$(CDPATH= cd -P "$HOME" 2>/dev/null && pwd -P)/" in '
         f"{p}/*) {refuse('it is or contains $HOME')};; "
         f"/?*/) rm -rf -- {p};; "
         f"*) {refuse('$HOME does not resolve to a folder below /')};; esac;; esac; "
-        f"else {refuse('it or a folder above it is a symlink, or $HOME is not set')}; fi"
+        f"else {refuse('it or a folder above it is a symlink, or $HOME is not absolute')}; fi"
     )
 
 
@@ -252,10 +257,12 @@ def test_board_delete_command_reaches_rm_only_after_every_check_succeeded():
     checks = before_rm[before_rm.index("elif ") : before_rm.index("; then case")]
     assert checks.count("&&") == 3  # two join the three tests, one is inside $(cd ... && pwd)
     assert f"[ ! -L {BOARD_PATH} ]" in checks
-    assert f'"$(cd -P {BOARD_ROOT} 2>/dev/null && pwd -P)" = {BOARD_ROOT}' in checks
-    assert '[ -n "$HOME" ]' in checks
+    assert f'"$(CDPATH= cd -P {BOARD_ROOT} 2>/dev/null && pwd -P)" = {BOARD_ROOT}' in checks
+    assert 'case "$HOME" in /*) true;; *) false;; esac' in checks  # only an absolute $HOME
+    # Every cd runs without CDPATH, which could make it print the folder into the comparison.
+    assert command.count("cd -P") == command.count("CDPATH= cd -P") == 2
     # $HOME, given and resolved, is compared before rm; an unresolvable one is refused.
-    assert before_rm.index('case "$HOME/" in') < before_rm.index('"$(cd -P "$HOME"')
+    assert before_rm.index('case "$HOME/" in') < before_rm.index('"$(CDPATH= cd -P "$HOME"')
     assert command.index("rm -rf") < command.index("$HOME does not resolve")
     assert command.count("; false") == 4
 
