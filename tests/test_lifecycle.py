@@ -1614,7 +1614,20 @@ def test_up_as_root_in_copy_mode_gives_nothing(world: World):
     assert world.given == [] and id_probes(world) == []
 
 
-@pytest.mark.parametrize("answer", ["", "1001\n", "x\n1002\n", "-1\n1002\n", "1 2 3\n", "1٣\n2\n"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "",
+        "1001\n",
+        "x\n1002\n",
+        "-1\n1002\n",
+        "1 2 3\n",
+        "1٣\n2\n",
+        "4294967295\n1002\n",  # (uid_t)-1: chown's "leave as it is"
+        "1001\n4294967295\n",
+        "99999999999999999999999\n1002\n",  # too big for chown: OverflowError
+    ],
+)
 def test_up_as_root_fails_before_the_start_when_the_board_user_s_ids_are_no_numbers(
     world: World, answer: str
 ):

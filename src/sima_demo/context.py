@@ -56,6 +56,7 @@ BASE_PACKAGE = Path(importlib.util.find_spec("sima_demo_board").submodule_search
 BASE_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc")  # what is not copied of the base
 # The board user's ids, which a host running as root gives what the board reads and writes.
 BOARD_IDS = "id -u && id -g"
+NO_ID = 2**32 - 1  # (uid_t)-1, which chown reads as "leave as it is"; ids are below it
 
 
 # A DevKit's NVMe drive, when it has one; the board's data (models, voices, venvs) goes there.
@@ -373,9 +374,11 @@ class Context:
     @cached_property
     def _board_ids(self) -> tuple[int, int]:
         """The board user's user and group id, asked once per context; an answer that is not
-        two numbers raises BoardError."""
+        two ids (numbers below `NO_ID`) raises BoardError."""
         answer = self.remote.run(BOARD_IDS).stdout.split()
-        if len(answer) != 2 or not all(word.isascii() and word.isdigit() for word in answer):
+        if len(answer) != 2 or not all(
+            word.isascii() and word.isdigit() and int(word) < NO_ID for word in answer
+        ):
             raise BoardError(
                 f"the board {self.board.ssh_target} answered {BOARD_IDS!r} with "
                 f"{' '.join(answer)[:100]!r}, not its user's and group's ids"
