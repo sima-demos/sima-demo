@@ -51,6 +51,11 @@ NFS_BASE = "board-lib"
 BASE_PACKAGE = Path(importlib.util.find_spec("sima_demo_board").submodule_search_locations[0])
 
 
+# A DevKit's NVMe drive, when it has one; the board's data (models, voices, venvs) goes there.
+NVME = "/media/nvme"
+# Whether a filesystem is mounted at NVME on the board (the mount table's second field).
+NVME_PROBE = f"grep -qs '^[^ ]* {NVME} ' /proc/self/mounts"
+
 # What every host tool of a fix runs with, so none stops to ask: sima-cli asks whether to update
 # when it is outdated.
 NO_PROMPTS = {"SIMA_CLI_CHECK_FOR_UPDATE": "0"}
@@ -238,6 +243,22 @@ class Context:
         if not seen:
             raise BoardError(f"{where} is empty: pass the host's address to the app yourself")
         return check_address(seen, where)
+
+    @cached_property
+    def board_data_dir(self) -> str:
+        """Where the demo keeps big data on the board (models, voices, a venv): the NVMe drive
+        (`/media/nvme`) when a filesystem is mounted there, else the board user's home (a DevKit
+        with its eMMC only). Asked once per context; a home folder that is `/` or that the
+        library cannot use raises BoardError."""
+        if self.remote.run(NVME_PROBE, check=False).returncode == 0:
+            return NVME
+        home = self.remote.home()  # absolute and normalised
+        if home == "/":
+            raise BoardError(
+                f"the board {self.board.ssh_target} reports the home folder /, which is no place "
+                "for the demo's data"
+            )
+        return home
 
     def say(self, text: str) -> None:
         self.host.say(text)

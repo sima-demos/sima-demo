@@ -13,6 +13,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,8 +22,14 @@ from fakes import UNREACHABLE, Call, FakeBoard
 
 from sima_demo import Context, Demo, Host, Problem, StepFailed
 from sima_demo.boards import Board, BoardError
-from sima_demo.context import BASE_PACKAGE
-from sima_demo.remote import COPY_EXCLUDES, CommandFailed, Completed, copy_fingerprint
+from sima_demo.context import BASE_PACKAGE, NVME_PROBE
+from sima_demo.remote import (
+    COPY_EXCLUDES,
+    BoardUnreachable,
+    CommandFailed,
+    Completed,
+    copy_fingerprint,
+)
 from sima_demo.safety import UnsafeDelete, board_delete_command
 from sima_demo.state import load_up
 from sima_demo.testing import Clock
@@ -998,6 +1005,62 @@ def test_an_ssh_host_runs_as_its_config_says_and_its_page_is_at_its_address(worl
     assert f"page       {PAGE}" in world.run(demo, "status").lines
     # the paired board by another name: the pairing's host address
     assert f"DEMO_INSIGHT_HOST={HOST_IP} " in world.started()[0]
+
+
+def test_the_board_data_dir_is_the_nvme_drive_when_one_is_mounted(world: World):
+    demo, _ = make_demo(world)
+    world.fake.on("/proc/self/mounts", returncode=0)
+    ctx = Context(demo, world.host(), Board(host=BOARD_IP), {})
+    assert ctx.board_data_dir == "/media/nvme"
+    assert ctx.board_data_dir == "/media/nvme"
+    probes = [command for command in world.fake.remote_commands if "/proc/self/mounts" in command]
+    assert probes == [NVME_PROBE]  # asked once per context
+
+
+def test_the_board_data_dir_without_an_nvme_drive_is_the_board_users_home(world: World):
+    demo, _ = make_demo(world)
+    world.fake.on("/proc/self/mounts", returncode=1)
+    world.fake.home = "/home/demo-user"
+    assert Context(demo, world.host(), Board(host=BOARD_IP), {}).board_data_dir == (
+        "/home/demo-user"
+    )
+
+
+@pytest.mark.parametrize("home", ["", "/", "relative", "/home/../etc"])
+def test_a_home_the_board_data_dir_cannot_use_is_refused(world: World, home: str):
+    demo, _ = make_demo(world)
+    world.fake.on("/proc/self/mounts", returncode=1)
+    world.fake.home = home
+    with pytest.raises(BoardError, match="home folder"):
+        _ = Context(demo, world.host(), Board(host=BOARD_IP), {}).board_data_dir
+
+
+def test_the_board_data_dir_of_a_board_that_does_not_answer(world: World):
+    demo, _ = make_demo(world)
+    world.fake.unreachable = True
+    with pytest.raises(BoardUnreachable):
+        _ = Context(demo, world.host(), Board(host=BOARD_IP), {}).board_data_dir
+
+
+@pytest.mark.parametrize(
+    ("mounts", "mounted"),
+    [
+        ("/dev/nvme0n1p1 /media/nvme ext4 rw,relatime 0 0\n", True),
+        ("/dev/mmcblk0p2 / ext4 rw 0 0\n/dev/nvme0n1p1 /media/nvme ext4 rw 0 0\n", True),
+        ("/dev/mmcblk0p2 / ext4 rw 0 0\n", False),
+        ("/dev/nvme0n1p1 /media/nvme0 ext4 rw 0 0\n", False),
+        ("/dev/nvme0n1p1 /media/nvme/data ext4 rw 0 0\n", False),
+        ("/media/nvme /mnt ext4 rw 0 0\n", False),
+    ],
+)
+def test_the_nvme_probe_finds_only_a_filesystem_mounted_at_media_nvme(
+    tmp_path: Path, mounts: str, mounted: bool
+):
+    table = tmp_path / "mounts"
+    table.write_text(mounts)
+    probe = NVME_PROBE.replace("/proc/self/mounts", str(table))
+    assert probe != NVME_PROBE
+    assert (subprocess.run(["sh", "-c", probe], check=False).returncode == 0) is mounted
 
 
 # --- the board up used ----------------------------------------------------------------------------

@@ -155,9 +155,10 @@ no status.
 The `ctx` gives the board (`ctx.board`, `ctx.remote.run("...")`), the checkout and where the demo
 lives on the board (`ctx.mode`, `ctx.board_dir`, `ctx.state_dir`), the settings (`ctx.settings`),
 the host's address as the board reaches it (`ctx.host_address`, see
-[The app's environment](#the-apps-environment)), the page's address (`ctx.page_url`),
-`ctx.run_logged(argv)` for host tools (output goes to `setup.log`), and the guarded deletes
-`ctx.delete_host(path)` and `ctx.delete_board(path)`.
+[The app's environment](#the-apps-environment)), where big data goes on the board
+(`ctx.board_data_dir`, see [The board's data folder](#the-boards-data-folder)), the page's address
+(`ctx.page_url`), `ctx.run_logged(argv)` for host tools (output goes to `setup.log`), and the
+guarded deletes `ctx.delete_host(path)` and `ctx.delete_board(path)`.
 
 Ready-made steps, in `sima_demo.steps`:
 
@@ -223,6 +224,13 @@ The app does not get the settings by themselves: the demo's `env` passes the one
 on ssh's command line (its process list shows them), so secrets go through neither.** `GH_TOKEN`
 (for a private release) comes from the environment only, is passed to tools on stdin or in their
 environment, never on a command line, and is never logged.
+
+## The board's data folder
+
+`ctx.board_data_dir` is where a demo keeps big data on the board (models, voice files, a venv):
+`/media/nvme` when a filesystem is mounted there (a DevKit with its NVMe drive), else the board
+user's home (one with its eMMC only). It is probed once per context; a demo's steps and its `env`
+put their own folder under it, such as `f"{ctx.board_data_dir}/my-demo"`.
 
 ## The app's environment
 
