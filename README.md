@@ -66,7 +66,7 @@ the versions it names.
 | `settings` | none | The demo's settings and their defaults (see [Settings](#settings)). |
 | `env` | none | `ctx -> {name: value}`: the variables the app gets beyond the ones `up` sets (see [The app's environment](#the-apps-environment)). |
 | `page_port` | `8090` | The port of the app's page on the board. `up` passes it as `DEMO_PORT` and waits on `http://<board>:<page_port>/api/health` (`https://` with `page_cert`). |
-| `page_cert` | none | The page's own certificate, a path in the checkout (`.demo/tls/cert.pem`): the page is HTTPS, checked against exactly this certificate (see [An HTTPS page](#an-https-page)). |
+| `page_cert` | none | The page's own certificate, a path in the checkout, outside `.demo` so that copy mode carries it (`tls/cert.pem`, git-ignored): the page is HTTPS, checked against exactly this certificate (see [An HTTPS page](#an-https-page)). |
 | `up_timeout_s` | `120` | How long `up` waits for the app's first results before it fails. An app that loads a model needs more (the template's tracker: 180). |
 | `stop_timeout_s` | `30` | How long `down` waits for the app to end after `TERM` before it kills it. |
 | `python` | `~/pyneat/bin/python` | The board's Python the app runs with (absolute or `~/`), the one `neat()` checks. |
@@ -191,10 +191,14 @@ program for the host ends up on the board. `toolchain="cmake/aarch64.cmake"` (a 
 checkout) passes a toolchain file as `CMAKE_TOOLCHAIN_FILE` instead; it may name the compiler
 itself.
 
-setup builds again when a file in the source folder, the toolchain file or one of those variables
-(`sima_demo.steps.cmake.BUILD_ENV`) changed. Every build configures a fresh build tree in
-`.demo/cmake/<target>` (CMake keeps the environment of its first configure) and replaces the
-program only once it is built, so a failed build leaves the last one and builds again next time.
+setup builds again when a file in the source folder, the toolchain file, one of those variables
+(`sima_demo.steps.cmake.BUILD_ENV`, `PATH` among them) or the compiler's `--version` output
+(`$CXX`, else `aarch64-linux-gnu-g++`) changed. Not covered: the sysroot's contents (a changed
+`SYSROOT` path is), and a compiler that only a toolchain file names. Every build configures a
+fresh build tree in `.demo/cmake/trees/<target>` (CMake keeps the environment of its first
+configure), with as many jobs as the host has CPUs, and replaces the program only once it is
+built, so a failed build leaves the last one and builds again next time. `build_dir` is a folder of
+the checkout outside `.demo` and outside the source folder.
 The CMakeLists.txt leaves the program's output folder to the step (no
 `RUNTIME_OUTPUT_DIRECTORY` of its own):
 
@@ -202,11 +206,20 @@ The CMakeLists.txt leaves the program's output folder to the step (no
 cmake_minimum_required(VERSION 3.16)
 project(my_inference CXX)
 set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET gstreamer-1.0 opencv4)
 add_executable(my-inference main.cpp)
-target_link_libraries(my-inference PRIVATE PkgConfig::DEPS sima_neat)
+target_compile_options(my-inference PRIVATE -Wall -Wextra)  # your warning flags
+target_link_libraries(my-inference PRIVATE PkgConfig::DEPS Threads::Threads sima_neat)
 ```
+
+The Neat SDK also ships a CMake package: `find_package(SimaNeat REQUIRED CONFIG)` and
+`target_link_libraries(my-inference PRIVATE SimaNeat::sima_neat)` in place of the pkg-config lines
+(it needs `SYSROOT`'s `usr/lib/aarch64-linux-gnu` on `CMAKE_PREFIX_PATH`; the SDK's troubleshooting
+page has the snippet).
 
 A demo without C++ leaves the step out and needs neither CMake nor the cross compiler.
 
@@ -231,7 +244,7 @@ environment, never on a command line, and is never logged.
 A page that needs a secure context in the browser (the microphone, the camera) is served over
 HTTPS, usually with a certificate the demo makes itself for the board's address
 (`ctx.board.address`), in a step of its own. `Demo(..., page_port=8443,
-page_cert=".demo/tls/cert.pem")` tells the library: `ctx.page_url` is `https://<board>:8443`, and
+page_cert="tls/cert.pem")` tells the library: `ctx.page_url` is `https://<board>:8443`, and
 `up` and `status` check the page's health against exactly that certificate (and the board's
 address in it), not against the host's certificate authorities and not without a check. A page
 that shows another certificate fails `up` and `status` with a message (another app answers, or the
