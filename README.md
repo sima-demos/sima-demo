@@ -30,7 +30,7 @@ The library is private for now. See [Access](#access-while-the-repository-is-pri
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+ssh://git@github.com/sima-demos/sima-demo@v0.1.3"]
+# dependencies = ["sima-demo @ git+ssh://git@github.com/sima-demos/sima-demo@v0.2.0"]
 # ///
 from sima_demo import Demo
 from sima_demo.steps.board import checkout, neat, pairing
@@ -341,7 +341,7 @@ checkout, and `ctx.host.remover.removed` lists them.
 
 ## Access while the repository is private
 
-The pin `git+ssh://git@github.com/sima-demos/sima-demo@v0.1.3` fetches over ssh with your GitHub
+The pin `git+ssh://git@github.com/sima-demos/sima-demo@v0.2.0` fetches over ssh with your GitHub
 key (an account that can read the repository). In the SDK container, the container user needs
 such a key too (the container sees no host agent unless you forward it). Without access, uv fails
 fetching the library with a `Permission denied (publickey)` error.
