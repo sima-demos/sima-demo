@@ -361,6 +361,7 @@ class _Session:
                 raise Failed(
                     "setup is not complete: fix what is listed above, then run ./demo.py up again"
                 )
+            own_env = None
             if record is not None:
                 recorded = self._recorded(record)
                 try:
@@ -375,6 +376,7 @@ class _Session:
                     if why is None:
                         self._wait_ready(recorded, record)
                         return 0
+                    own_env = self._own_env(ctx)  # a demo's mistake keeps the running app
                     self.host.say(why)
                     self._stop(recorded, record, pids)
                 else:
@@ -382,7 +384,7 @@ class _Session:
                         "the demo up started before is gone (./demo.py logs app): starting it again"
                     )
                 self._forget()
-            record = self._start(ctx)
+            record = self._start(ctx, self._own_env(ctx) if own_env is None else own_env)
             self._wait_ready(ctx, record)
         return 0
 
@@ -397,8 +399,9 @@ class _Session:
             return "the settings changed since up started the demo: stopping it"
         return None
 
-    def _start(self, ctx: Context) -> UpRecord:
-        own_env = self._own_env(ctx)  # a demo's mistake fails before anything is copied
+    def _start(self, ctx: Context, own_env: Mapping[str, str]) -> UpRecord:
+        """Copy (copy mode), place the base, record and start the app with `own_env` (the
+        demo's env, evaluated by the caller before anything changes)."""
         pushed = transport = None
         if ctx.mode == "copy":
             pushed = copy_fingerprint(self.host.checkout, COPY_EXCLUDES)

@@ -712,6 +712,38 @@ def test_up_starts_the_app_again_when_the_settings_changed(world: World):
     assert again.code == 0 and world.started() == [] and world.kills() == []
 
 
+@pytest.mark.parametrize("trouble", ["a bad env name", "no host address"])
+@pytest.mark.parametrize("change", ["settings", "copied checkout"])
+def test_a_restart_whose_env_fails_keeps_the_running_app_and_its_record(
+    world: World, trouble: str, change: str
+):
+    broken = {"env": False}
+
+    def env(ctx: Context) -> dict[str, str]:
+        if broken["env"] and trouble == "a bad env name":
+            return {"BAD NAME": "x"}
+        return {"DEMO_INSIGHT_HOST": ctx.host_address}
+
+    demo, _ = make_demo(world, env=env)
+    ready(world, demo)
+    if change == "copied checkout":
+        copy_mode(world)
+    assert world.run(demo, "up").code == 0
+    running, record = world.app, load_up(world.up_file)
+    broken["env"] = True
+    if trouble == "no host address":  # the board is no longer the paired one by its port
+        world.pairing.write_text(PAIRING.replace("PORT=22", "PORT=2222"))
+    world.clear_calls()
+    if change == "copied checkout":
+        (world.checkout / "board" / "tracker_demo" / "server.py").write_text("# changed\n")
+        result = world.run(demo, "up", "--board", f"sima@{BOARD_IP}")
+    else:
+        result = world.run(demo, "up", "--board", f"sima@{BOARD_IP}", "--set", "channel=3")
+    assert result.code == 1
+    assert world.kills() == [] and world.started() == []
+    assert world.app == running and load_up(world.up_file) == record
+
+
 @pytest.mark.parametrize("name", ["BAD NAME", "1X", "DEMO_INSTANCE", "DEMO_PORT", "PYTHONPATH"])
 def test_an_env_the_demo_cannot_set_fails_before_anything_is_copied_or_recorded(
     world: World, name: str
