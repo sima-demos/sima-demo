@@ -1950,76 +1950,50 @@ def test_a_python_that_raises_is_a_problem_of_the_step_that_needs_it_in_setup(wo
 # --- a checkout whose .demo v0.2.4 gave to the board user -----------------------------------------
 
 
-def owned_by(monkeypatch, owners: dict[Path, int]) -> None:
-    """os.lstat reports `owners`' user id for those paths (a test cannot chown); nothing else
-    changes."""
-    real = os.lstat
-
-    def lstat(path, *args, **kwargs):
-        result = real(path, *args, **kwargs)
-        uid = owners.get(Path(os.fspath(path)))
-        if uid is None:
-            return result
-        fields = list(result)
-        fields[4] = uid  # st_uid
-        return os.stat_result(fields)
-
-    monkeypatch.setattr(os, "lstat", lstat)
-
-
-@pytest.mark.parametrize("verb", ["setup", "up", "down"])
-def test_root_takes_back_a_demo_folder_and_logs_that_the_board_user_owns(
-    world: World, monkeypatch, verb: str
+@pytest.mark.parametrize("verb", ["setup", "up"])
+@pytest.mark.parametrize("given", [".demo", ".demo/logs"])
+def test_root_refuses_a_demo_folder_v0_2_4_gave_to_the_board_user(
+    world: World, verb: str, given: str
 ):
     demo, _ = make_demo(world)
     ready(world, demo)
     as_root(world)
-    state = world.checkout / ".demo"
-    stranger = os.getuid() + 4242  # neither root nor the checkout's owner, whoever runs the test
-    owned_by(monkeypatch, {state: stranger, state / "logs": stranger})
+    world.owners[world.checkout / given] = 1001
     result = world.run(demo, verb)
-    assert result.code == 0, result.err
-    assert world.given[:2] == [(str(state), 0, 0, 0), (str(state / "logs"), 0, 0, 0)]
-    assert f"the checkout's .demo belonged to user {stranger}" in result.err
+    assert result.code == 1
+    assert (
+        "this .demo was given away by sima-demo v0.2.4: ./demo.py down, then remove .demo"
+        in result.err
+    )
+    assert world.given == [] and world.started() == []
 
 
-def test_root_leaves_a_demo_folder_of_the_checkouts_owner_or_of_root_as_it_is(
-    world: World, monkeypatch
-):
+def test_root_downs_a_demo_folder_v0_2_4_gave_away_as_the_refusal_says(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    assert world.run(demo, "up").code == 0
+    as_root(world)
+    world.owners[world.checkout / ".demo"] = 1001
+    assert world.run(demo, "down").code == 0 and world.app is None
+
+
+def test_root_uses_a_demo_folder_of_the_checkouts_owner(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)
     as_root(world)
-    assert world.run(demo, "setup").code == 0  # .demo is the checkout owner's, as tests run
-    state = world.checkout / ".demo"
-    owned_by(monkeypatch, {state: 0, state / "logs": 0})
-    assert world.run(demo, "setup").code == 0
-    assert world.given == []
+    owner = os.stat(world.checkout).st_uid
+    world.owners[world.checkout / ".demo"] = owner
+    world.owners[world.checkout / ".demo" / "logs"] = owner
+    assert world.run(demo, "up").code == 0
 
 
-def test_another_user_takes_nothing_back(world: World, monkeypatch):
+def test_another_user_refuses_nothing(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)
-    state = world.checkout / ".demo"
-    stranger = os.getuid() + 4242
-    owned_by(monkeypatch, {state: stranger, state / "logs": stranger})
-    assert world.run(demo, "setup").code == 0
-    assert world.given == []
-
-
-@pytest.mark.parametrize("which", ["demo folder", "logs"])
-def test_root_refuses_a_demo_folder_or_logs_that_is_a_symlink(world: World, which: str):
-    demo, _ = make_demo(world)
-    outside = world.root / "outside"
-    outside.mkdir()
-    if which == "demo folder":
-        (world.checkout / ".demo").symlink_to(outside)
-    else:
-        (world.checkout / ".demo").mkdir()
-        (world.checkout / ".demo" / "logs").symlink_to(outside)
     as_root(world)
-    result = world.run(demo, "setup")
-    assert result.code == 1 and "is no folder of its own" in result.err
-    assert world.given == [] and list(outside.iterdir()) == []
+    world.euid = 1000  # the owners stay as the test reports them, but the host is not root
+    world.owners[world.checkout / ".demo"] = 1001
+    assert world.run(demo, "setup").code == 0
 
 
 @pytest.mark.parametrize("name", ["lock", "logs/setup.log", "up.json.tmp"])

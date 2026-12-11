@@ -160,32 +160,23 @@ class Host:
         print(text, file=self.err, flush=True)
 
 
-def take_back_demo_folder(host: Host) -> None:
-    """Run as root: the checkout's `.demo` and `.demo/logs` are root's again when someone else
-    than root and the checkout's owner owns them (sima-demo v0.2.4 gave them to the board user
-    in nfs mode), so the board user can no longer plant a symlink where root writes. Each must be
-    a folder of its own (no symlink); else StateError. As any other user nothing happens."""
+def refuse_a_given_demo_folder(host: Host) -> None:
+    """Run as root: fail (StateError) when someone else than root and the checkout's owner owns
+    the checkout's `.demo` or `.demo/logs`, as sima-demo v0.2.4 gave them to the board user in
+    nfs mode; root's own files belong in a folder of root's. As any other user nothing happens."""
     if host.euid() != 0:
         return
     state = host.checkout / HOST_STATE
     owners = (0, os.stat(host.checkout).st_uid)
     for path in (state, state / "logs"):
         try:
-            info = os.lstat(path)
+            owner = os.lstat(path).st_uid
         except FileNotFoundError:
             continue
-        if not stat.S_ISDIR(info.st_mode):
+        if owner not in owners:
             raise StateError(
-                f"{path} is no folder of its own (a symlink, or a file): remove it, then run "
-                "./demo.py again"
-            )
-        if info.st_uid not in owners:
-            host.chown(str(path), 0, 0)
-            host.warn(
-                f"the checkout's {path.relative_to(host.checkout)} belonged to user "
-                f"{info.st_uid} (sima-demo v0.2.4 gave it to the board's user): it is root's "
-                "again; remove .demo after ./demo.py down if the board's user may have put "
-                "something in it"
+                f"{path} belongs to user {owner}: this .demo was given away by sima-demo v0.2.4: "
+                "./demo.py down, then remove .demo"
             )
 
 

@@ -155,10 +155,10 @@ boundary: after giving the app's folder away, the library makes, writes and dele
 symlink. As any other user, or in copy mode (the board then owns its copy on the board), nothing is
 given and nothing checked.
 
-sima-demo v0.2.4 gave the whole `.demo` and `.demo/logs` to the board's user. As root, `setup`,
-`up` and `down` take them back first (when someone else than root and the checkout's owner owns
-them) and say so; the library opens its own files there without following a symlink. If the
-board's user may have put something into `.demo` meanwhile, remove it after `./demo.py down`.
+sima-demo v0.2.4 gave the whole `.demo` and `.demo/logs` to the board's user. As root, `setup` and
+`up` refuse such a `.demo` (one that someone else than root and the checkout's owner owns): run
+`./demo.py down`, then remove `.demo`. The library opens its own files in `.demo` without following
+a symlink.
 
 A demo whose own steps make files the app reads in the checkout calls
 `ctx.give_to_board(path, ...)` for them, e.g. for its key and certificate:
