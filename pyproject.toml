@@ -1,6 +1,6 @@
 [project]
 name = "sima-demo"
-version = "0.1.1"
+version = "0.1.2"
 description = "Runs the SiMa demos: setup, up, down, status, logs"
 readme = "README.md"
 license = { file = "LICENSE" }
