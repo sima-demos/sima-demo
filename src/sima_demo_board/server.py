@@ -7,9 +7,9 @@ Built in:
 - `GET /api/health`: the app's `health()` plus `instance` (the mark `./demo.py up` gave the start,
   `DEMO_INSTANCE`) and `error` (None unless the app says); 200 once `ready`, else 503. `up` waits
   for it and `status` reads it.
-- `GET /api/events`: server-sent events, the dicts the app `publish`es, each to every page that
-  listens; `initial_events` first for a page that just connected, a keep-alive comment when
-  nothing happens.
+- `GET /api/events`: server-sent events, the dicts the app `publish`es (or `every` publishes), each
+  to every page that listens; `initial_events` first for a page that just connected, a keep-alive
+  comment when nothing happens.
 - `POST /api/offer?channel=N`: the page's WebRTC offer, relayed to Insight at `offer_url`
   (`{channel}` filled in), status and body unchanged. Insight refuses offers from pages of
   another origin, so the page cannot post there itself.
@@ -87,8 +87,9 @@ class Request:
         self.path: str = url.path
         self.query: dict[str, str] = {k: v[0] for k, v in parse_qs(url.query).items()}
         self.headers = handler.headers
-        self.rest = rest  # for a prefix route, the path after the prefix (unquoted)
-        self.streamed = False
+        # For a prefix route, the path after the prefix, URL-decoded and otherwise as sent: it may
+        # hold `..` and `/`, so a handler that maps it to files must check where it ends up.
+        self.rest = rest
 
     def body(self, limit: int, too_large: str = "too_large") -> bytes:
         """The request body: ApiError 400 without a valid Content-Length, 413 (code `too_large`)
@@ -103,14 +104,7 @@ class Request:
     def stream(self, status: int, content_type: str, headers: Mapping[str, str] = {}) -> BinaryIO:
         """Sends the headers of an answer whose length is not known yet (it ends when the
         connection closes) and returns the stream to write it to."""
-        self.streamed = True
-        self._handler.send_response(status)
-        self._handler.send_header("Content-Type", content_type)
-        self._handler.send_header("Cache-Control", "no-cache")
-        for name, value in headers.items():
-            self._handler.send_header(name, value)
-        self._handler.end_headers()
-        self._handler.close_connection = True
+        self._handler.start_stream(status, content_type, headers)
         return self._handler.wfile
 
 
@@ -126,10 +120,9 @@ class _Listener:
 
     def close(self) -> None:
         self.closed = True
+        # Wakes its stream; a full queue is read until `closed` is seen anyway.
         try:
-            self.queue.put_nowait(
-                None
-            )  # wakes its stream; a full queue is read until closed anyway
+            self.queue.put_nowait(None)
         except queue.Full:
             pass
 
@@ -172,17 +165,43 @@ class PageServer(ThreadingHTTPServer):
         self.stopping = threading.Event()
         self.insight_tls = ssl._create_unverified_context()  # Insight's own certificate
         self._listeners: list[_Listener] = []
-        self._listeners_lock = threading.Lock()
+        # Held by `publish` and `subscribe`. An app that keeps events to replay in `initial_events`
+        # appends and publishes them while holding it, so a new page gets each event exactly once.
+        self.events_lock = threading.RLock()
+        self._tickers: list[tuple[float, Callable[[], dict], bool]] = []
+        self._started = False
 
     def start(self) -> "PageServer":
+        self._started = True
         threading.Thread(
             target=self.serve_forever, args=(0.05,), name="page-server", daemon=True
         ).start()
+        for ticker in self._tickers:
+            self._run_ticker(*ticker)
         return self
+
+    def every(
+        self, interval_s: float, make_event: Callable[[], dict], only_while_listening: bool = True
+    ) -> None:
+        """Publishes `make_event()` every `interval_s` seconds from a thread of the server (started
+        with it, ended by `stop`), by default only while a page listens. A page that connects gets
+        the current `make_event()` at once, so it need not wait for the next tick."""
+        ticker = (interval_s, make_event, only_while_listening)
+        self._tickers.append(ticker)
+        if self._started:
+            self._run_ticker(*ticker)
+
+    def _run_ticker(self, interval_s, make_event, only_while_listening) -> None:
+        def run():
+            while not self.stopping.wait(interval_s):
+                if self.listening() or not only_while_listening:
+                    self.publish(make_event())
+
+        threading.Thread(target=run, name="page-events", daemon=True).start()
 
     def stop(self) -> None:
         self.stopping.set()  # ends the event streams
-        with self._listeners_lock:
+        with self.events_lock:
             for listener in self._listeners:
                 listener.close()
         self.shutdown()
@@ -203,7 +222,7 @@ class PageServer(ThreadingHTTPServer):
 
     def publish(self, event: dict) -> None:
         """Sends `event` to every page listening on /api/events."""
-        with self._listeners_lock:
+        with self.events_lock:
             for listener in list(self._listeners):
                 try:
                     listener.queue.put_nowait(event)
@@ -216,17 +235,21 @@ class PageServer(ThreadingHTTPServer):
         return self.listener_count() > 0
 
     def listener_count(self) -> int:
-        with self._listeners_lock:
+        with self.events_lock:
             return sum(not listener.closed for listener in self._listeners)
 
-    def subscribe(self) -> _Listener:
+    def subscribe(self) -> tuple[_Listener, list[dict]]:
+        """A new listener and the events it starts with (the app's `initial_events` and the current
+        value of each `every`). Both are taken under the lock `publish` takes, so no event is in
+        the starting events and in the queue as well, and none falls between them."""
         listener = _Listener(self.max_queued_events)
-        with self._listeners_lock:
+        with self.events_lock:
+            first = [*self.initial_events(), *(make() for _, make, _ in self._tickers)]
             self._listeners.append(listener)
-        return listener
+        return listener, first
 
     def unsubscribe(self, listener: _Listener) -> None:
-        with self._listeners_lock:
+        with self.events_lock:
             if listener in self._listeners:
                 self._listeners.remove(listener)
 
@@ -234,6 +257,8 @@ class PageServer(ThreadingHTTPServer):
 class _Handler(BaseHTTPRequestHandler):
     server: PageServer
     timeout = 15  # a client that stops sending mid-request does not hold a thread for long
+
+    headers_sent = False  # set once a status line is out: an error then cannot send another
 
     def setup(self):
         self.request.settimeout(self.timeout)
@@ -256,6 +281,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def _dispatch(self):
+        self.headers_sent = False
         url = urlparse(self.path)
         path = url.path
         server = self.server
@@ -264,7 +290,7 @@ class _Handler(BaseHTTPRequestHandler):
                 config = server.config() if callable(server.config) else server.config
                 self._json(200, config)
             elif self.command == "GET" and path == "/api/health":
-                health = {"error": None, **server.health(), "instance": server.instance}
+                health = self._health()
                 self._json(200 if health.get("ready") else 503, health)
             elif self.command == "GET" and path == "/api/events":
                 self._events()
@@ -285,7 +311,20 @@ class _Handler(BaseHTTPRequestHandler):
             raise
         except Exception:
             self.server.handle_error(self.request, self.client_address)  # logged by the base
-            self._json(500, api_error("internal_error", "the demo failed to answer"))
+            if self.headers_sent:
+                self.close_connection = True  # an answer is under way: no second status in it
+            else:
+                self._json(500, api_error("internal_error", "the demo failed to answer"))
+
+    def _health(self) -> dict:
+        """The app's health with `instance` (and `error`). An app whose health raises is not ready,
+        and says why: the host must still see the instance to know it is the app it started."""
+        try:
+            return {"error": None, **self.server.health(), "instance": self.server.instance}
+        except Exception as error:
+            self.server.handle_error(self.request, self.client_address)
+            reason = str(error) or type(error).__name__
+            return {"ready": False, "error": reason, "instance": self.server.instance}
 
     def _route(self, path: str) -> tuple[Handler, str] | None:
         handler = self.server.routes.get((self.command, path))
@@ -298,7 +337,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _answer(self, handler: Handler, request: Request):
         result = handler(request)
-        if request.streamed:
+        if self.headers_sent:  # the handler answered itself, with `request.stream`
             return
         if isinstance(result, tuple) and len(result) == 3:
             self._send(*result)
@@ -310,20 +349,20 @@ class _Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"\d{1,2}", channel):
             raise ApiError(400, "invalid_request", "channel must be a number")
         body = request.body(MAX_OFFER_BYTES, too_large="offer_too_large")
-        upstream = urllib.request.Request(
-            self.server.offer_url.replace("{channel}", channel),
-            data=body,
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
         try:
+            upstream = urllib.request.Request(
+                self.server.offer_url.replace("{channel}", channel),
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
             with urllib.request.urlopen(
                 upstream, timeout=15, context=self.server.insight_tls
             ) as answer:
                 status, payload = answer.status, answer.read()
         except urllib.error.HTTPError as error:
             status, payload = error.code, error.read()
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as error:
             raise ApiError(
                 502, "insight_unreachable", f"Insight does not answer: {error}"
             ) from None
@@ -331,13 +370,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _events(self):
         server = self.server
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        listener = server.subscribe()
+        listener, first = server.subscribe()
         try:
-            for event in server.initial_events():
+            self.start_stream(200, "text/event-stream")
+            for event in first:
                 self._event(event)
             while not server.stopping.is_set() and not listener.closed:
                 try:
@@ -353,6 +389,17 @@ class _Handler(BaseHTTPRequestHandler):
             pass  # the tab went away
         finally:
             server.unsubscribe(listener)
+
+    def start_stream(self, status: int, content_type: str, headers: Mapping[str, str] = {}):
+        """The headers of an answer that ends when the connection closes."""
+        self.headers_sent = True
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-cache")
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
 
     def _event(self, event: dict):
         self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
@@ -390,6 +437,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(data).encode(), "application/json")
 
     def _send(self, status: int, payload: bytes, content_type: str):
+        self.headers_sent = True
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)

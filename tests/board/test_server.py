@@ -120,7 +120,7 @@ def test_an_idle_stream_gets_keep_alive_comments(page_dir):
         server.stop()
 
 
-def test_a_listener_that_stops_reading_is_dropped_not_waited_for(page_dir):
+def test_a_listener_whose_queue_overflows_is_dropped_and_publish_never_blocks(page_dir):
     server, url = start(page_dir, max_queued_events=3)
     try:
         with urllib.request.urlopen(url + "/api/events", timeout=5):
@@ -377,3 +377,119 @@ def test_it_can_serve_https(page_dir, certificate, capfd):
     finally:
         server.stop()
     assert capfd.readouterr().err == ""
+
+
+def test_every_publishes_while_a_page_listens_and_greets_a_new_page(page_dir):
+    ticks = []
+
+    def make_event():
+        ticks.append(1)
+        return {"type": "stats", "n": len(ticks)}
+
+    server, url = start(page_dir)
+    server.every(0.05, make_event)
+    try:
+        threading.Event().wait(0.3)
+        assert ticks == []  # nobody listens: no tick
+        with urllib.request.urlopen(url + "/api/events", timeout=5) as stream:
+            first, second = read_events(stream, 2)
+            assert first == {"type": "stats", "n": 1}  # the current value, at once
+            assert second["type"] == "stats"
+    finally:
+        server.stop()
+
+
+def test_every_can_run_without_listeners(page_dir):
+    ticks = []
+    server, _ = start(page_dir)
+    server.every(0.02, lambda: ticks.append(1) or {"type": "stats"}, only_while_listening=False)
+    try:
+        for _ in range(200):
+            if len(ticks) >= 2:
+                break
+            threading.Event().wait(0.01)
+        assert len(ticks) >= 2
+    finally:
+        server.stop()
+
+
+def test_a_new_listener_gets_no_event_twice(page_dir):
+    history = []
+    server, url = start(page_dir, initial_events=lambda: list(history))
+    done = threading.Event()
+
+    def publisher():
+        for number in range(3000):
+            with server.events_lock:
+                history.append({"n": number})
+                server.publish({"n": number})
+            if number == 1000:
+                done.set()
+
+    try:
+        thread = threading.Thread(target=publisher)
+        thread.start()
+        done.wait(5)
+        with urllib.request.urlopen(url + "/api/events", timeout=5) as stream:
+            thread.join()
+            numbers = []
+            while not numbers or numbers[-1] != 2999:
+                numbers.append(read_events(stream, 1)[0]["n"])
+        assert numbers == list(range(numbers[0], 3000))  # no gap, no repeat
+        assert numbers[0] <= 1001
+    finally:
+        server.stop()
+
+
+def test_a_failure_after_the_headers_adds_no_second_status(page_dir, capfd):
+    def fails_midway(request):
+        out = request.stream(200, "text/plain")
+        out.write(b"partial")
+        out.flush()
+        raise RuntimeError("boom")
+
+    server, url = start(page_dir, routes={("GET", "/api/half"): fails_midway})
+    try:
+        port = server.server_address[1]
+        with socket.create_connection(("127.0.0.1", port)) as client:
+            client.sendall(b"GET /api/half HTTP/1.0\r\n\r\n")
+            answer = b""
+            while chunk := client.recv(4096):
+                answer += chunk
+        assert answer.startswith(b"HTTP/1.0 200")
+        assert answer.endswith(b"partial")
+        assert answer.count(b"HTTP/1.") == 1
+    finally:
+        server.stop()
+    assert "boom" in capfd.readouterr().err  # logged, not sent
+
+
+def test_health_that_raises_is_503_with_the_instance_and_the_reason(page_dir):
+    def broken():
+        raise RuntimeError("camera gone")
+
+    server, url = start(page_dir, health=broken)
+    try:
+        code, _, body = get(url + "/api/health")
+        assert code == 503
+        assert json.loads(body) == {"ready": False, "error": "camera gone", "instance": "mark-1"}
+    finally:
+        server.stop()
+
+
+def test_an_offer_url_that_is_no_url_is_a_502(page_dir):
+    server, url = start(page_dir, insight_url="")
+    try:
+        code, _, body = get(url + "/api/offer?channel=1", data=b"{}")
+        assert (code, error_code(body)) == (502, "insight_unreachable")
+    finally:
+        server.stop()
+
+
+def test_the_page_does_not_leave_its_folder(page_dir, tmp_path, served):
+    (page_dir / "link.txt").symlink_to(tmp_path / "secret.txt")
+    (page_dir / "linked").symlink_to(tmp_path, target_is_directory=True)
+    assert get(served + "/link.txt")[0] == 404
+    assert get(served + "/linked/secret.txt")[0] == 404
+    # `//etc/passwd` reads as a host and a path `/passwd`: the page's route, not the file
+    assert get(served + "//etc/passwd")[2] == b"<html>index</html>"
