@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from sima_demo.safety import UnsafeDelete, check_delete_root
 
 DEFAULT_USER = "sima"
 DEFAULT_PORT = 22
@@ -15,6 +18,10 @@ PAIRING_USER = "DEVKIT_SYNC_DEVKIT_USER"
 PAIRING_PORT = "DEVKIT_SYNC_DEVKIT_PORT"
 PAIRING_CONTAINER_HOST = "CONTAINER_HOST_IP"
 PAIRING_NAMES = (PAIRING_IP, PAIRING_USER, PAIRING_PORT, PAIRING_CONTAINER_HOST)
+
+# Users and hosts as ssh, rsync and scp pass them on without a shell or option parser misreading
+# them: letters, digits, `.`, `_` and `-`, not starting with `-`.
+SSH_WORD = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")
 
 
 class BoardError(Exception):
@@ -80,10 +87,10 @@ def _port(text: str, where: str) -> int:
 
 
 def _check_ssh_word(value: str, what: str, where: str) -> str:
-    """A user or host that ssh cannot mistake for an option or split into several words."""
-    if value.startswith("-") or any(char.isspace() for char in value):
+    if not SSH_WORD.fullmatch(value):
         raise BoardError(
-            f"{where}: {value!r} is not a valid {what} (starts with '-' or has spaces)"
+            f"{where}: {value!r} is not a valid {what} "
+            "(letters, digits, '.', '_' and '-' only, not starting with '-')"
         )
     return value
 
@@ -127,8 +134,13 @@ def _named_board(name: str, entry: object, boards_file: Path) -> Board:
     if port is not None:
         board = replace(board, port=_port(str(port), where))
     folder = entry.get("folder")
-    if folder is not None and not (isinstance(folder, str) and folder.startswith("/")):
-        raise BoardError(f"{where}: folder must be an absolute path on the board, like /data/demos")
+    if folder is not None:
+        if not isinstance(folder, str):
+            raise BoardError(f"{where}: folder must be a path on the board, like /data/demos")
+        try:
+            folder = check_delete_root(folder, homes=())
+        except UnsafeDelete as error:
+            raise BoardError(f"{where}: folder {folder!r} cannot hold demos: {error}") from error
     return replace(board, folder=folder, name=name)
 
 

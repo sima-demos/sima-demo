@@ -183,7 +183,23 @@ def test_default_boards_file():
 
 
 @pytest.mark.parametrize(
-    "arg", ["-oProxyCommand=x", "-oProxyCommand=x@host", "ann@-host", "an n@host", "host\tx"]
+    "arg",
+    [
+        "-oProxyCommand=x",
+        "-oProxyCommand=x@host",
+        "ann@-host",
+        "an n@host",
+        "host\tx",
+        "ann@ho;st",
+        "ann@$(touch x)",
+        "a`id`@host",
+        "ann@host|x",
+        "ann'@host",
+        "ann@ho*st",
+        "ann@host\n",
+        "hö@host",
+        "ann@h/x",
+    ],
 )
 def test_board_strings_that_ssh_would_take_as_options_or_words(tmp_path, arg):
     with pytest.raises(BoardError, match="--board.*not a valid"):
@@ -208,11 +224,29 @@ def test_pairing_values_that_ssh_would_take_as_options_or_words(tmp_path, pairin
         resolve(None, tmp_path, pairing_text=pairing_text)
 
 
-@pytest.mark.parametrize("folder", ['""', '"demos"', '"~/demos"', "3"])
-def test_named_board_folder_must_be_absolute(tmp_path, folder):
+def test_board_users_and_hosts_with_safe_characters(tmp_path):
+    board = resolve("a_b.c-1@my-board.local:2200", tmp_path)
+    assert board == Board(host="my-board.local", user="a_b.c-1", port=2200)
+
+
+@pytest.mark.parametrize(
+    "folder", ['""', '"demos"', '"~/demos"', '"/"', '"/data"', '"/data/../x"', '"//data/"']
+)
+def test_named_board_folder_must_be_a_deep_absolute_path(tmp_path, folder):
     boards_text = f'[boards.lab]\naddress = "10.1.2.3"\nfolder = {folder}\n'
-    with pytest.raises(BoardError, match="lab.*folder must be an absolute path"):
+    with pytest.raises(BoardError, match="lab.*folder .* cannot hold demos: refusing"):
         resolve("lab", tmp_path, boards_text=boards_text)
+
+
+def test_named_board_folder_must_be_a_string(tmp_path):
+    boards_text = '[boards.lab]\naddress = "10.1.2.3"\nfolder = 3\n'
+    with pytest.raises(BoardError, match="lab.*folder must be a path"):
+        resolve("lab", tmp_path, boards_text=boards_text)
+
+
+def test_named_board_folder_is_normalised(tmp_path):
+    boards_text = '[boards.lab]\naddress = "10.1.2.3"\nfolder = "/mnt//demos/./"\n'
+    assert resolve("lab", tmp_path, boards_text=boards_text).folder == "/mnt/demos"
 
 
 def test_undecodable_pairing_file(tmp_path):
