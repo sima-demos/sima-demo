@@ -233,6 +233,7 @@ def make_context(
 ) -> Context:
     """A `Context` for `demo` in the folder `checkout` and a board played by `fake` (a new
     FakeBoard by default). The checkout and its `board/<app>/__main__.py` are made when missing.
+    The settings are the demo's, with `settings` overriding some.
 
     Host time moves only when the code sleeps (`Clock`), so a wait ends after its timeout at
     once; deletes happen only inside `checkout` (`ctx.host.remover.removed` lists them). Output
@@ -261,4 +262,5 @@ def make_context(
         stdout=io.StringIO(),
         stderr=io.StringIO(),
     )
-    return Context(demo, host, board or Board(host=BOARD_ADDRESS), settings or {})
+    settings = {**demo.settings, **(settings or {})}
+    return Context(demo, host, board or Board(host=BOARD_ADDRESS), settings)

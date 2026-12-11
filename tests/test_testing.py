@@ -125,3 +125,9 @@ def test_up_and_down_of_an_app_that_never_answers_end_after_their_timeouts(tmp_p
 def test_the_test_context_has_the_demos_board_app(tmp_path):
     ctx = make(tmp_path)
     assert (ctx.checkout / "board" / "cat_app" / "__main__.py").is_file()
+
+
+def test_the_test_context_has_the_demos_settings_with_the_ones_given(tmp_path):
+    demo = Demo("cat-demo", "cat_app", steps=[], settings={"cats": "3", "dogs": "0"})
+    ctx = make_context(demo, tmp_path / "checkout", settings={"dogs": "1"})
+    assert ctx.settings == {"cats": "3", "dogs": "1"}
