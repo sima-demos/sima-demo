@@ -23,8 +23,9 @@ Usage: ./demo.py setup [--check] [--board BOARD] [--set KEY=VALUE]...
            that says more, and exits 0 when all is ready.
   up       Runs setup when something is missing, starts the demo on the board, waits until its
            first results arrive and prints the page's address. Up again changes nothing while the
-           demo runs as it was started; a demo that died, or whose settings or copied checkout
-           changed, is started again. Up on another board than the running one is refused: down
+           demo runs as it was started (settings given with --set stay until down); a demo that
+           died, or whose copied checkout changed, or for which a setting was given another
+           value, is started again. Up on another board than the running one is refused: down
            first.
   down     Stops what up started, also after a crash or a Ctrl-C of up. Nothing up is no error.
   status   One line per part (OK, STARTING, FAILING or DOWN) and the page's address. Exit 0 when

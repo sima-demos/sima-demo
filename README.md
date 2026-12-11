@@ -229,7 +229,12 @@ A demo declares settings with their defaults (`Demo(..., settings={"channel": "0
 keys are lower case letters, digits and `_`. Override one with `--set channel=3` (on `setup` and
 `up`) or the environment variable `SIMA_DEMO_CHANNEL=3`, and read them in steps as
 `ctx.settings["channel"]`. `up` records the settings it started the app with; `down`, `status`
-and `logs` use those, and an `up` with other settings stops the app and starts it again.
+and `logs` use those.
+
+Settings set with `--set` stay until `down`: a plain `./demo.py up` keeps the recorded ones, and
+only a value given in that run (`--set` or `SIMA_DEMO_<KEY>`) overrides a recorded one, with a
+restart when it differs. An `up` after `down` starts from the defaults and the values given in
+that run. When the copied checkout changed too, the restart message names both.
 
 The app does not get the settings by themselves: the demo's `env` passes the ones it needs
 (`Demo(env=lambda ctx: {"DEMO_CHANNEL": ctx.settings["channel"]})`).
