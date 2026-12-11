@@ -1,0 +1,205 @@
+import json
+from pathlib import Path
+
+import pytest
+from fakes import FakeBoard
+
+from sima_demo.boards import Board
+from sima_demo.remote import BoardUnreachable, Remote
+from sima_demo.state import (
+    Failing,
+    StateError,
+    UpRecord,
+    app_pids,
+    checkout_lock,
+    health,
+    load_up,
+    save_up,
+)
+
+BOARD = Board(host="board.local", user="sima", port=2222, folder="/data/demos", name="lab")
+
+
+def record(**changes) -> UpRecord:
+    values = dict(
+        instance="abc-123",
+        board=BOARD,
+        mode="copy",
+        board_dir="/home/sima/sima-demo/app/checkout",
+        state_dir="/home/sima/sima-demo/app/state",
+        transport="rsync",
+        started="2026-12-11T10:00:00+00:00",
+    )
+    return UpRecord(**{**values, **changes})
+
+
+def test_record_round_trips_with_an_int_port(tmp_path: Path):
+    path = tmp_path / ".demo" / "up.json"
+    save_up(path, record())
+    assert load_up(path) == record()
+    assert isinstance(load_up(path).board.port, int)
+    assert not path.with_name("up.json.tmp").exists()
+
+
+def test_nfs_record_without_transport_round_trips(tmp_path: Path):
+    path = tmp_path / "up.json"
+    nfs = record(
+        mode="nfs",
+        transport=None,
+        board_dir="/workspace/dev/app",
+        state_dir="/workspace/dev/app/.demo",
+    )
+    save_up(path, nfs)
+    assert load_up(path) == nfs
+
+
+def test_missing_record_is_none(tmp_path: Path):
+    assert load_up(tmp_path / "up.json") is None
+
+
+def damaged(tmp_path: Path, **changes) -> Path:
+    data = {
+        "instance": "abc-123",
+        "board": {"host": "b", "user": "sima", "port": 22, "folder": None, "name": None},
+        "mode": "copy",
+        "board_dir": "/x/y/checkout",
+        "state_dir": "/x/y/state",
+        "transport": None,
+        "started": "now",
+    }
+    data.update(changes)
+    path = tmp_path / "up.json"
+    path.write_text(json.dumps(data))
+    return path
+
+
+@pytest.mark.parametrize("text", ["", "{not json", "[]", '"x"'])
+def test_damaged_record_names_the_file(tmp_path: Path, text: str):
+    path = tmp_path / "up.json"
+    path.write_text(text)
+    with pytest.raises(StateError) as error:
+        load_up(path)
+    assert str(path) in str(error.value)
+    assert "stop the app on the board by hand" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"instance": "a b; rm"},
+        {"instance": ""},
+        {"mode": "ftp"},
+        {"board": {"host": "-oProxyCommand=x", "user": "sima", "port": 22}},
+        {"board": {"host": "b", "user": "sima", "port": "22"}},
+        {"board": {"host": "b", "user": "sima", "port": 0}},
+        {"board": {"host": "b", "user": "sima"}},
+        {"board": "b"},
+        {"board_dir": "relative"},
+        {"state_dir": 5},
+        {"started": None},
+        {"transport": 3},
+    ],
+)
+def test_invalid_record_is_refused(tmp_path: Path, changes):
+    path = damaged(tmp_path, **changes)
+    with pytest.raises(StateError, match="stop the app on the board by hand"):
+        load_up(path)
+
+
+def test_save_refuses_an_invalid_instance(tmp_path: Path):
+    with pytest.raises(StateError):
+        save_up(tmp_path / "up.json", record(instance="a b"))
+
+
+def test_second_lock_holder_is_refused_until_the_first_lets_go(tmp_path: Path):
+    state_dir = tmp_path / ".demo"
+    with checkout_lock(state_dir):
+        with pytest.raises(StateError, match="another ./demo.py up, down or setup is running"):
+            with checkout_lock(state_dir):
+                pytest.fail("the second holder got the lock")
+    with checkout_lock(state_dir):
+        pass
+
+
+def test_lock_is_released_when_the_block_fails(tmp_path: Path):
+    with pytest.raises(RuntimeError):
+        with checkout_lock(tmp_path / ".demo"):
+            raise RuntimeError("boom")
+    with checkout_lock(tmp_path / ".demo"):
+        pass
+
+
+def make_remote(board: FakeBoard) -> Remote:
+    return Remote(BOARD, board)
+
+
+def test_app_pids_greps_the_marked_environments():
+    fake = FakeBoard()
+    fake.on("grep -lzx", stdout="4242 17\n")
+    assert app_pids(make_remote(fake), "abc-123") == [4242, 17]
+    command = fake.remote_commands[-1]
+    assert "-lzx DEMO_INSTANCE=abc-123 /proc/[0-9]*/environ" in command
+
+
+def test_a_process_with_another_mark_is_not_the_app():
+    fake = FakeBoard()  # grep finds no environment with this mark: no output
+    assert app_pids(make_remote(fake), "abc-123") == []
+
+
+def test_app_pids_refuses_an_instance_that_could_inject_a_command():
+    fake = FakeBoard()
+    for bad in ("", "a b", "x; reboot", "a$(id)", "a\nb", "a_b"):
+        with pytest.raises(StateError):
+            app_pids(make_remote(fake), bad)
+    assert fake.remote_commands == []
+
+
+def test_app_pids_raises_when_the_board_does_not_answer():
+    fake = FakeBoard(unreachable=True)
+    with pytest.raises(BoardUnreachable):
+        app_pids(make_remote(fake), "abc-123")
+
+
+def fetching(body: str | BaseException):
+    urls = []
+
+    def fetch(url: str) -> str:
+        urls.append(url)
+        if isinstance(body, BaseException):
+            raise body
+        return body
+
+    fetch.urls = urls
+    return fetch
+
+
+def reply(**health) -> str:
+    return json.dumps(health)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (reply(instance="i1", ready=True), "ready"),
+        (reply(instance="i1", ready=False), "starting"),
+        (reply(instance="i1", ready=False, error=""), "starting"),
+        (reply(instance="other", ready=True), "other"),
+        (reply(ready=True), "other"),
+        ("<html>nope</html>", "none"),
+        ("", "none"),
+        ("[1, 2]", "none"),
+        (ConnectionRefusedError(), "none"),
+        (TimeoutError(), "none"),
+    ],
+)
+def test_health_mapping(body, expected):
+    fetch = fetching(body)
+    assert health("http://board:8080", "i1", fetch) == expected
+    assert fetch.urls == ["http://board:8080/api/health"]
+
+
+def test_health_failing_carries_the_error_as_one_line():
+    body = reply(instance="i1", ready=False, error="the pipeline stopped:\n  no   frame\t\n")
+    assert health("http://board:8080", "i1", fetching(body)) == Failing(
+        "the pipeline stopped: no frame"
+    )
