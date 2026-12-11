@@ -27,7 +27,7 @@ from sima_demo import Context, Demo, Host, StepFailed
 from sima_demo.boards import Board
 from sima_demo.remote import Completed
 from sima_demo.steps.board import checkout, neat, pairing
-from sima_demo.steps.insight import INSIGHT_URL, insight, source
+from sima_demo.steps.insight import INSIGHT_URL, insight, insight_slot, slot_codec, source
 from sima_demo.steps.models import model_browser, release_models
 from sima_demo.steps.page import node, page
 from sima_demo.testing import make_context, stub_executables
@@ -998,3 +998,110 @@ def test_neat_checks_the_python_of_the_context_of_a_demo_without_one_of_its_own(
     assert rig.fake.remote_commands[-1].startswith("/home/demo-user/v/python -c ")
     neat("0.6.2", python="~/other/bin/python").check(rig.ctx(demo))
     assert rig.fake.remote_commands[-1].startswith("~/other/bin/python -c ")
+
+
+@pytest.mark.parametrize(
+    ("slot", "codec"),
+    [
+        ({"codec": "h264", "publisher": {"codec": "h265"}}, "h265"),
+        ({"codec": "h264", "publisher": {}}, "h264"),
+        ({"codec": "h264", "publisher": "not an object"}, "h264"),
+        ({"codec": "h265"}, "h265"),
+        ({"publisher": {"codec": "mjpeg"}}, "mjpeg"),
+        ({}, "unknown"),
+        (None, "unknown"),
+        ({"codec": 264}, "unknown"),
+        ({"publisher": {"codec": {"name": "h264"}}}, "unknown"),
+        ({"codec": ""}, "unknown"),
+        ({"codec": "h2\n64"}, "unknown"),
+    ],
+)
+def test_slot_codec_is_the_publishers_else_the_slots_else_unknown(slot, codec):
+    assert slot_codec(slot) == codec
+
+
+def test_insight_slot_is_one_slot_of_insights_answer(rig: Rig):
+    rig.slots = [{"n": 0, "state": "idle"}, {"n": 1, "state": "live", "codec": "h264"}]
+    ctx = rig.ctx()
+    assert insight_slot(ctx, 1) == {"n": 1, "state": "live", "codec": "h264"}
+    assert insight_slot(ctx, 7) == {}  # Insight answers, it has no such source
+    rig.insight_up = False
+    assert insight_slot(ctx, 1) is None
+
+
+@pytest.mark.parametrize("answer", ["not json", "[]", '{"slots": 7}', '{"slots": {"n": 1}}'])
+def test_insight_slot_is_none_when_insight_gives_no_list_of_slots(rig: Rig, answer: str):
+    ctx = rig.ctx()
+    ctx.host.fetch = lambda url: answer
+    assert insight_slot(ctx, 1) is None
+
+
+def test_insight_slot_skips_entries_that_are_no_objects(rig: Rig):
+    rig.slots = [7, None, {"n": 1, "state": "live"}]
+    assert insight_slot(rig.ctx(), 1) == {"n": 1, "state": "live"}
+
+
+def test_a_source_with_codecs_refuses_another_codec(rig: Rig):
+    rig.slots = [{"n": 1, "state": "live", "publisher": {"codec": "mjpeg"}}]
+    ctx = rig.ctx()
+    step = source(1, codecs=("h264", "h265"))
+    problem = step.check(ctx)
+    assert problem.message == "Insight's source src1 is mjpeg video: the demo takes h264 or h265"
+    assert problem.readme == "Video source"
+    assert step.status(ctx) == "DOWN (src1 is mjpeg video, not h264 or h265)"
+
+
+@pytest.mark.parametrize(
+    "slot",
+    [
+        {"n": 1, "state": "live", "codec": "h264", "publisher": {"codec": "h264"}},
+        {"n": 1, "state": "external", "publisher": {"codec": "h265"}},
+        {"n": 1, "state": "live", "codec": "h265"},
+    ],
+)
+def test_a_source_in_an_accepted_codec_is_ready(rig: Rig, slot: dict):
+    rig.slots = [slot]
+    ctx = rig.ctx()
+    step = source(1, codecs=("h264", "h265"))
+    assert step.check(ctx) is None
+    assert step.status(ctx) == "OK"
+
+
+def test_a_source_with_codecs_and_an_unreported_codec_is_unknown(rig: Rig):
+    rig.slots = [{"n": 1, "state": "live", "publisher": "h264"}]
+    ctx = rig.ctx()
+    step = source(1, codecs=["h264"])
+    assert step.check(ctx).message == "Insight's source src1 is unknown video: the demo takes h264"
+    assert step.status(ctx) == "DOWN (src1 is unknown video, not h264)"
+
+
+def test_a_source_that_does_not_stream_is_reported_before_its_codec(rig: Rig):
+    rig.slots = [{"n": 1, "state": "idle", "codec": "mjpeg"}]
+    ctx = rig.ctx()
+    step = source(1, codecs=("h264",))
+    assert step.check(ctx).message.startswith("Insight's source src1 is idle:")
+    assert step.status(ctx) == "DOWN (src1 not live)"
+
+
+def test_a_source_without_codecs_takes_any_codec(rig: Rig):
+    rig.slots = [{"n": 1, "state": "live", "codec": "mjpeg"}]
+    assert source(1).check(rig.ctx()) is None
+
+
+def test_a_source_asks_insight_once_for_each_check_and_status(rig: Rig):
+    asked = []
+    ctx = rig.ctx()
+    fetch = ctx.host.fetch
+    ctx.host.fetch = lambda url: (asked.append(url), fetch(url))[1]
+    for codecs in (None, ("h264",)):
+        step = source(1, codecs=codecs)
+        for ask in (step.check, step.status):
+            asked.clear()
+            ask(ctx)
+            assert len(asked) == 1
+
+
+@pytest.mark.parametrize("codecs", [(), [], "h264", ("h264", 265), (" ",), ("h2 64",)])
+def test_a_source_refuses_codecs_that_are_no_codec_names(codecs):
+    with pytest.raises(ValueError):
+        source(1, codecs=codecs)

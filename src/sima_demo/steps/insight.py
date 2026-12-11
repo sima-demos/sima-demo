@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from sima_demo.steps import Problem, ReportOnly
@@ -68,39 +69,85 @@ def insight(channel: int):
     return _Insight(channel)
 
 
+def insight_slot(ctx: Context, slot: int) -> dict | None:
+    """Insight's entry for source `src<slot>` in its `/api/slots`: None when Insight does not
+    answer with a list of slots, an empty dict when it has no such source."""
+    answer = _get(ctx, "/api/slots")
+    slots = answer.get("slots") if isinstance(answer, dict) else None
+    if not isinstance(slots, list):
+        return None
+    return next((s for s in slots if isinstance(s, dict) and s.get("n") == slot), {})
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value and value.isprintable() else None
+
+
+def slot_codec(slot: dict | None) -> str:
+    """The video codec of an Insight source entry (`insight_slot`): its publisher's, else the
+    slot's own ("h264", "h265", ...); "unknown" when Insight does not say or gives it in another
+    shape."""
+    slot = slot or {}
+    publisher = slot.get("publisher")
+    codec = _text(publisher.get("codec")) if isinstance(publisher, dict) else None
+    return codec or _text(slot.get("codec")) or "unknown"
+
+
+def _codec_names(codecs: Iterable[str] | None) -> tuple[str, ...] | None:
+    if codecs is None:
+        return None
+    if isinstance(codecs, str):
+        raise ValueError(f"{codecs!r} is no list of codec names")
+    names = tuple(codecs)
+    if not names or not all(_text(name) and " " not in name for name in names):
+        raise ValueError(f"{codecs!r} is no list of codec names")
+    return names
+
+
 class _Source(ReportOnly):
     name = "source"
     readme = "Video source"
 
-    def __init__(self, slot: int):
+    def __init__(self, slot: int, codecs: Iterable[str] | None):
         self.slot = _number(slot, "source")
+        self.codecs = _codec_names(codecs)
 
-    def _state(self, ctx: Context) -> str:
-        answer = _get(ctx, "/api/slots")
-        slots = answer.get("slots") if isinstance(answer, dict) else None
-        if not isinstance(slots, list):
-            return "unknown"
-        slot = next(
-            (slot for slot in slots if isinstance(slot, dict) and slot.get("n") == self.slot), {}
+    def _problem(self, ctx: Context) -> tuple[Problem | None, str]:
+        """The check's problem and the status line, from one question to Insight."""
+        entry = insight_slot(ctx, self.slot)
+        state = "unknown" if entry is None else entry.get("state", "missing")
+        if not isinstance(state, str) or not state.isprintable():
+            state = "unknown"
+        if state not in STREAMING:
+            return (
+                Problem(
+                    f"Insight's source src{self.slot} is {state}: put a camera or a clip on it "
+                    "and start it (Insight, Streaming)",
+                    self.readme,
+                ),
+                f"DOWN (src{self.slot} not live)",
+            )
+        codec = slot_codec(entry)
+        if self.codecs is None or codec in self.codecs:
+            return None, "OK"
+        accepted = " or ".join(self.codecs)
+        return (
+            Problem(
+                f"Insight's source src{self.slot} is {codec} video: the demo takes {accepted}",
+                self.readme,
+            ),
+            f"DOWN (src{self.slot} is {codec} video, not {accepted})",
         )
-        state = slot.get("state", "missing")
-        return state if isinstance(state, str) and state.isprintable() else "unknown"
 
     def check(self, ctx: Context) -> Problem | None:
-        state = self._state(ctx)
-        if state in STREAMING:
-            return None
-        return Problem(
-            f"Insight's source src{self.slot} is {state}: put a camera or a clip on it and start "
-            "it (Insight, Streaming)",
-            self.readme,
-        )
+        return self._problem(ctx)[0]
 
     def status(self, ctx: Context) -> str:
-        return "OK" if self._state(ctx) in STREAMING else f"DOWN (src{self.slot} not live)"
+        return self._problem(ctx)[1]
 
 
-def source(slot: int):
+def source(slot: int, codecs: Iterable[str] | None = None):
     """Insight's source `src<slot>` has a stream: a clip or stream Insight plays (live), or a
-    camera that publishes to it (external)."""
-    return _Source(slot)
+    camera that publishes to it (external). With `codecs` (names as Insight gives them, e.g.
+    ("h264", "h265")) the stream must also be in one of them."""
+    return _Source(slot, codecs)
