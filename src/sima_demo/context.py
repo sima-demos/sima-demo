@@ -492,7 +492,8 @@ class Context:
             folder.mkdir()
             logs.mkdir()
         children = [logs] if os.path.lexists(logs) else []
-        for path in (*children, folder):  # the folder last: until then, it is root's
+        # The folder last; it is root's only on the up that made it, later the board user's.
+        for path in (*children, folder):
             self.host.chown(str(in_place(path)), uid, gid)
 
     def _host_delete_path(self, path: Path | str) -> str:
