@@ -7,6 +7,8 @@
   other tool runs its stub.
 - `Clock`: host time that moves only when the code sleeps.
 - `CheckoutRemover`: the host's remover for a test, which deletes only inside the checkout.
+- `OwnerRecorder`: the host's chown for a test, which records what `give_to_board` gives and
+  changes no owner.
 - `make_context`: a `Context` for a demo in a temporary checkout, wired to these.
 
 ```python
@@ -42,11 +44,14 @@ __all__ = [
     "Clock",
     "FakeBoard",
     "HostTools",
+    "OwnerRecorder",
     "make_context",
     "stub_executables",
 ]
 
 BOARD_ADDRESS = "192.0.2.10"  # a documentation address (RFC 5737)
+
+TEST_EUID = 1000  # make_context's host user: no root, so give_to_board changes nothing
 
 UNREACHABLE = Completed(255, "", "ssh: connect to host board port 22: No route to host\n")
 
@@ -213,6 +218,17 @@ class CheckoutRemover:
             os.unlink(path)
 
 
+@dataclass
+class OwnerRecorder:
+    """The host's chown for a test: records each path `give_to_board` gives, with the board
+    user's ids, in `given`; changes no owner."""
+
+    given: list[tuple[str, int, int]] = field(default_factory=list)
+
+    def __call__(self, path: str, uid: int, gid: int) -> None:
+        self.given.append((path, uid, gid))
+
+
 def stub_executables(folder: Path, scripts: Mapping[str, str]) -> dict[str, str]:
     """Write each script (name to full text, shebang included) as an executable into
     `folder/bin`; returns an environment (`PATH` with only that folder and the system's, `HOME`
@@ -240,7 +256,9 @@ def make_context(
     The settings are the demo's, with `settings` overriding some.
 
     Host time moves only when the code sleeps (`Clock`), so a wait ends after its timeout at
-    once; deletes happen only inside `checkout` (`ctx.host.remover.removed` lists them). Output
+    once; deletes happen only inside `checkout` (`ctx.host.remover.removed` lists them). The host
+    does not run as root, so `give_to_board` changes nothing; after `ctx.host.euid = lambda: 0`
+    it records what it gives in `ctx.host.chown.given` and still changes no owner. Output
     goes to `ctx.host.stdout` and `.stderr` (StringIO); `ctx.host.runner.calls` lists the host
     tools run. The board's answers are `fake`'s rules (`fake.on(...)`). `fetch(url)` plays the
     page and Insight; for a demo with `page_cert` it is called as `fetch(url, cafile=<path>)`.
@@ -263,6 +281,8 @@ def make_context(
         clock=clock,
         sleep=clock.sleep,
         remover=CheckoutRemover(checkout),
+        euid=lambda: TEST_EUID,
+        chown=OwnerRecorder(),
         checkout=checkout,
         stdout=io.StringIO(),
         stderr=io.StringIO(),

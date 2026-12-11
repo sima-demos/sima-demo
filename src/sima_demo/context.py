@@ -14,7 +14,8 @@ import shlex
 import shutil
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path
@@ -26,7 +27,9 @@ from sima_demo.remote import (
     BOARD_CHECKOUT,
     BOARD_STATE,
     COPY_EXCLUDES,
+    BoardUnreachable,
     CheckoutMode,
+    CommandFailed,
     Completed,
     Remote,
     Runner,
@@ -50,6 +53,9 @@ HOST_STATE = ".demo"  # in the checkout: the lock, the up record, logs, download
 NFS_BASE = "board-lib"
 # The board-side base as installed with this library; never imported on the host.
 BASE_PACKAGE = Path(importlib.util.find_spec("sima_demo_board").submodule_search_locations[0])
+BASE_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc")  # what is not copied of the base
+# The board user's ids, which a host running as root gives what the board reads and writes.
+BOARD_IDS = "id -u && id -g"
 
 
 # A DevKit's NVMe drive, when it has one; the board's data (models, voices, venvs) goes there.
@@ -71,6 +77,38 @@ def remove_path(path: str) -> None:
         os.unlink(path)
 
 
+def base_paths() -> list[Path]:
+    """The base's folders and files as `place_base` copies them (`BASE_IGNORE` left out), relative
+    to the folder that holds the package: `sima_demo_board`, then what is in it."""
+    paths = []
+    for folder, folders, files in os.walk(BASE_PACKAGE):
+        ignored = BASE_IGNORE(folder, folders + files)
+        folders[:] = sorted(name for name in folders if name not in ignored)
+        relative = Path(folder).relative_to(BASE_PACKAGE.parent)
+        paths.append(relative)
+        paths += [relative / name for name in sorted(files) if name not in ignored]
+    return paths
+
+
+@contextmanager
+def demo_code(what: str) -> Iterator[None]:
+    """Run the demo's own code (its `python` or `env` function) in the block: an exception of
+    the library's own passes with its message, any other raises StepFailed naming `what`, so a
+    mistake in a demo.py is one line, not a traceback."""
+    try:
+        yield
+    except (BoardError, BoardUnreachable, CommandFailed, StepFailed):
+        raise
+    except Exception as error:
+        raise StepFailed(f"the demo's {what}: {type(error).__name__}: {error}") from error
+
+
+def change_owner(path: str, uid: int, gid: int) -> None:
+    """The host's chown for `give_to_board`, which hands it only a checked path inside the
+    checkout: the path itself, never a symlink's target."""
+    os.chown(path, uid, gid, follow_symlinks=False)
+
+
 def _script_folder() -> Path:
     return Path(sys.argv[0]).resolve().parent
 
@@ -86,6 +124,8 @@ class Host:
     clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     remover: Callable[[str], None] = remove_path
+    euid: Callable[[], int] = os.geteuid  # 0 (root) by default in the Neat SDK container
+    chown: Callable[[str, int, int], None] = change_owner
     checkout: Path = field(default_factory=_script_folder)
     stdout: TextIO | None = None  # None: sys.stdout at the time of writing
     stderr: TextIO | None = None
@@ -217,7 +257,8 @@ class Context:
         board raises StepFailed."""
         python = self.demo.python
         if callable(python):
-            python = python(self)
+            with demo_code("python"):
+                python = python(self)
         try:
             return check_python(python)
         except ValueError as error:
@@ -329,6 +370,56 @@ class Context:
             raise StepFailed(f"{argv[0]} failed with {status}{why}")
         return result
 
+    @cached_property
+    def _board_ids(self) -> tuple[int, int]:
+        """The board user's user and group id, asked once per context; an answer that is not
+        two numbers raises BoardError."""
+        answer = self.remote.run(BOARD_IDS).stdout.split()
+        if len(answer) != 2 or not all(word.isascii() and word.isdigit() for word in answer):
+            raise BoardError(
+                f"the board {self.board.ssh_target} answered {BOARD_IDS!r} with "
+                f"{' '.join(answer)[:100]!r}, not its user's and group's ids"
+            )
+        return int(answer[0]), int(answer[1])
+
+    def give_to_board(self, *paths: Path | str) -> None:
+        """Give files and folders in the checkout (absolute, or relative to it) to the board
+        user, when this host runs as root and the board sees the checkout (nfs).
+
+        The Neat SDK container runs ./demo.py as root, and the host exports the checkout to the
+        board without squashing root, so what root makes there is root's on the board too: the
+        board user's app cannot write into a folder of it nor read a file only its owner may
+        read (a key, 0600). A demo's own step calls this for such files it makes (a key and
+        certificate for its page); the library does it for what it makes itself. As any other
+        user, or in copy mode, nothing changes and the board is not asked.
+
+        Each path must exist and lie strictly inside the checkout once resolved (a symlink
+        leading out is refused with StepFailed, whoever runs this); a symlink inside it gives its
+        target. Every path is checked before any changes owner.
+        """
+        root = Path(os.path.realpath(self.checkout))
+        checked = []
+        for path in paths:
+            resolved = Path(os.path.realpath(self.checkout / path, strict=True))
+            if resolved == root or not resolved.is_relative_to(root):
+                raise StepFailed(
+                    f"give_to_board gives only what lies inside the checkout ({root}), not "
+                    f"{path} ({resolved})"
+                )
+            checked.append(resolved)
+        if self.host.euid() != 0 or self.mode != "nfs":
+            return
+        uid, gid = self._board_ids
+        for path in checked:
+            self.host.chown(str(path), uid, gid)
+
+    def give_state_to_board(self) -> None:
+        """Give the checkout's `.demo` and its `logs` to the board user (`give_to_board`): in nfs
+        mode the app writes its log and its state (`DEMO_STATE_DIR`) there."""
+        logs = self.host_state / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        self.give_to_board(self.host_state, logs)
+
     def delete_host(self, path: Path | str) -> None:
         """Delete `path` on the host, only strictly inside the checkout's `.demo`."""
         guarded_delete(str(path), str(self.host_state), self.host.remover, home=self.host.home)
@@ -362,22 +453,19 @@ class Context:
 
         The base is staged in the checkout's `.demo/board-lib`, which is `base_dir` in nfs mode:
         copied into a fresh `board-lib.partial`, which replaces `board-lib` only once it is
-        complete. In copy mode up then copies it to the board folder's `lib` the way it copies
-        the checkout.
+        complete; then the board user gets it (`give_to_board`). In copy mode up then copies it
+        to the board folder's `lib` the way it copies the checkout.
         """
         staged = self.host_state / NFS_BASE
         partial = staged.with_name(f"{NFS_BASE}.partial")
         old = staged.with_name(f"{NFS_BASE}.old")
         for leftover in (partial, old):
             self.delete_host_if_present(leftover)
-        shutil.copytree(
-            BASE_PACKAGE,
-            partial / BASE_PACKAGE.name,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        )
+        shutil.copytree(BASE_PACKAGE, partial / BASE_PACKAGE.name, ignore=BASE_IGNORE)
         if os.path.lexists(staged):
             os.rename(staged, old)
         os.rename(partial, staged)
         self.delete_host_if_present(old)
+        self.give_to_board(staged, *(staged / path for path in base_paths()))
         if self.mode == "copy":
             self._transfer.push(staged, (), board_folder=self.layout.root, into=BOARD_BASE)

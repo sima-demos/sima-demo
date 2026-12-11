@@ -72,6 +72,10 @@ the versions it names.
 | `python` | `~/pyneat/bin/python` | The board's Python the app runs with (absolute or `~/`), the one `neat()` checks. A function of the context for a path that depends on the board, evaluated per run: `python=lambda ctx: f"{ctx.board_data_dir}/genai-studio/venv/bin/python"`. Its result is checked like the string; steps read it as `ctx.python`. |
 | `status_parts` | the steps with a status | The parts `./demo.py status` shows beside the app. |
 
+An exception in `env` or in a `python` function is one line naming it, not a traceback: `up`
+fails with `demo.py: the demo's env: KeyError: 'channel'`, and setup lists it as the problem of the
+step that needed it.
+
 ## The verbs
 
 | Command | What it does |
@@ -129,6 +133,30 @@ interrupted copy is copied in full again.
 Everything the library deletes goes through `sima_demo.safety`, which refuses anything not strictly
 inside `<checkout>/.demo` on the host or the demo's board folder on the board.
 
+### Running as root in the SDK container
+
+The Neat SDK container runs `./demo.py` as root, and the host's NFS export of the workspace to the
+board keeps root as root (`no_root_squash`): in nfs mode, what root makes in the checkout is root's
+on the board too. The board's user (such as `sima`) then could neither write the app's log into a
+root-owned `.demo` nor read a file only its owner may read, such as a page's key (`0600`). So when
+`./demo.py` runs as root and the checkout is nfs, `up` gives the board's user (its user and group
+ids, asked once per run) what the board writes or reads of the library's: the checkout's `.demo` and
+`.demo/logs`, and the board-side base in `.demo/board-lib` with every folder and file in it, before
+the app starts. A demo whose own steps make such files in the checkout calls
+`ctx.give_to_board(path, ...)` for them, e.g. for its key and certificate:
+
+```python
+@demo.step("tls").fix
+def make_certificate(ctx):
+    ...  # writes tls/key.pem (0600) and tls/cert.pem
+    ctx.give_to_board("tls", "tls/key.pem", "tls/cert.pem")
+```
+
+Paths are absolute or relative to the checkout and must exist and lie inside it once resolved (a
+symlink leading out is refused); each gets a plain `chown`, never a recursive one. As any other
+user, or in copy mode (the board then owns its copy), nothing changes and the board is not asked.
+Files the board only reads and anyone may read (models, a built program) are left as they are.
+
 ## Writing a step
 
 A step checks one thing the demo needs and, where it can, fixes it. Your own steps are functions:
@@ -148,6 +176,26 @@ def fetch_cats(ctx):
 `readme` names the section of your demo's README, under Requirements, that explains the step; the
 message points to it. `fixable=False` makes a step that only reports.
 
+A check that setup can only report (a camera that is not plugged in, a service the user starts)
+is a class built on `sima_demo.steps.ReportOnly`, which makes it `fixable = False` with a `fix`
+that raises (`setup cannot fix the <name> step`); setup never calls it. The class gives the
+step's `name`, its `readme` section and `check(ctx)`:
+
+```python
+from sima_demo import Problem
+from sima_demo.steps import ReportOnly
+
+
+class Camera(ReportOnly):
+    name = "camera"
+    readme = "Camera"  # the README section, under Requirements, its problem points to
+
+    def check(self, ctx):
+        if ctx.remote.run("test -e /dev/video0", check=False).returncode == 0:
+            return None
+        return Problem("no camera at /dev/video0: plug it in", self.readme)
+```
+
 A step with a line of its own in `./demo.py status` needs a class: one with a `name` and a
 `status(ctx)` that returns `OK` or what is wrong in a few words (a `StatusPart`), given in `steps`
 (with `fixable`, `check` and `fix`) or in `status_parts`. The function steps of `demo.step` have
@@ -158,8 +206,10 @@ lives on the board (`ctx.mode`, `ctx.board_dir`, `ctx.state_dir`), the settings 
 the host's address as the board reaches it (`ctx.host_address`, see
 [The app's environment](#the-apps-environment)), where big data goes on the board
 (`ctx.board_data_dir`, see [The board's data folder](#the-boards-data-folder)), the page's address
-(`ctx.page_url`), `ctx.run_logged(argv)` for host tools (output goes to `setup.log`), and the
-guarded deletes `ctx.delete_host(path)` and `ctx.delete_board(path)`.
+(`ctx.page_url`), `ctx.run_logged(argv)` for host tools (output goes to `setup.log`), the
+guarded deletes `ctx.delete_host(path)` and `ctx.delete_board(path)`, and
+`ctx.give_to_board(path, ...)` for files the app reads from the checkout (see
+[Running as root in the SDK container](#running-as-root-in-the-sdk-container)).
 
 Ready-made steps, in `sima_demo.steps`:
 
@@ -358,7 +408,10 @@ For a demo with `page_cert`, `make_context(..., fetch=...)` gets `fetch(url, caf
 `demo.run(["setup", "--check", "--board", "sima@192.0.2.10"], host=ctx.host)` runs a whole verb
 against the fake; its output is in `ctx.host.stdout`. Host time in such a context moves only when the
 code sleeps, so `up` and `down` reach their timeouts at once; deletes happen only inside the
-checkout, and `ctx.host.remover.removed` lists them.
+checkout, and `ctx.host.remover.removed` lists them. The context's host does not run as root,
+so `give_to_board` changes nothing; after `ctx.host.euid = lambda: 0` (and
+`fake.on("id -u", stdout="1000\n1000\n")`) it records what it gives in `ctx.host.chown.given`,
+still without changing an owner.
 
 ## Access while the repository is private
 

@@ -44,9 +44,11 @@ class Step(Protocol):
 
 
 class ReportOnly:
-    """A ready-made step that setup cannot fix: it only reports what it finds."""
+    """A step that setup cannot fix: it only reports what it finds. A subclass gives the `name`,
+    the `readme` section its problems point to and `check(ctx)`."""
 
     name: str
+    readme: str
     fixable = False
 
     def fix(self, ctx: Context) -> None:

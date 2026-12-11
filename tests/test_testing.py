@@ -1,5 +1,6 @@
 """A demo-style test of one custom step with `sima_demo.testing`: no board, a stubbed host tool."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -164,3 +165,28 @@ def test_the_test_remover_refuses_also_when_python_drops_asserts(tmp_path):
         check=True,
     )
     assert done.stdout == "refused\n"
+
+
+def key_step(ctx):
+    key = ctx.checkout / "tls" / "key.pem"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text("key")
+    ctx.give_to_board(key)
+    return key
+
+
+def test_the_test_host_is_no_root_so_give_to_board_changes_nothing(tmp_path):
+    fake = FakeBoard()
+    ctx = make(tmp_path, fake)
+    key_step(ctx)
+    assert ctx.host.chown.given == [] and fake.remote_commands == []
+
+
+def test_a_test_host_made_root_records_what_give_to_board_gives_and_changes_no_owner(tmp_path):
+    fake = FakeBoard()
+    fake.on("id -u", stdout="1000\n1000\n")
+    ctx = make(tmp_path, fake)
+    ctx.host.euid = lambda: 0
+    key = key_step(ctx)
+    assert ctx.host.chown.given == [(str(key), 1000, 1000)]
+    assert key.stat().st_uid == os.geteuid()

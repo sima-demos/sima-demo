@@ -27,7 +27,7 @@ from sima_demo.boards import (
     resolve_board,
 )
 from sima_demo.cli import USAGE, Args, UsageError, parse
-from sima_demo.context import HOST_STATE, Context, Host, Layout
+from sima_demo.context import HOST_STATE, Context, Host, Layout, demo_code
 from sima_demo.remote import (
     COPY_EXCLUDES,
     DEMO_NAME,
@@ -69,6 +69,8 @@ ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")  # up sets these
 SETTINGS_ENV_PREFIX = "SIMA_DEMO_"
 SETTING_KEY = re.compile(r"[a-z0-9_]+")  # so that SIMA_DEMO_<KEY upper-cased> names one setting
+# What preparing the board side in up (the .demo's owner, the base) can fail with.
+PREPARE_ERRORS = (BoardError, BoardUnreachable, CommandFailed, OSError, StepFailed, UnsafeDelete)
 
 
 class _NotChecked(Problem):
@@ -438,8 +440,9 @@ class _Session:
         return None
 
     def _start(self, ctx: Context, own_env: Mapping[str, str]) -> UpRecord:
-        """Copy (copy mode), place the base, record and start the app with `own_env` (the
-        demo's env, evaluated by the caller before anything changes)."""
+        """Copy (copy mode), give the board user the checkout's .demo (nfs, as root), place the
+        base, record and start the app with `own_env` (the demo's env, evaluated by the caller
+        before anything changes)."""
         pushed = transport = None
         if ctx.mode == "copy":
             pushed = copy_fingerprint(self.host.checkout, COPY_EXCLUDES)
@@ -448,8 +451,15 @@ class _Session:
             except (BoardUnreachable, CommandFailed) as error:
                 raise Failed(f"could not copy the checkout to the board: {error}") from error
         try:
+            ctx.give_state_to_board()
+        except PREPARE_ERRORS as error:
+            raise Failed(
+                f"could not give the board's user the checkout's .demo, where the app writes: "
+                f"{error}"
+            ) from error
+        try:
             ctx.place_base()
-        except (BoardUnreachable, CommandFailed, OSError, UnsafeDelete) as error:
+        except PREPARE_ERRORS as error:
             raise Failed(
                 f"could not place the board-side base in {ctx.base_dir}: {error}"
             ) from error
@@ -483,7 +493,11 @@ class _Session:
 
     def _own_env(self, ctx: Context) -> dict[str, str]:
         """The variables the demo's `env` gives the app, when it may set them."""
-        own = {name: str(value) for name, value in self.demo.env(ctx).items()}
+        try:
+            with demo_code("env"):
+                own = {name: str(value) for name, value in self.demo.env(ctx).items()}
+        except StepFailed as error:
+            raise Failed(str(error)) from error
         for name in own:
             if not (isinstance(name, str) and ENV_NAME.fullmatch(name)) or name in RESERVED_ENV:
                 raise Failed(f"the demo's env cannot set {name!r}")

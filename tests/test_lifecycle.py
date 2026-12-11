@@ -32,6 +32,7 @@ from sima_demo.remote import (
 )
 from sima_demo.safety import UnsafeDelete, board_delete_command
 from sima_demo.state import PageCertificateError, load_up
+from sima_demo.steps import ReportOnly
 from sima_demo.testing import Clock
 
 BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
@@ -80,6 +81,8 @@ class World:
     page: str = PAGE  # where the app's page answers
     fetch_options: list[dict] = field(default_factory=list)  # what each fetch got beside its URL
     certificate_fails: bool = False  # the page shows another certificate than the demo's
+    euid: int = 1000  # the host's user: root is 0
+    given: list[tuple[str, int, int, int]] = field(default_factory=list)  # chown: path, ids, starts
 
     def __post_init__(self):
         self.checkout = self.root / "workspace" / "demo-template"
@@ -146,6 +149,8 @@ class World:
             clock=self.clock,
             sleep=self.clock.sleep,
             remover=self.remove,
+            euid=lambda: self.euid,
+            chown=self.chown,
             checkout=self.checkout,
             stdout=io.StringIO(),
             stderr=io.StringIO(),
@@ -166,6 +171,11 @@ class World:
             shutil.rmtree(path)
         elif os.path.lexists(path):
             os.unlink(path)
+
+    def chown(self, path: str, uid: int, gid: int) -> None:
+        """The host's chown: records the path, the ids and how many starts came before; changes
+        nothing."""
+        self.given.append((path, uid, gid, len(self.started())))
 
     def started(self) -> list[str]:
         return [command for command in self.fake.remote_commands if "setsid nohup" in command]
@@ -404,6 +414,27 @@ def test_setup_reports_what_it_cannot_fix(world: World):
         "(./demo.py logs setup) [README.md, Requirements: Model]",
     ]
     assert "setup is not complete" in result.err
+
+
+class Cable(ReportOnly):
+    name = "cable"
+    readme = "Camera"
+
+    def check(self, ctx: Context) -> Problem | None:
+        return Problem("the camera is not plugged in", self.readme)
+
+
+def test_a_report_only_step_is_reported_and_never_fixed(world: World):
+    demo = Demo("demo-template", "tracker_demo", steps=[Cable()])
+    result = world.run(demo, "setup")
+    assert result.code == 1
+    assert result.lines == [
+        "  missing   cable: the camera is not plugged in [README.md, Requirements: Camera]"
+    ]
+    log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
+    assert "cable: the camera is not plugged in (setup cannot fix this)\n" in log
+    with pytest.raises(StepFailed, match=r"^setup cannot fix the cable step$"):
+        Cable().fix(Context(demo, world.host(), Board(host=BOARD_IP), {}))
 
 
 def test_a_step_that_fixes_nothing_is_reported_after_its_fix(world: World):
@@ -1052,7 +1083,7 @@ def test_logs(world: World):
     assert world.run(demo, "logs").code == 2
 
 
-# --- the board and the host's address -----------------------------------------------------------
+# --- the board and the host's address -------------------------------------------------------------
 
 
 def test_the_host_address_on_the_paired_board_is_the_pairings(world: World):
@@ -1517,3 +1548,229 @@ def test_setup_check_uses_the_settings_of_up_the_recorded_ones_and_the_explicit_
     assert world.run(ready_demo, "down").code == 0
     del world.environ["SIMA_DEMO_CHANNEL"]
     assert "missing   seen: channel 0" in world.run(demo, "setup", "--check").out
+
+
+# --- running as root: the board user gets what the board reads and writes -------------------------
+
+BOARD_IDS = "1001\n1002\n"  # the board user's `id -u` and `id -g`
+
+
+def as_root(world: World) -> None:
+    world.euid = 0
+    world.fake.on("id -u", stdout=BOARD_IDS)
+
+
+def id_probes(world: World) -> list[str]:
+    return [command for command in world.fake.remote_commands if "id -u" in command]
+
+
+def base_paths(folder: Path) -> list[str]:
+    """`folder` and the folders and files in it, without Python's caches."""
+    paths = [folder, *folder.rglob("*")]
+    return sorted(str(path) for path in paths if "__pycache__" not in path.parts)
+
+
+def test_up_as_root_in_nfs_mode_gives_the_board_user_the_demo_folder_its_logs_and_the_base(
+    world: World,
+):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    assert world.run(demo, "up").code == 0
+    state = world.checkout / ".demo"
+    expected = [str(state), str(state / "logs"), *base_paths(state / "board-lib")]
+    assert sorted(path for path, *_ in world.given) == sorted(expected)
+    assert {(uid, gid, starts) for _, uid, gid, starts in world.given} == {(1001, 1002, 0)}
+    assert id_probes(world) == ["id -u && id -g"]  # asked once
+    assert world.started()
+
+
+def test_up_as_root_gives_the_base_again_with_every_start(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    world.run(demo, "up")
+    world.given.clear()
+    assert world.run(demo, "up").code == 0  # adopts the running app: nothing changes
+    assert world.given == []
+    world.app = None
+    assert world.run(demo, "up").code == 0
+    assert str(world.checkout / ".demo" / "board-lib") in [path for path, *_ in world.given]
+
+
+def test_up_gives_nothing_when_the_host_does_not_run_as_root(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    assert world.run(demo, "up").code == 0
+    assert world.given == [] and id_probes(world) == []
+
+
+def test_up_as_root_in_copy_mode_gives_nothing(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    copy_mode(world)
+    assert world.run(demo, "up").code == 0
+    assert world.given == [] and id_probes(world) == []
+
+
+@pytest.mark.parametrize("answer", ["", "1001\n", "x\n1002\n", "-1\n1002\n", "1 2 3\n", "1٣\n2\n"])
+def test_up_as_root_fails_before_the_start_when_the_board_user_s_ids_are_no_numbers(
+    world: World, answer: str
+):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.euid = 0
+    world.fake.on("id -u", stdout=answer)
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert "could not give the board's user the checkout's .demo" in result.err
+    assert "not its user's and group's ids" in result.err
+    assert world.given == [] and world.started() == [] and not world.up_file.exists()
+
+
+def test_up_as_root_fails_before_the_start_when_the_board_stops_answering(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.euid = 0
+    world.fake.on("id -u", returncode=255, stderr="ssh: connect to host: No route to host\n")
+    result = world.run(demo, "up")
+    assert result.code == 1 and "could not give the board's user" in result.err
+    assert world.given == [] and world.started() == [] and not world.up_file.exists()
+
+
+def root_context(world: World) -> Context:
+    demo, _ = make_demo(world)
+    return Context(demo, world.host(), Board(host=BOARD_IP, user="sima"), {})
+
+
+def test_give_to_board_gives_the_demos_own_files_in_the_checkout_to_the_board_user(world: World):
+    as_root(world)
+    tls = world.checkout / "tls"
+    tls.mkdir()
+    (tls / "key.pem").write_text("key")
+    (tls / "cert.pem").write_text("cert")
+    (world.checkout / "cert-link.pem").symlink_to(tls / "cert.pem")  # a symlink inside
+    ctx = root_context(world)
+    ctx.give_to_board("tls/key.pem", tls / "cert.pem", world.checkout / "cert-link.pem", tls)
+    assert world.given == [
+        (str(tls / "key.pem"), 1001, 1002, 0),
+        (str(tls / "cert.pem"), 1001, 1002, 0),
+        (str(tls / "cert.pem"), 1001, 1002, 0),
+        (str(tls), 1001, 1002, 0),
+    ]
+    assert id_probes(world) == ["id -u && id -g"]
+
+
+def test_give_to_board_does_nothing_unless_root_in_nfs_mode(world: World):
+    (world.checkout / "key.pem").write_text("key")
+    ctx = root_context(world)
+    ctx.give_to_board("key.pem")  # not root
+    as_root(world)
+    copy_mode(world)
+    copied = root_context(world)
+    copied.give_to_board("key.pem")
+    assert world.given == [] and id_probes(world) == []
+
+
+@pytest.mark.parametrize("root", [False, True])
+@pytest.mark.parametrize("where", ["above", "home", "checkout", "symlink out", "symlink folder"])
+def test_give_to_board_refuses_what_lies_outside_the_checkout(world: World, root: bool, where: str):
+    if root:
+        as_root(world)
+    outside = world.root / "outside"
+    outside.mkdir()
+    (outside / "key.pem").write_text("key")
+    (world.checkout / "out.pem").symlink_to(outside / "key.pem")
+    (world.checkout / "out").symlink_to(outside)
+    path = {
+        "above": world.checkout / ".." / ".." / "outside" / "key.pem",
+        "home": world.home,
+        "checkout": world.checkout,
+        "symlink out": "out.pem",
+        "symlink folder": "out/key.pem",
+    }[where]
+    ctx = root_context(world)
+    (world.checkout / "inside.pem").write_text("key")
+    with pytest.raises(StepFailed, match="inside the checkout"):
+        ctx.give_to_board("inside.pem", path)
+    assert world.given == []
+
+
+def test_give_to_board_fails_for_a_path_that_is_not_there(world: World):
+    ctx = root_context(world)
+    with pytest.raises(FileNotFoundError):
+        ctx.give_to_board("tls/key.pem")
+    assert world.given == []
+
+
+def test_a_step_that_gives_its_files_to_the_board_user_in_setup(world: World):
+    demo, _ = make_demo(world)
+
+    @demo.step("tls", readme="TLS").check
+    def tls_present(ctx: Context) -> str | None:
+        return None if (ctx.checkout / "tls" / "key.pem").is_file() else "no key"
+
+    @demo.step("tls").fix
+    def make_tls(ctx: Context) -> None:
+        key = ctx.checkout / "tls" / "key.pem"
+        key.parent.mkdir()
+        key.write_text("key")
+        key.chmod(0o600)
+        ctx.give_to_board(key.parent, key)
+
+    as_root(world)
+    assert world.run(demo, "setup").code == 0
+    tls = world.checkout / "tls"
+    assert world.given == [(str(tls), 1001, 1002, 0), (str(tls / "key.pem"), 1001, 1002, 0)]
+
+
+# --- a demo's python or env that raises -----------------------------------------------------------
+
+
+def raises_key_error(ctx: Context):
+    return {}["channel"]
+
+
+@pytest.mark.parametrize("what", ["python", "env"])
+def test_a_python_or_env_that_raises_fails_up_with_one_line(world: World, what: str):
+    demo, _ = make_demo(world, **{what: raises_key_error})
+    ready(world, demo)
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert result.err == f"demo.py: the demo's {what}: KeyError: 'channel'\n"
+    assert world.started() == [] and not world.up_file.exists()
+
+
+@pytest.mark.parametrize("what", ["python", "env"])
+def test_a_python_or_env_passes_the_librarys_own_errors_on(world: World, what: str):
+    def fails(ctx: Context):
+        raise StepFailed("no venv on the board yet")
+
+    def board_error(ctx: Context):
+        raise BoardError("the board reports the home folder /")
+
+    for function, message in ((fails, "no venv on the board yet"), (board_error, "home folder /")):
+        demo, _ = make_demo(world, **{what: function})
+        ready(world, demo)
+        result = world.run(demo, "up")
+        assert result.code == 1
+        assert result.err.startswith("demo.py: ") and message in result.err
+        assert "the demo's" not in result.err and "Traceback" not in result.err
+
+
+def test_a_python_that_raises_is_a_problem_of_the_step_that_needs_it_in_setup(world: World):
+    demo = Demo(
+        "demo-template",
+        "tracker_demo",
+        steps=[],
+        python=raises_key_error,
+    )
+
+    @demo.step("venv", readme="Venv", fixable=False).check
+    def venv(ctx: Context) -> str | None:
+        return f"no {ctx.python}"
+
+    result = world.run(demo, "setup", "--check")
+    assert result.code == 1
+    assert "venv could not be checked: the demo's python: KeyError: 'channel'" in result.out
