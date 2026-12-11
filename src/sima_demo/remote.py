@@ -20,25 +20,41 @@ from sima_demo.boards import Board, BoardError, check_board
 from sima_demo.safety import (
     UnsafeDelete,
     board_delete_command,
-    check_board_path,
     check_delete_root,
     check_home,
 )
 
-SSH_OPTIONS = ("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8")
-SSH_UNREACHABLE = 255  # ssh's exit status when it cannot reach or log in to the board
-
-# What the copy of a demo checkout leaves out: paths inside the checkout, from its top.
-COPY_EXCLUDES = (
-    ".git",
-    "ui/node_modules",
-    "ui/.angular",
-    ".demo/tools",
-    ".demo/download",
-    ".demo/venv",
+# ServerAlive*: a board that goes silent mid-command ends the command after about 15 s instead
+# of leaving it hanging.
+SSH_OPTIONS = (
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=8",
+    "-o",
+    "ServerAliveInterval=5",
+    "-o",
+    "ServerAliveCountMax=3",
+)
+SSH_FAILED = 255  # ssh's exit status when it fails, which a board command can also exit with
+# The lines OpenSSH itself prints when it cannot reach the board, log in or keep the connection.
+SSH_FAILURE = re.compile(
+    r"ssh: |(\S+: )?Permission denied \(|Host key verification failed"
+    r"|Connection (timed out|closed|refused|reset)|Connection to \S+ closed"
+    r"|(kex|ssh)_exchange_identification: |banner exchange: "
+    r"|Timeout, server \S+ not responding|client_loop: |Unable to negotiate with "
 )
 
+# What the copy of a demo checkout leaves out: paths inside the checkout, from its top. `.demo`
+# is the host's state (lock, up record, logs, tools); the board-side base is placed on its own.
+COPY_EXCLUDES = (".git", ".demo", "ui/node_modules", "ui/.angular")
+
 BOARD_FOLDERS = "sima-demo"  # the demos' board folders, in the board user's home
+# In a demo's board folder: the copy of the checkout, which every push replaces wholesale, and
+# beside it `state`, for what the board writes and keeps (a push never touches it).
+BOARD_CHECKOUT = "checkout"
+BOARD_STATE = "state"
 SDK_RSYNC_MIRROR = "/workspace-rsync"  # the SDK mirrors this with --delete: never a board folder
 
 DEMO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -111,9 +127,12 @@ class Remote:
         return [*self.ssh_command, "--", self.board.ssh_target]
 
     def checked(self, result: Completed, what: str, *, check: bool = True) -> Completed:
-        """`result` of a host command that talked to the board: 255 is an unreachable board, any
-        other failure (when `check`) a CommandFailed naming `what`."""
-        if result.returncode == SSH_UNREACHABLE:
+        """`result` of a host command that talked to the board: ssh's own failure (exit 255 with
+        one of OpenSSH's messages) is an unreachable board, any other failure (when `check`) a
+        CommandFailed naming `what`."""
+        if result.returncode == SSH_FAILED and any(
+            SSH_FAILURE.match(line) for line in result.stderr.splitlines()
+        ):
             raise BoardUnreachable(
                 f"the board {self.board.ssh_target} does not answer ({_tail(result.stderr)})"
             )
@@ -172,10 +191,18 @@ def board_folder(board: Board, demo_name: str, *, home: str) -> str:
         )
     try:
         home = check_home(home)
-        holder = board.folder if board.folder is not None else posixpath.join(home, BOARD_FOLDERS)
-        folder = check_delete_root(posixpath.join(holder, demo_name), homes=[home])
     except UnsafeDelete as error:
         raise BoardError(f"no folder for {demo_name} on {board.ssh_target}: {error}") from error
+    holder = board.folder if board.folder is not None else posixpath.join(home, BOARD_FOLDERS)
+    return check_board_folder(posixpath.join(holder, demo_name), home=home)
+
+
+def check_board_folder(folder: str, *, home: str) -> str:
+    """`folder` normalised, when it can be a demo's board folder: the board deletes' root."""
+    try:
+        folder = check_delete_root(folder, homes=[check_home(home)])
+    except UnsafeDelete as error:
+        raise BoardError(f"{folder!r} cannot be a demo's board folder: {error}") from error
     if folder == SDK_RSYNC_MIRROR or folder.startswith(SDK_RSYNC_MIRROR + "/"):
         raise BoardError(
             f"the board folder {folder} is under {SDK_RSYNC_MIRROR}, which the SDK mirrors with "
@@ -187,7 +214,7 @@ def board_folder(board: Board, demo_name: str, *, home: str) -> str:
 class Transfer(Protocol):
     name: str
 
-    def push(self, src: Path, dest: str, excludes: Sequence[str], *, root: str) -> None: ...
+    def push(self, src: Path, excludes: Sequence[str], *, board_folder: str) -> None: ...
 
 
 def _exclude(path: str) -> str:
@@ -199,7 +226,7 @@ def _exclude(path: str) -> str:
 
 @dataclass(frozen=True)
 class _Staging:
-    """The board side of a push: `dest`, its `.partial` and `.old`, and the commands for them."""
+    """The board side of a push: `checkout`, its `.partial`, and the commands around the copy."""
 
     dest: str
     partial: str
@@ -207,9 +234,9 @@ class _Staging:
     swap: str
 
 
-def _staging(dest: str, root: str, home: str) -> _Staging:
-    dest = check_board_path(dest, root, home=home)
-    root = check_delete_root(root, homes=[home])
+def _staging(board_folder: str, home: str) -> _Staging:
+    root = check_board_folder(board_folder, home=home)
+    dest = f"{root}/{BOARD_CHECKOUT}"
     partial, old = f"{dest}.partial", f"{dest}.old"
     delete_partial = board_delete_command(partial, root, home=home)
     delete_old = board_delete_command(old, root, home=home)
@@ -232,7 +259,7 @@ def _staging(dest: str, root: str, home: str) -> _Staging:
 
 
 class _StagedTransfer:
-    """A copy into `<dest>.partial` that replaces `<dest>` only once it is complete."""
+    """A copy into `checkout.partial` that replaces `checkout` only once it is complete."""
 
     name: str
 
@@ -240,18 +267,19 @@ class _StagedTransfer:
         self._remote = remote
         self._runner = runner
 
-    def push(self, src: Path, dest: str, excludes: Sequence[str], *, root: str) -> None:
-        """Copy the host folder `src`, without `excludes`, to `dest` on the board.
+    def push(self, src: Path, excludes: Sequence[str], *, board_folder: str) -> None:
+        """Copy the host folder `src`, without `excludes`, to `<board_folder>/checkout`.
 
-        `dest` lies strictly inside `root`, the demo's board folder. The copy goes into a fresh
-        `<dest>.partial`; only after it succeeded is the old `<dest>` moved aside to `<dest>.old`,
-        `.partial` moved into its place and `.old` deleted. A failed or interrupted copy leaves
-        `<dest>` as it was, and the next push starts a new `.partial`.
+        `board_folder` is the demo's folder as `board_folder()` returns it. The copy goes into a
+        fresh `checkout.partial`; only after it succeeded is the old `checkout` moved aside to
+        `checkout.old`, `.partial` moved into its place and `.old` deleted. A failed or
+        interrupted copy leaves `checkout` as it was, and the next push starts a new `.partial`.
+        Nothing else in `board_folder` is touched.
         """
         if not src.is_absolute():
             raise ValueError(f"the folder to copy, {src}, is not an absolute path")
         excludes = [_exclude(path) for path in excludes]
-        staging = _staging(dest, root, self._remote.home())
+        staging = _staging(board_folder, self._remote.home())
         self._remote.run(staging.prepare)
         copied = self._runner(self._copy_argv(src, staging, excludes))
         self._remote.checked(copied, f"the copy to {self._remote.board.ssh_target} ({self.name})")
@@ -262,7 +290,7 @@ class _StagedTransfer:
 
 
 class RsyncTransfer(_StagedTransfer):
-    """rsync into `.partial`, hard-linking files unchanged since the last copy from `<dest>`."""
+    """rsync into `.partial`, hard-linking files unchanged since the last copy."""
 
     name = "rsync"
 

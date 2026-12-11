@@ -21,14 +21,17 @@ from sima_demo.remote import (
     probe_checkout,
     run_process,
 )
-from sima_demo.safety import UnsafeDelete, board_delete_command
+from sima_demo.safety import board_delete_command
 
 BOARD = Board(host="board.local", user="sima", port=2222)
 HOME = "/home/sima"
 ROOT = "/home/sima/sima-demo/demo-template"
 DEST = f"{ROOT}/checkout"
 SRC = Path("/workspace/demo-template")
-SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-p", "2222"]
+SSH_OPTIONS = (
+    "-T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
+)
+SSH = ["ssh", *SSH_OPTIONS.split(), "-p", "2222"]
 
 
 def remote_with(fake: FakeBoard) -> Remote:
@@ -62,6 +65,36 @@ def test_exit_255_is_an_unreachable_board(check):
     remote = remote_with(FakeBoard(unreachable=True))
     with pytest.raises(BoardUnreachable, match="sima@board.local.*No route to host"):
         remote.run("true", check=check)
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "ssh: connect to host board.local port 2222: Connection refused",
+        "ssh: Could not resolve hostname board.local: Name or service not known",
+        "sima@board.local: Permission denied (publickey,password).",
+        "Host key verification failed.",
+        "Connection timed out during banner exchange",
+        "Connection closed by 10.0.0.5 port 2222",
+        "kex_exchange_identification: read: Connection reset by peer",
+        "partial output of the command\nTimeout, server board.local not responding.",
+        "client_loop: send disconnect: Broken pipe",
+    ],
+)
+def test_exit_255_with_one_of_ssh_s_own_messages_is_an_unreachable_board(stderr):
+    fake = FakeBoard()
+    fake.on("work", returncode=255, stderr=stderr + "\n")
+    with pytest.raises(BoardUnreachable):
+        remote_with(fake).run("work", check=False)
+
+
+def test_exit_255_from_the_command_itself_is_the_command_s_failure():
+    fake = FakeBoard()
+    fake.on("work", returncode=255, stderr="work: gave up\n")
+    remote = remote_with(fake)
+    with pytest.raises(CommandFailed, match="exit status 255: work: gave up"):
+        remote.run("work")
+    assert remote.run("work", check=False).returncode == 255
 
 
 def test_answers():
@@ -213,9 +246,9 @@ PARTIAL = f"{DEST}.partial"
 OLD = f"{DEST}.old"
 
 
-def push(fake: FakeBoard, transfer_type, *, dest=DEST, root=ROOT, excludes=COPY_EXCLUDES):
+def push(fake: FakeBoard, transfer_type, *, folder=ROOT, excludes=COPY_EXCLUDES):
     remote = remote_with(fake)
-    transfer_type(remote, fake).push(SRC, dest, list(excludes), root=root)
+    transfer_type(remote, fake).push(SRC, list(excludes), board_folder=folder)
 
 
 def copy_call(fake: FakeBoard):
@@ -224,14 +257,8 @@ def copy_call(fake: FakeBoard):
 
 
 def test_the_excludes_for_a_demo_checkout():
-    assert COPY_EXCLUDES == (
-        ".git",
-        "ui/node_modules",
-        "ui/.angular",
-        ".demo/tools",
-        ".demo/download",
-        ".demo/venv",
-    )
+    # The host's .demo (lock, up record, logs, tools) never goes to the board.
+    assert COPY_EXCLUDES == (".git", ".demo", "ui/node_modules", "ui/.angular")
 
 
 @pytest.mark.parametrize("transfer_type", TRANSFERS)
@@ -265,7 +292,7 @@ def test_rsync_pushes_into_partial_without_delete_and_links_unchanged_files():
     assert argv[:3] == ["rsync", "-a", "-s"]
     assert not [arg for arg in argv if arg.startswith("--delete")]
     assert f"--link-dest={DEST}" in argv
-    assert argv[argv.index("-e") + 1] == "ssh -T -o BatchMode=yes -o ConnectTimeout=8 -p 2222"
+    assert argv[argv.index("-e") + 1] == f"ssh {SSH_OPTIONS} -p 2222"
     assert [arg for arg in argv if arg.startswith("--exclude")] == [
         f"--exclude=/{path}" for path in COPY_EXCLUDES
     ]
@@ -344,23 +371,15 @@ def test_a_failed_preparation_stops_before_the_copy(transfer_type):
 
 @pytest.mark.parametrize("transfer_type", TRANSFERS)
 @pytest.mark.parametrize(
-    ("dest", "root"),
-    [
-        (ROOT, ROOT),  # .old and .partial would be beside the root, not in it
-        ("/home/sima/other", ROOT),
-        (f"{ROOT}/../x", ROOT),
-        ("", ROOT),
-        ("checkout", ROOT),
-        (f"{HOME}/x", HOME),  # the home is never a root
-        ("/x/y", "/x"),  # too shallow a root
-    ],
+    "folder",
+    ["", "relative", "/", "/x", HOME, "/home", f"{ROOT}/../x", "/workspace-rsync/demo-template"],
 )
-def test_a_dest_outside_its_root_is_refused_before_anything_runs_on_the_board(
-    transfer_type, dest, root
+def test_a_board_folder_board_folder_would_refuse_is_refused_before_anything_runs(
+    transfer_type, folder
 ):
     fake = FakeBoard()
-    with pytest.raises(UnsafeDelete):
-        push(fake, transfer_type, dest=dest, root=root)
+    with pytest.raises(BoardError):
+        push(fake, transfer_type, folder=folder)
     assert fake.remote_commands == ['printf %s "$HOME"']
     assert fake.host_commands == []
 
@@ -378,14 +397,30 @@ def test_excludes_are_paths_inside_the_checkout(transfer_type, excludes):
 def test_a_relative_source_is_refused(transfer_type):
     fake = FakeBoard()
     with pytest.raises(ValueError):
-        transfer_type(remote_with(fake), fake).push(Path("demo"), DEST, [], root=ROOT)
+        transfer_type(remote_with(fake), fake).push(Path("demo"), [], board_folder=ROOT)
     assert fake.calls == []
 
 
 @pytest.mark.parametrize("transfer_type", TRANSFERS)
-def test_dest_is_normalised_so_partial_and_old_are_its_siblings(transfer_type):
-    # A trailing slash must not put .partial inside dest, where the swap would move it with dest.
+def test_the_board_folder_is_normalised(transfer_type):
     plain, untidy = FakeBoard(), FakeBoard()
     push(plain, transfer_type)
-    push(untidy, transfer_type, dest=f"{ROOT}//./checkout/")
+    push(untidy, transfer_type, folder=f"{ROOT}//./")
     assert [c.argv for c in untidy.calls] == [c.argv for c in plain.calls]
+
+
+@pytest.mark.parametrize("transfer_type", TRANSFERS)
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        f"sima-demo: refusing to delete {OLD} on the board: it or a folder above it is a symlink",
+        f"mv: cannot move '{PARTIAL}' to '{DEST}': Permission denied",
+    ],
+)
+def test_a_failing_swap_is_a_command_failure_and_the_last_step(transfer_type, stderr):
+    fake = FakeBoard()
+    fake.on("mv --", returncode=1, stderr=stderr + "\n")
+    with pytest.raises(CommandFailed, match="exit status 1"):
+        push(fake, transfer_type)
+    assert "mv --" in fake.calls[-1].text
+    assert len(fake.calls) == 4

@@ -111,10 +111,9 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
     with an empty `CDPATH`, so it prints nothing a comparison could trip over. Anything else,
     including a test that errors, ends in a refusal on stderr and a failing exit status.
     """
-    parts, _ = _checked_parts(path, root, home)
-    normalised = _join(parts)
+    normalised = check_board_path(path, root, home=home)
     target = shlex.quote(normalised)
-    parent = shlex.quote(_join(parts[:-1]))
+    parent = shlex.quote(normalised.rsplit("/", 1)[0])
 
     def refuse(reason: str) -> str:
         message = shlex.quote(f"sima-demo: refusing to delete {normalised} on the board: {reason}")
