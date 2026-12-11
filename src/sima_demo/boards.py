@@ -77,7 +77,12 @@ def _pairing_values(pairing: Path, env: Mapping[str, str]) -> dict[str, str]:
 
 
 def container_host_ip(pairing: Path, env: Mapping[str, str]) -> str | None:
-    return _pairing_values(pairing, env).get(PAIRING_CONTAINER_HOST)
+    """The host's address as the board reaches it; it ends up in commands, so it is checked."""
+    value = _pairing_values(pairing, env).get(PAIRING_CONTAINER_HOST)
+    if value is None:
+        return None
+    where = f"{PAIRING_CONTAINER_HOST} in {pairing} or the environment"
+    return _check_ssh_word(value, "address or host name", where)
 
 
 def _port(text: str, where: str) -> int:
@@ -93,6 +98,19 @@ def _check_ssh_word(value: str, what: str, where: str) -> str:
             "(letters, digits, '.', '_' and '-' only, not starting with '-')"
         )
     return value
+
+
+def check_board(board: Board, where: str = "board") -> Board:
+    """`board`, when its user, host and port pass the checks `resolve_board` makes.
+
+    For a Board built elsewhere, such as from a saved record, before it reaches a command.
+    """
+    _check_ssh_word(board.host, "host", where)
+    _check_ssh_word(board.user, "user", where)
+    if isinstance(board.port, bool) or not isinstance(board.port, int):
+        raise BoardError(f"{where}: {board.port!r} is not a port (1-65535)")
+    _port(str(board.port), where)
+    return board
 
 
 def _parse_board_string(text: str, *, where: str, user: str, port: int) -> Board:

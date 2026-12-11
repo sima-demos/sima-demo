@@ -51,6 +51,11 @@ def _root_parts(root: str, homes: Sequence[str]) -> list[str]:
     return parts
 
 
+def check_home(home: str) -> str:
+    """`home` normalised, when it is a home folder the root checks can compare against."""
+    return _join(_parts(home, "home folder"))
+
+
 def check_delete_root(root: str, *, homes: Sequence[str]) -> str:
     """`root` normalised, when deletes may happen inside it (the checks on strings alone)."""
     if isinstance(homes, str):
@@ -87,6 +92,12 @@ def check_delete_path(path: str, root: str, *, home: str) -> str:
 def guarded_delete(path: str, root: str, remover: Callable[[str], None], *, home: str) -> None:
     """Hand `remover` the normalised `path`, only if `check_delete_path` accepts it."""
     remover(check_delete_path(path, root, home=home))
+
+
+def check_board_path(path: str, root: str, *, home: str) -> str:
+    """`path` normalised, when it passes `board_delete_command`'s checks on strings."""
+    parts, _ = _checked_parts(path, root, home)
+    return _join(parts)
 
 
 def board_delete_command(path: str, root: str, *, home: str) -> str:

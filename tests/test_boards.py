@@ -5,6 +5,7 @@ import pytest
 from sima_demo.boards import (
     Board,
     BoardError,
+    check_board,
     container_host_ip,
     default_boards_file,
     read_pairing,
@@ -174,6 +175,18 @@ def test_container_host_ip_file_wins(tmp_path):
     assert container_host_ip(tmp_path / "none", {}) is None
 
 
+@pytest.mark.parametrize(
+    "value", ["-oProxyCommand=x", "1.2.3.4;id", "$(id)", "a b", "host:22", "[::1]"]
+)
+def test_container_host_ip_must_be_an_address_or_host_name(tmp_path, value):
+    # It reaches commands (URLs the board fetches, ssh): refused where it is read.
+    pairing = write(tmp_path / "p.rc", f"export CONTAINER_HOST_IP={value}\n")
+    with pytest.raises(BoardError, match="CONTAINER_HOST_IP"):
+        container_host_ip(pairing, {})
+    with pytest.raises(BoardError, match="CONTAINER_HOST_IP"):
+        container_host_ip(tmp_path / "none", {"CONTAINER_HOST_IP": value})
+
+
 def test_default_boards_file():
     assert default_boards_file({"XDG_CONFIG_HOME": "/x"}) == Path("/x/sima-demo/boards.toml")
     assert default_boards_file({"XDG_CONFIG_HOME": ""}) == (
@@ -259,3 +272,24 @@ def test_undecodable_boards_file(tmp_path):
     (tmp_path / "boards.toml").write_bytes(b'[boards.lab]\naddress = "\xff"\n')
     with pytest.raises(BoardError, match="boards file"):
         resolve("lab", tmp_path)
+
+
+def test_check_board_accepts_what_resolve_board_makes(tmp_path):
+    board = resolve("sima@10.0.0.5:2222", tmp_path)
+    assert check_board(board) is board
+
+
+@pytest.mark.parametrize(
+    "board",
+    [
+        Board(host="-oProxyCommand=x"),
+        Board(host="board", user="a b"),
+        Board(host="board", port=0),
+        Board(host="board", port=70000),
+        Board(host="board", port=True),
+        Board(host="board", port="22"),
+    ],
+)
+def test_check_board_refuses_a_board_built_past_resolve_board(board):
+    with pytest.raises(BoardError):
+        check_board(board)

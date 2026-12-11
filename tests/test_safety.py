@@ -8,8 +8,10 @@ import pytest
 from sima_demo.safety import (
     UnsafeDelete,
     board_delete_command,
+    check_board_path,
     check_delete_path,
     check_delete_root,
+    check_home,
     guarded_delete,
 )
 
@@ -318,3 +320,37 @@ def test_board_delete_command_refuses_what_check_delete_path_refuses(path):
 def test_board_delete_command_refuses_the_roots_check_delete_path_refuses(root):
     with pytest.raises(UnsafeDelete):
         board_delete_command(f"{root}/a/b", root, home=HOME)
+
+
+def test_check_home_normalises_an_absolute_home():
+    assert check_home("/home//sima/./") == "/home/sima"
+    assert check_home("/") == "/"
+
+
+@pytest.mark.parametrize("home", ["", "sima", "~", "/home/../root", "/home/sima\0", None])
+def test_check_home_refuses_what_the_root_checks_could_not_compare(home):
+    with pytest.raises(UnsafeDelete, match="home folder"):
+        check_home(home)
+
+
+def test_check_board_path_normalises_what_board_delete_command_accepts():
+    assert check_board_path(f"{BOARD_ROOT}//a/./b/", BOARD_ROOT, home=BOARD_HOME) == (
+        f"{BOARD_ROOT}/a/b"
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "root"),
+    [
+        (BOARD_ROOT, BOARD_ROOT),
+        ("/elsewhere/x", BOARD_ROOT),
+        (f"{BOARD_ROOT}/../x", BOARD_ROOT),
+        ("", BOARD_ROOT),
+        (f"{BOARD_HOME}/x", BOARD_HOME),
+    ],
+)
+def test_check_board_path_refuses_what_board_delete_command_refuses(path, root):
+    with pytest.raises(UnsafeDelete):
+        check_board_path(path, root, home=BOARD_HOME)
+    with pytest.raises(UnsafeDelete):
+        board_delete_command(path, root, home=BOARD_HOME)
