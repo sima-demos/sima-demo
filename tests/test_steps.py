@@ -924,3 +924,63 @@ def test_setup_log_has_the_release_assets_not_githubs_answer(rig: Rig):
     assert "the release's assets: palm_mpk.tar.gz LICENSE.palm" in log
     assert '"tag_name"' not in log and '"assets"' not in log
     assert TOKEN not in log
+
+
+# --- No tool waits for a prompt ---------------------------------------------------------------
+
+ASKS = r"""#!/usr/bin/env python3
+# A tool that asks a question as sima-cli does when it is outdated, unless told not to.
+import os, sys
+if os.environ.get("SIMA_CLI_CHECK_FOR_UPDATE") != "0":
+    print("Do you want to update now? [Y/n]: Aborted!", file=sys.stderr)
+    sys.exit(1)
+with open(os.environ["STUB"] + "/stdin", "w") as seen:
+    seen.write(os.readlink("/proc/self/fd/0"))
+"""
+
+
+def test_model_browser_runs_sima_cli_without_update_prompts(rig: Rig):
+    ok = (rig.stub / "bin" / "sima-cli").read_text()
+    (rig.stub / "bin" / "sima-cli").write_text(
+        ok.replace(
+            "stub = os.environ",
+            'assert os.environ["SIMA_CLI_CHECK_FOR_UPDATE"] == "0"\n'
+            'assert os.readlink("/proc/self/fd/0") == "/dev/null"\nstub = os.environ',
+            1,
+        )
+    )
+    model_browser("yolo26n", "w8a8", MODEL_FILE).fix(rig.ctx())
+    assert (rig.checkout / MODEL_FILE).is_file()
+
+
+def test_every_tool_of_a_fix_runs_without_a_prompt_to_answer(rig: Rig):
+    (rig.stub / "bin" / "asks").write_text(ASKS)
+    (rig.stub / "bin" / "asks").chmod(0o755)
+    rig.ctx().run_logged(["asks"])
+    assert (rig.stub / "stdin").read_text() == "/dev/null"
+
+
+def test_a_fix_can_set_the_variable_itself_and_give_a_tool_input(rig: Rig):
+    (rig.stub / "bin" / "asks").write_text(ASKS)
+    (rig.stub / "bin" / "asks").chmod(0o755)
+    with pytest.raises(StepFailed, match="asks failed"):
+        rig.ctx().run_logged(["asks"], env={"SIMA_CLI_CHECK_FOR_UPDATE": "1"})
+    rig.ctx().run_logged(["asks"], input=b"answer")
+    assert not (rig.stub / "stdin").read_text() == "/dev/null"
+
+
+# --- A board that does not answer ---------------------------------------------------------------
+
+
+def test_setup_asks_a_dead_board_once_and_reports_the_other_board_steps_as_not_checked(rig: Rig):
+    rig.fake.unreachable = True
+    for args in (("setup", "--check"), ("setup",)):
+        rig.clear_calls()
+        result = rig.run(make_demo(), *args)
+        assert result.code == 1
+        assert rig.fake.remote_commands == ["true"]
+        assert "  missing   pairing: the board does not answer at " in result.out
+        for step in ("checkout", "neat"):
+            assert f"  missing   {step}: not checked: the board does not answer [README.md" in (
+                result.out
+            )

@@ -31,6 +31,7 @@ from sima_demo.context import HOST_STATE, Context, Host, Layout
 from sima_demo.remote import (
     COPY_EXCLUDES,
     DEMO_NAME,
+    NOT_CHECKED,
     BoardUnreachable,
     CommandFailed,
     check_python,
@@ -63,10 +64,16 @@ DEFAULT_PYTHON = "~/pyneat/bin/python"
 PROGRESS_EVERY_S = 15
 APP_LOG_TAIL = 20  # lines of the app's log shown when it ends while starting
 DEFAULT_LOG_LINES = 50
+DOWN_UNREACHABLE = "DOWN (the board does not answer)"
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")  # up sets these
 SETTINGS_ENV_PREFIX = "SIMA_DEMO_"
 SETTING_KEY = re.compile(r"[a-z0-9_]+")  # so that SIMA_DEMO_<KEY upper-cased> names one setting
+
+
+class _NotChecked(Problem):
+    """A step that needs the board, after pairing found it does not answer: not checked, so
+    not fixed either."""
 
 
 class Failed(Exception):
@@ -307,7 +314,9 @@ class _Session:
         for step in self.demo.steps:
             problem = self._check(ctx, step)
             if problem is not None and fix:
-                if step.fixable:
+                if isinstance(problem, _NotChecked):
+                    ctx.log_setup(f"{step.name}: {problem.message}")
+                elif step.fixable:
                     ctx.log_setup(f"{step.name}: {problem.message}: fixing")
                     problem = self._fix(ctx, step, problem)
                     ctx.log_setup(f"{step.name}: {problem.message if problem else 'fixed'}")
@@ -329,6 +338,8 @@ class _Session:
         try:
             return step.check(ctx)
         except BoardUnreachable as error:
+            if str(error) == NOT_CHECKED:
+                return _NotChecked(NOT_CHECKED, "Pairing")
             return Problem(str(error), "Pairing")
         except (CommandFailed, StepFailed, OSError) as error:
             readme = getattr(step, "readme", None) or step.name
@@ -579,6 +590,8 @@ class _Session:
         for name, state in parts:
             self._line(name, state)
         self._line("page", ctx.page_url)
+        if app.startswith(("DOWN", "FAILING")) and app != DOWN_UNREACHABLE:
+            self._line("hint", "./demo.py logs app shows why")
         return 0 if app == "OK" and all(state == "OK" for _, state in parts) else 1
 
     def _line(self, part: str, state: str) -> None:
@@ -589,7 +602,7 @@ class _Session:
             if not app_pids(ctx.remote, record.instance):
                 return "DOWN"
         except BoardUnreachable:
-            return "DOWN (the board does not answer)"
+            return DOWN_UNREACHABLE
         state = health(ctx.page_url, record.instance, self.host.fetch)
         if state == "ready":
             return "OK"

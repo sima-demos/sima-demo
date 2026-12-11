@@ -51,6 +51,11 @@ NFS_BASE = "board-lib"
 BASE_PACKAGE = Path(importlib.util.find_spec("sima_demo_board").submodule_search_locations[0])
 
 
+# What every host tool of a fix runs with, so none stops to ask: sima-cli asks whether to update
+# when it is outdated.
+NO_PROMPTS = {"SIMA_CLI_CHECK_FOR_UPDATE": "0"}
+
+
 def remove_path(path: str) -> None:
     """The host's remover for `guarded_delete`, which hands it only a checked path that is no
     symlink: a folder with everything in it, or a file."""
@@ -261,10 +266,12 @@ class Context:
         """Run a host tool for a fix, its command line and output appended to setup.log.
 
         `env` adds to the host's environment; `input` (where a secret goes) is never logged, nor
-        is the standard output with `log_stdout` False. A failure raises StepFailed naming the
+        is the standard output with `log_stdout` False. No tool waits for a prompt: its standard
+        input is /dev/null unless `input` is given, and sima-cli is told not to check for updates
+        (`NO_PROMPTS`; `env` can override it). A failure raises StepFailed naming the
         tool, unless `check` is False.
         """
-        environment = None if env is None else {**self.host.environ, **env}
+        environment = {**self.host.environ, **NO_PROMPTS, **(env or {})}
         result = self.host.runner(list(argv), input=input, cwd=cwd, env=environment)
         where = f" (in {cwd})" if cwd is not None else ""
         status = f"exit status {result.returncode}"
@@ -294,7 +301,7 @@ class Context:
 
     @cached_property
     def _transfer(self) -> Transfer:
-        return choose_transfer(self.remote, self.host.runner)
+        return choose_transfer(self.remote, self.host.runner, self.log_setup)
 
     def push(self) -> str:
         """Copy the checkout to the board (copy mode); returns the transfer's name."""

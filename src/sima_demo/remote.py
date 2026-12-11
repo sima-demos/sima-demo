@@ -13,7 +13,7 @@ import posixpath
 import re
 import shlex
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -51,6 +51,8 @@ SSH_FAILURE = re.compile(
 # What the copy of a demo checkout leaves out: paths inside the checkout, from its top. `.demo`
 # is the host's state (lock, up record, logs, tools); the board-side base is placed on its own.
 COPY_EXCLUDES = (".git", ".demo", "ui/node_modules", "ui/.angular")
+
+NOT_CHECKED = "not checked: the board does not answer"  # what a Remote that gave up raises
 
 BOARD_FOLDERS = "sima-demo"  # the demos' board folders, in the board user's home
 # In a demo's board folder: the copy of the checkout and the board-side base (`lib`), each of
@@ -110,13 +112,14 @@ def run_process(
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Completed:
-    """The real Runner: `argv` without a shell, stdin from `input` (empty when None), in `cwd`
-    with the environment `env` (None: this process's), output captured. A program that is not
-    installed exits 127, as in a shell."""
+    """The real Runner: `argv` without a shell, stdin from `input` (/dev/null when None, so no
+    tool can wait for an answer), in `cwd` with the environment `env` (None: this process's),
+    output captured. A program that is not installed exits 127, as in a shell."""
     try:
         done = subprocess.run(
             list(argv),
-            input=input or b"",
+            input=input,
+            stdin=subprocess.DEVNULL if input is None else None,
             capture_output=True,
             check=False,
             cwd=cwd,
@@ -143,6 +146,7 @@ class Remote:
         self.board = check_board(board)
         self._runner = runner
         self._home: str | None = None
+        self._gave_up = False
 
     @property
     def ssh_command(self) -> list[str]:
@@ -173,13 +177,19 @@ class Remote:
 
     def run(self, cmd: str, *, check: bool = True, input: bytes | None = None) -> Completed:
         """Run `cmd` in the board user's shell; `input` is its stdin (secrets go there)."""
+        if self._gave_up:
+            raise BoardUnreachable(NOT_CHECKED)
         result = self._runner([*self.ssh_argv, cmd], input=input)
         return self.checked(result, f"`{_short(cmd)}` on {self.board.ssh_target}", check=check)
 
     def answers(self) -> bool:
+        """Whether the board runs a command. A board that does not answer at all is not asked
+        again by this Remote: every later `run` raises BoardUnreachable at once, instead of each
+        waiting for ssh's timeout."""
         try:
             return self.run("true", check=False).returncode == 0
         except BoardUnreachable:
+            self._gave_up = True
             return False
 
     def home(self) -> str:
@@ -377,9 +387,10 @@ class _StagedTransfer:
 
     name: str
 
-    def __init__(self, remote: Remote, runner: Runner):
+    def __init__(self, remote: Remote, runner: Runner, log: Callable[[str], None] | None = None):
         self._remote = remote
         self._runner = runner
+        self._log = log
 
     def push(
         self, src: Path, excludes: Sequence[str], *, board_folder: str, into: str = BOARD_CHECKOUT
@@ -399,6 +410,8 @@ class _StagedTransfer:
         staging = _staging(board_folder, self._remote.home(), into)
         self._remote.run(staging.prepare)
         copied = self._runner(self._copy_argv(src, staging, excludes))
+        if self._log is not None and copied.stderr.strip():
+            self._log(f"{self.name}: {copied.stderr.strip()}")
         self._remote.checked(copied, f"the copy to {self._remote.board.ssh_target} ({self.name})")
         self._remote.run(staging.swap)
 
@@ -439,9 +452,12 @@ class TarTransfer(_StagedTransfer):
         return ["bash", "-o", "pipefail", "-c", f"{shlex.join(create)} | {shlex.join(extract)}"]
 
 
-def choose_transfer(remote: Remote, runner: Runner) -> Transfer:
-    """rsync when the host and the board both have it, else tar over ssh."""
+def choose_transfer(
+    remote: Remote, runner: Runner, log: Callable[[str], None] | None = None
+) -> Transfer:
+    """rsync when the host and the board both have it, else tar over ssh. `log` gets what the
+    copy says on its standard error (warnings), also when it worked."""
     host_has_rsync = runner(["rsync", "--version"]).returncode == 0
     if host_has_rsync and remote.run("command -v rsync", check=False).returncode == 0:
-        return RsyncTransfer(remote, runner)
-    return TarTransfer(remote, runner)
+        return RsyncTransfer(remote, runner, log)
+    return TarTransfer(remote, runner, log)

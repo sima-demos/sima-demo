@@ -493,8 +493,9 @@ def test_a_fix_runs_its_tools_with_their_output_in_the_setup_log(world: World):
     assert f"$ npm run build (in {ui})\nbuilding\nnpm ERR! no src\n[exit status 1]\n" in log
     assert "a-secret-token" not in log
     ci, build = [call for call in world.fake.calls if call.argv[0] == "npm"][:2]
-    assert (ci.cwd, ci.env, ci.input) == (ui, None, b"a-secret-token")
-    assert build.env == {**world.environ, "PATH": "/node"}
+    no_prompts = {**world.environ, "SIMA_CLI_CHECK_FOR_UPDATE": "0"}
+    assert (ci.cwd, ci.env, ci.input) == (ui, no_prompts, b"a-secret-token")
+    assert build.env == {**no_prompts, "PATH": "/node"}
 
 
 def test_ctrl_c_outside_the_wait_ends_with_130(world: World):
@@ -879,6 +880,8 @@ def test_status(world: World):
     failing = world.run(demo, "status")
     assert failing.code == 1
     assert failing.lines[2] == "app        FAILING (the pipeline stopped: no frame; trying again)"
+    assert failing.lines[-1] == "hint       ./demo.py logs app shows why"
+    assert "hint" not in " ".join(up.lines)
     world.health_state = "other"
     assert world.run(demo, "status").lines[2] == (
         "app        STARTING (another app answers on the page's port)"
@@ -890,6 +893,7 @@ def test_status(world: World):
     world.app = None
     gone = world.run(demo, "status")
     assert gone.code == 1 and gone.lines[2] == "app        DOWN"
+    assert gone.lines[-1] == "hint       ./demo.py logs app shows why"
     world.fake.unreachable = True
     assert world.run(demo, "status").lines[2] == "app        DOWN (the board does not answer)"
 
@@ -1066,6 +1070,17 @@ def test_copy_mode_copies_the_checkout_before_it_starts_the_app(world: World):
     )
     assert record.pushed == copy_fingerprint(world.checkout, COPY_EXCLUDES)
     assert world.run(demo, "status").lines[1] == "checkout   copy (rsync)"
+
+
+def test_the_copy_s_warnings_go_to_the_setup_log_when_it_worked(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.fake.on("rsync -a", stderr="rsync: --link-dest arg does not exist: /x\n")
+    assert world.run(demo, "up").code == 0
+    assert (
+        "rsync: rsync: --link-dest arg does not exist: /x\n" in world.run(demo, "logs", "setup").out
+    )
 
 
 def test_copy_mode_copies_again_before_every_start(world: World):

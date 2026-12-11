@@ -1,7 +1,10 @@
 """Remote: ssh to the board, the checkout's mode and the copy. Nothing here runs a command: the
 runner is a FakeBoard that records argv and stdin and serves canned results."""
 
+import os
 import shlex
+import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,12 +16,14 @@ from sima_demo.remote import (
     COPY_EXCLUDES,
     BoardUnreachable,
     CommandFailed,
+    Completed,
     Remote,
     RsyncTransfer,
     TarTransfer,
     board_folder,
     choose_transfer,
     copy_fingerprint,
+    make_board_folder,
     probe_checkout,
     run_process,
 )
@@ -143,6 +148,13 @@ def test_run_process_passes_stdin_and_captures_output():
     )
 
 
+def test_run_process_without_input_gives_the_program_no_stdin_to_wait_on():
+    # stdin is /dev/null, not an open pipe or the terminal: a tool that asks a question gets EOF.
+    probe = "import os; print(os.path.samestat(os.fstat(0), os.stat(os.devnull)))"
+    assert run_process([sys.executable, "-c", probe]).stdout == "True\n"
+    assert run_process([sys.executable, "-c", probe], input=b"x").stdout == "False\n"
+
+
 def test_run_process_reports_a_missing_program_as_a_shell_would():
     result = run_process(["sima-demo-no-such-program"])
     assert result.returncode == 127
@@ -238,6 +250,42 @@ def test_choosing_on_an_unreachable_board_raises():
     fake = FakeBoard(unreachable=True)
     with pytest.raises(BoardUnreachable):
         choose_transfer(remote_with(fake), fake)
+
+
+def test_a_remote_that_gave_up_asks_the_board_no_more():
+    fake = FakeBoard(unreachable=True)
+    remote = remote_with(fake)
+    assert remote.answers() is False
+    with pytest.raises(BoardUnreachable, match="not checked: the board does not answer"):
+        remote.run("true")
+    assert remote.answers() is False
+    assert len(fake.calls) == 1
+
+
+def test_a_remote_keeps_asking_when_the_board_answered_with_a_failure():
+    fake = FakeBoard()
+    fake.on("true", returncode=1)
+    remote = remote_with(fake)
+    assert remote.answers() is False
+    assert remote.answers() is False
+    assert len(fake.calls) == 2
+
+
+def test_the_board_folder_is_made_with_its_parents(tmp_path: Path):
+    # The command really runs, on a folder in a temporary home: only `mkdir` and tests.
+    home = tmp_path / "home"
+    home.mkdir()
+    folder = f"{home}/sima-demo/demo-template"
+
+    def local(argv, **_):
+        command = argv[-1]
+        if command == 'printf %s "$HOME"':
+            return Completed(0, str(home), "")
+        done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        return Completed(done.returncode, done.stdout, done.stderr)
+
+    make_board_folder(Remote(BOARD, local), folder)
+    assert stat.S_ISDIR(os.stat(folder).st_mode)
 
 
 # --- The copy -------------------------------------------------------------------------------------
@@ -445,3 +493,34 @@ def test_the_fingerprint_follows_files_not_folders_or_python_caches(tmp_path: Pa
     assert copy_fingerprint(tmp_path, COPY_EXCLUDES) == fingerprint
     (tmp_path / "board" / "app" / "__main__.py").write_text("changed")
     assert copy_fingerprint(tmp_path, COPY_EXCLUDES) != fingerprint
+
+
+# --- What the copy says ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("transfer_type", TRANSFERS)
+@pytest.mark.parametrize("returncode", [0, 23])
+def test_what_the_copy_says_goes_to_the_log_even_when_it_worked(transfer_type, returncode):
+    fake = FakeBoard()
+    fake.on(
+        "rsync -a" if transfer_type is RsyncTransfer else "tar -x",
+        returncode=returncode,
+        stderr="rsync: --link-dest arg does not exist\n",
+    )
+    logged: list[str] = []
+    transfer = transfer_type(remote_with(fake), fake, log=logged.append)
+    if returncode:
+        with pytest.raises(CommandFailed):
+            transfer.push(SRC, [], board_folder=ROOT)
+    else:
+        transfer.push(SRC, [], board_folder=ROOT)
+    assert logged == [f"{transfer.name}: rsync: --link-dest arg does not exist"]
+
+
+@pytest.mark.parametrize("transfer_type", TRANSFERS)
+def test_a_quiet_copy_logs_nothing(transfer_type):
+    logged: list[str] = []
+    transfer_type(remote_with(FakeBoard()), FakeBoard(), log=logged.append)
+    fake = FakeBoard()
+    transfer_type(remote_with(fake), fake, log=logged.append).push(SRC, [], board_folder=ROOT)
+    assert logged == []
