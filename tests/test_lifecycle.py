@@ -1966,6 +1966,9 @@ def test_a_python_that_raises_is_a_problem_of_the_step_that_needs_it_in_setup(wo
 
 # --- a checkout whose .demo v0.2.4 gave to the board user -----------------------------------------
 
+# Neither root nor the checkout's owner, whoever runs the tests (CI's runner is user 1001).
+STRANGER = os.getuid() + 4242
+
 
 @pytest.mark.parametrize("verb", ["setup", "up"])
 @pytest.mark.parametrize("given", [".demo", ".demo/logs"])
@@ -1975,7 +1978,7 @@ def test_root_refuses_a_demo_folder_v0_2_4_gave_to_the_board_user(
     demo, _ = make_demo(world)
     ready(world, demo)
     as_root(world)
-    world.owners[world.checkout / given] = 1001
+    world.owners[world.checkout / given] = STRANGER
     result = world.run(demo, verb)
     assert result.code == 1
     assert (
@@ -1990,7 +1993,7 @@ def test_root_downs_a_demo_folder_v0_2_4_gave_away_as_the_refusal_says(world: Wo
     ready(world, demo)
     assert world.run(demo, "up").code == 0
     as_root(world)
-    world.owners[world.checkout / ".demo"] = 1001
+    world.owners[world.checkout / ".demo"] = STRANGER
     assert world.run(demo, "down").code == 0 and world.app is None
 
 
@@ -2009,7 +2012,7 @@ def test_another_user_refuses_nothing(world: World):
     ready(world, demo)
     as_root(world)
     world.euid = 1000  # the owners stay as the test reports them, but the host is not root
-    world.owners[world.checkout / ".demo"] = 1001
+    world.owners[world.checkout / ".demo"] = STRANGER
     assert world.run(demo, "setup").code == 0
 
 
