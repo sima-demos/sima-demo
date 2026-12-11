@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -21,6 +22,7 @@ from typing import Literal
 
 from sima_demo.boards import Board, BoardError, check_board
 from sima_demo.remote import Remote
+from sima_demo.safety import UnsafeDelete, check_delete_root
 
 INSTANCE = re.compile(r"[A-Za-z0-9-]+")
 HEALTH_TIMEOUT = 3  # seconds
@@ -62,8 +64,16 @@ def save_up(path: Path, record: UpRecord) -> None:
     check_instance(record.instance)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(asdict(record), indent=2) + "\n")
+    with open(temporary, "w") as file:
+        file.write(json.dumps(asdict(record), indent=2) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
     os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def _text(data: dict, key: str, *, optional: bool = False) -> str | None:
@@ -72,13 +82,21 @@ def _text(data: dict, key: str, *, optional: bool = False) -> str | None:
         return None
     if not isinstance(value, str):
         raise ValueError(f"{key} is not text")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError(f"{key} contains a control character")
     return value
 
 
-def _absolute(data: dict, key: str) -> str:
-    value = _text(data, key)
-    if not value.startswith("/"):
-        raise ValueError(f"{key} is not an absolute path")
+def _folder(data: dict, key: str, *, optional: bool = False) -> str | None:
+    """A folder on the board as the boards file takes it: absolute, normalised, not `/`."""
+    value = _text(data, key, optional=optional)
+    if value is None:
+        return None
+    try:
+        if check_delete_root(value, homes=()) != value:
+            raise ValueError(f"{key} {value!r} is not a normalised path")
+    except UnsafeDelete as error:
+        raise ValueError(f"{key}: {error}") from error
     return value
 
 
@@ -95,7 +113,7 @@ def _parse(data: object) -> UpRecord:
                 host=_text(board, "host"),
                 user=_text(board, "user"),
                 port=board.get("port"),
-                folder=_text(board, "folder", optional=True),
+                folder=_folder(board, "folder", optional=True),
                 name=_text(board, "name", optional=True),
             )
         )
@@ -106,8 +124,8 @@ def _parse(data: object) -> UpRecord:
         instance=instance,
         board=checked,
         mode=mode,
-        board_dir=_absolute(data, "board_dir"),
-        state_dir=_absolute(data, "state_dir"),
+        board_dir=_folder(data, "board_dir"),
+        state_dir=_folder(data, "state_dir"),
         transport=_text(data, "transport", optional=True),
         started=_text(data, "started"),
     )
@@ -155,12 +173,24 @@ def app_pids(remote: Remote, instance: str) -> list[int]:
         f"grep -lzx DEMO_INSTANCE={mark} /proc/[0-9]*/environ 2>/dev/null"
         " | cut -d/ -f3 | paste -sd ' '"
     ).stdout
-    return [int(pid) for pid in found.split()]
+    words = found.split()
+    if not all(word.isascii() and word.isdigit() for word in words):
+        raise StateError(
+            f"the board {remote.board.ssh_target} answered the search for the app's processes "
+            f"with something else than process ids: {found.strip()[:200]!r}"
+        )
+    return [int(word) for word in words]
 
 
 def urlopen_fetch(url: str) -> str:
-    with urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT) as response:
-        return response.read().decode("utf-8", errors="replace")
+    """The body of `url` whatever the status: the page answers 503 before its first result, and
+    that body says whether the app is starting or failing."""
+    try:
+        with urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT) as response:
+            return response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.read().decode("utf-8", errors="replace")
 
 
 def health(page_url: str, instance: str, fetch: Fetch = urlopen_fetch) -> Health | Failing:

@@ -1,4 +1,6 @@
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ from sima_demo.state import (
     health,
     load_up,
     save_up,
+    urlopen_fetch,
 )
 
 BOARD = Board(host="board.local", user="sima", port=2222, folder="/data/demos", name="lab")
@@ -95,6 +98,18 @@ def test_damaged_record_names_the_file(tmp_path: Path, text: str):
         {"board": {"host": "b", "user": "sima"}},
         {"board": "b"},
         {"board_dir": "relative"},
+        {"board_dir": "/"},
+        {"board_dir": "/x"},
+        {"board_dir": "/x/../y/z"},
+        {"board_dir": "/x/y/./z"},
+        {"board_dir": "/x/y//z"},
+        {"board_dir": "/x/y/z\n"},
+        {"state_dir": "/x/y/z\0"},
+        {"board": {"host": "b", "user": "sima", "port": 22, "folder": "relative"}},
+        {"board": {"host": "b", "user": "sima", "port": 22, "folder": "/data/../x"}},
+        {"board": {"host": "b", "user": "sima", "port": 22, "name": "a\nb"}},
+        {"started": "now\x1b[0m"},
+        {"transport": "tar\n"},
         {"state_dir": 5},
         {"started": None},
         {"transport": 3},
@@ -141,8 +156,8 @@ def test_app_pids_greps_the_marked_environments():
     assert "-lzx DEMO_INSTANCE=abc-123 /proc/[0-9]*/environ" in command
 
 
-def test_a_process_with_another_mark_is_not_the_app():
-    fake = FakeBoard()  # grep finds no environment with this mark: no output
+def test_no_output_from_the_search_means_no_processes():
+    fake = FakeBoard()  # grep found no environment with this mark
     assert app_pids(make_remote(fake), "abc-123") == []
 
 
@@ -203,3 +218,74 @@ def test_health_failing_carries_the_error_as_one_line():
     assert health("http://board:8080", "i1", fetching(body)) == Failing(
         "the pipeline stopped: no frame"
     )
+
+
+def test_failed_write_leaves_the_old_record(tmp_path: Path, monkeypatch):
+    path = tmp_path / "up.json"
+    save_up(path, record())
+
+    def failing_fsync(fd):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("sima_demo.state.os.fsync", failing_fsync)
+    with pytest.raises(OSError):
+        save_up(path, record(instance="new-one"))
+    monkeypatch.undo()
+    assert load_up(path) == record()
+
+
+@pytest.mark.parametrize("output", ["12 abc\n", "Permission denied\n", "-5", "1.5"])
+def test_app_pids_refuses_output_that_is_not_process_ids(output: str):
+    fake = FakeBoard()
+    fake.on("grep -lzx", stdout=output)
+    with pytest.raises(StateError, match="sima@board.local"):
+        app_pids(make_remote(fake), "abc-123")
+
+
+class _Page(BaseHTTPRequestHandler):
+    def do_GET(self):
+        status, body = self.server.answer
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def page():
+    """A local page whose answer a test sets: `page.answer = (status, body)`."""
+    server = HTTPServer(("127.0.0.1", 0), _Page)
+    server.answer = (200, "")
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    server.url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, reply(instance="i1", ready=True), "ready"),
+        (503, reply(instance="i1", ready=False, error=None), "starting"),
+        (503, reply(instance="i1", ready=False, error="no frame"), Failing("no frame")),
+        (404, reply(instance="app2", ready=True), "other"),
+        (404, "<html>not found</html>", "none"),
+    ],
+)
+def test_health_over_a_real_http_answer(page, status: int, body: str, expected):
+    page.answer = (status, body)
+    assert health(page.url, "i1", urlopen_fetch) == expected
+
+
+def test_health_with_nothing_listening_is_none():
+    server = HTTPServer(("127.0.0.1", 0), _Page)
+    url = f"http://127.0.0.1:{server.server_port}"
+    server.server_close()
+    assert health(url, "i1", urlopen_fetch) == "none"
