@@ -44,6 +44,7 @@ class UpRecord:
     state_dir: str  # where the board writes its state: beside the copy, or in the checkout's .demo
     transport: str | None
     started: str
+    pushed: str | None = None  # copy mode: `copy_fingerprint` of the checkout up copied
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ def _parse(data: object) -> UpRecord:
         state_dir=_folder(data, "state_dir"),
         transport=_text(data, "transport", optional=True),
         started=_text(data, "started"),
+        pushed=_text(data, "pushed", optional=True),
     )
 
 
@@ -144,6 +146,15 @@ def load_up(path: Path) -> UpRecord | None:
         return _parse(json.loads(text))
     except ValueError as error:  # json.JSONDecodeError is one
         raise StateError(_damaged(path, str(error))) from error
+
+
+def forget_up(path: Path, last: Path) -> None:
+    """Retire the record at `path` to `last`: nothing is up any more, but `logs` still finds the
+    app's log on the board up used. No record at `path` is no error."""
+    try:
+        os.replace(path, last)
+    except FileNotFoundError:
+        pass
 
 
 def _damaged(path: Path, why: str) -> str:

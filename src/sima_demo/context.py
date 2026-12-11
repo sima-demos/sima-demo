@@ -1,0 +1,219 @@
+"""What a step and a verb work with: the board, where the demo lives on it, the host's tools.
+
+`Host` is what the library takes from the machine it runs on (commands, time, the page's health,
+output); tests replace parts of it. `Layout` is where the app runs on the board and where the
+board writes, for the checkout's two modes. `Context` puts these together for one board.
+"""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import shutil
+import sys
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from functools import cached_property
+from pathlib import Path
+from typing import TYPE_CHECKING, TextIO
+
+from sima_demo.boards import Board
+from sima_demo.remote import (
+    COPY_EXCLUDES,
+    CheckoutMode,
+    Remote,
+    Runner,
+    board_folder,
+    choose_transfer,
+    probe_checkout,
+    run_process,
+)
+from sima_demo.safety import board_delete_command, guarded_delete
+from sima_demo.state import Fetch, StateError, UpRecord, urlopen_fetch
+
+if TYPE_CHECKING:
+    from sima_demo.demo import Demo
+
+HOST_STATE = ".demo"  # in the checkout: the lock, the up record, logs, downloads and tools
+NFS_BASE = "board-lib"  # in the checkout's .demo: the board-side base in nfs mode
+COPY_CHECKOUT = "checkout"  # in the board folder, as remote's push places it
+COPY_STATE = "state"
+COPY_BASE = "lib"
+
+
+def remove_path(path: str) -> None:
+    """The host's remover for `guarded_delete`, which hands it only a checked path that is no
+    symlink: a folder with everything in it, or a file."""
+    if os.path.isdir(path):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+def _script_folder() -> Path:
+    return Path(sys.argv[0]).resolve().parent
+
+
+@dataclass
+class Host:
+    """What the library uses of the machine it runs on. The checkout is the folder of the
+    running script (`demo.py`) unless given."""
+
+    environ: Mapping[str, str] = field(default_factory=lambda: os.environ)
+    runner: Runner = run_process
+    fetch: Fetch = urlopen_fetch
+    clock: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
+    remover: Callable[[str], None] = remove_path
+    checkout: Path = field(default_factory=_script_folder)
+    stdout: TextIO | None = None  # None: sys.stdout at the time of writing
+    stderr: TextIO | None = None
+
+    @property
+    def out(self) -> TextIO:
+        return self.stdout or sys.stdout
+
+    @property
+    def err(self) -> TextIO:
+        return self.stderr or sys.stderr
+
+    @property
+    def home(self) -> str:
+        return self.environ.get("HOME") or str(Path.home())
+
+    def say(self, text: str) -> None:
+        print(text, file=self.out, flush=True)
+
+    def warn(self, text: str) -> None:
+        print(text, file=self.err, flush=True)
+
+
+@dataclass(frozen=True)
+class Layout:
+    """Where the demo lives on the board.
+
+    nfs: the board sees the checkout at the host's path; the app runs from it and the board writes
+    to the checkout's `.demo`. copy: the demo's board folder holds the copy (`checkout`), what the
+    board writes (`state`) and the board-side base (`lib`); it is the root of every board delete.
+    """
+
+    mode: CheckoutMode
+    board_dir: str  # the checkout as the board sees it; the app runs from its `board`
+    state_dir: str  # where the board writes; the app's log is `<state_dir>/logs/app.log`
+    base_dir: str  # the board-side base, on the app's PYTHONPATH
+    root: str  # the root of deletes on the board
+
+    @classmethod
+    def nfs(cls, checkout: str) -> Layout:
+        state = posixpath.join(checkout, HOST_STATE)
+        return cls("nfs", checkout, state, posixpath.join(state, NFS_BASE), state)
+
+    @classmethod
+    def copy(cls, folder: str) -> Layout:
+        return cls(
+            "copy",
+            posixpath.join(folder, COPY_CHECKOUT),
+            posixpath.join(folder, COPY_STATE),
+            posixpath.join(folder, COPY_BASE),
+            folder,
+        )
+
+    @classmethod
+    def of_record(cls, record: UpRecord) -> Layout:
+        """The layout `up` used, as its record says; a record that fits neither is damaged."""
+        if record.mode == "nfs":
+            layout = cls.nfs(record.board_dir)
+        else:
+            layout = cls.copy(posixpath.dirname(record.board_dir))
+        if (layout.board_dir, layout.state_dir) != (record.board_dir, record.state_dir):
+            raise StateError(
+                f"the up record's folders ({record.board_dir}, {record.state_dir}) do not fit "
+                f"its {record.mode} checkout: remove .demo/up.json and stop the app on the board "
+                "by hand"
+            )
+        return layout
+
+
+class Context:
+    """One board for one demo: what steps and verbs need.
+
+    Without a layout, the first use of `mode`, `board_dir`, `state_dir` or `base_dir` asks the
+    board whether it sees the checkout; `down`, `status` and `logs` pass the one `up` recorded.
+    """
+
+    def __init__(
+        self,
+        demo: Demo,
+        host: Host,
+        board: Board,
+        settings: Mapping[str, str],
+        *,
+        layout: Layout | None = None,
+    ):
+        self.demo = demo
+        self.host = host
+        self.board = board
+        self.settings = dict(settings)
+        self.remote = Remote(board, host.runner)
+        if layout is not None:
+            self.layout = layout
+
+    @property
+    def checkout(self) -> Path:
+        return self.host.checkout
+
+    @cached_property
+    def layout(self) -> Layout:
+        if probe_checkout(self.remote, self.checkout, self.demo.app) == "nfs":
+            return Layout.nfs(str(self.checkout))
+        return Layout.copy(board_folder(self.board, self.demo.name, home=self.remote.home()))
+
+    @property
+    def mode(self) -> CheckoutMode:
+        return self.layout.mode
+
+    @property
+    def board_dir(self) -> str:
+        return self.layout.board_dir
+
+    @property
+    def state_dir(self) -> str:
+        return self.layout.state_dir
+
+    @property
+    def base_dir(self) -> str:
+        return self.layout.base_dir
+
+    @property
+    def host_state(self) -> Path:
+        """The checkout's `.demo` on the host."""
+        return self.checkout / HOST_STATE
+
+    @property
+    def page_url(self) -> str:
+        return f"http://{self.board.host}:{self.demo.page_port}"
+
+    def say(self, text: str) -> None:
+        self.host.say(text)
+
+    def log_path(self, part: str) -> Path:
+        """The host's log of `part` (e.g. setup), which `./demo.py logs <part>` shows."""
+        return self.host_state / "logs" / f"{part}.log"
+
+    def delete_host(self, path: Path | str) -> None:
+        """Delete `path` on the host, only strictly inside the checkout's `.demo`."""
+        guarded_delete(str(path), str(self.host_state), self.host.remover, home=self.host.home)
+
+    def delete_board(self, path: str) -> None:
+        """Delete `path` on the board, only strictly inside the layout's root."""
+        command = board_delete_command(path, self.layout.root, home=self.remote.home())
+        self.remote.run(command)
+
+    def push(self) -> str:
+        """Copy the checkout to the board (copy mode); returns the transfer's name."""
+        if self.mode != "copy":
+            raise ValueError("the checkout is copied only in copy mode")
+        transfer = choose_transfer(self.remote, self.host.runner)
+        transfer.push(self.checkout, COPY_EXCLUDES, board_folder=self.layout.root)
+        return transfer.name

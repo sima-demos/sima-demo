@@ -1,0 +1,863 @@
+"""The verbs of a demo's ./demo.py against a board played by a FakeBoard with state.
+
+Each test that replaces one of today's `tests/demo_sh/test_demo_sh.py` cases (demo-template) has
+that case's name. Nothing runs on a real board, waits take no real time (a fake clock moves when
+the code sleeps) and deletes go to a stub that only records them.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import io
+import json
+import shlex
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+from fakes import Call, FakeBoard
+
+from sima_demo import Context, Demo, Host, Problem, StepFailed
+from sima_demo.boards import Board
+from sima_demo.remote import COPY_EXCLUDES, Completed, copy_fingerprint
+from sima_demo.safety import UnsafeDelete, board_delete_command
+from sima_demo.state import load_up
+
+BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
+OTHER_IP = "192.0.2.99"
+HOST_IP = "192.0.2.1"
+TARGET = f"sima@{BOARD_IP}"
+PAGE = f"http://{BOARD_IP}:8090"
+PID = 4242
+BOARD_FOLDER = "/home/sima/sima-demo/demo-template"
+
+PAIRING = f"""# written by the SDK's pairing (abridged)
+export DEVKIT_SYNC_DEVKIT_IP={BOARD_IP}
+export CONTAINER_HOST_IP={HOST_IP}
+export DEVKIT_SYNC_DEVKIT_USER=sima
+export DEVKIT_SYNC_DEVKIT_PORT=22
+"""
+
+
+class Clock:
+    """Time that passes only when the code sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.slept = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.slept += seconds
+
+
+@dataclass
+class Result:
+    code: int
+    out: str
+    err: str
+
+    @property
+    def lines(self) -> list[str]:
+        return self.out.splitlines()
+
+
+@dataclass
+class World:
+    """The checkout, the host's home and a board whose app starts, answers and stops."""
+
+    root: Path
+    fake: FakeBoard = field(default_factory=FakeBoard)
+    clock: Clock = field(default_factory=Clock)
+    environ: dict[str, str] = field(default_factory=dict)
+    app: str | None = None  # the running app's DEMO_INSTANCE mark
+    health_state: str = "ready"  # ready, starting, failing, other or none
+    health_after: int = 0  # answers "starting" this many times first
+    health_calls: int = 0
+    dies: bool = False  # the app ends at once
+    stubborn: bool = False  # the app ignores TERM
+    launch_drops: bool = False  # the connection drops after the start
+    removed: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        self.checkout = self.root / "workspace" / "demo-template"
+        (self.checkout / "board" / "tracker_demo").mkdir(parents=True)
+        (self.checkout / "board" / "tracker_demo" / "__main__.py").write_text("# the app\n")
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.pairing = self.home / ".devkit-sync.rc"
+        self.pairing.write_text(PAIRING)
+        self.environ["HOME"] = str(self.home)
+        self.fake.on("setsid nohup", respond=self._start)
+        self.fake.on("grep -lzx DEMO_INSTANCE=", respond=self._pids)
+        self.fake.on("kill -TERM", respond=self._term)
+        self.fake.on("kill -KILL", respond=self._kill)
+
+    def _start(self, call: Call) -> Completed:
+        mark = call.remote.split("DEMO_INSTANCE=", 1)[1].split()[0]
+        if not self.dies:
+            self.app = mark
+        if self.launch_drops:
+            return Completed(255, "", f"Connection to {BOARD_IP} closed by remote host.\n")
+        return Completed(0, "", "")
+
+    def _pids(self, call: Call) -> Completed:
+        asked = call.remote.split("DEMO_INSTANCE=", 1)[1].split()[0]
+        return Completed(0, f"{PID}\n" if self.app == asked else "", "")
+
+    def _term(self, call: Call) -> Completed:
+        if not self.stubborn:
+            self.app = None
+        return Completed(0, "", "")
+
+    def _kill(self, call: Call) -> Completed:
+        self.app = None
+        return Completed(0, "", "")
+
+    def fetch(self, url: str) -> str:
+        if url != f"{PAGE}/api/health":
+            raise OSError("nothing answers")
+        calls, self.health_calls = self.health_calls, self.health_calls + 1
+        state = "starting" if calls < self.health_after else self.health_state
+        answers = {
+            "ready": {"ready": True, "instance": self.app},
+            "starting": {"ready": False, "instance": self.app},
+            "failing": {
+                "ready": False,
+                "error": "the pipeline stopped:\n no frame",
+                "instance": self.app,
+            },
+            "other": {"ready": True, "instance": "1-2-3"},
+        }
+        if state not in answers:
+            raise OSError("nothing answers")
+        return json.dumps(answers[state])
+
+    def host(self) -> Host:
+        return Host(
+            environ=self.environ,
+            runner=self.fake,
+            fetch=self.fetch,
+            clock=self.clock,
+            sleep=self.clock.sleep,
+            remover=self.removed.append,
+            checkout=self.checkout,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+
+    def run(self, demo: Demo, *args: str) -> Result:
+        host = self.host()
+        with pytest.raises(SystemExit) as exit:
+            demo.main(list(args), host=host)
+        return Result(exit.value.code, host.stdout.getvalue(), host.stderr.getvalue())
+
+    def started(self) -> list[str]:
+        return [command for command in self.fake.remote_commands if "setsid nohup" in command]
+
+    def kills(self) -> list[str]:
+        return [command for command in self.fake.remote_commands if command.startswith("kill ")]
+
+    def clear_calls(self) -> None:
+        self.fake.calls.clear()
+
+    @property
+    def up_file(self) -> Path:
+        return self.checkout / ".demo" / "up.json"
+
+
+# --- Test-only steps (the ready-made ones arrive with their own tests) ----------------------------
+
+
+class Pairing:
+    name = "pairing"
+    fixable = False
+
+    def check(self, ctx: Context) -> Problem | None:
+        if ctx.remote.answers():
+            return None
+        return Problem(f"the board does not answer at {ctx.board.ssh_target}", "Pairing")
+
+    def fix(self, ctx: Context) -> None:
+        raise AssertionError("pairing cannot be fixed")
+
+
+@dataclass
+class Insight:
+    up: bool = True
+    name: str = "insight"
+    fixable: bool = False
+
+    def check(self, ctx: Context) -> Problem | None:
+        return None if self.up else Problem(f"Insight does not answer at {HOST_IP}", "Insight")
+
+    def fix(self, ctx: Context) -> None:
+        raise AssertionError("insight cannot be fixed")
+
+    def status(self, ctx: Context) -> str:
+        return "OK" if self.up else "DOWN"
+
+
+@dataclass
+class Source:
+    live: bool = True
+    name: str = "source"
+
+    def status(self, ctx: Context) -> str:
+        return "OK" if self.live else "DOWN (src1 not live)"
+
+
+@dataclass
+class Parts:
+    """The test-only steps of one demo, and how often its model was fetched."""
+
+    insight: Insight
+    source: Source
+    fixes: int = 0
+    download_fails: bool = False
+
+
+def make_demo(world: World, **options) -> tuple[Demo, Parts]:
+    parts = Parts(Insight(), Source())
+    options.setdefault(
+        "env",
+        lambda ctx: {
+            "DEMO_INSIGHT_HOST": HOST_IP,
+            "DEMO_INSIGHT_OFFER_URL": f"https://{HOST_IP}:9900/api/channels/{{channel}}/offer",
+            "DEMO_CHANNEL": ctx.settings["CHANNEL"],
+            "DEMO_PORT": str(ctx.demo.page_port),
+        },
+    )
+    options.setdefault("status_parts", [parts.insight, parts.source])
+    demo = Demo(
+        "demo-template",
+        "tracker_demo",
+        steps=[Pairing(), parts.insight],
+        settings={"CHANNEL": "0"},
+        **options,
+    )
+
+    @demo.step("model", readme="Model").check
+    def model_present(ctx: Context) -> str | None:
+        return None if (ctx.checkout / "models" / "m.bin").is_file() else "models/m.bin is missing"
+
+    @demo.step("model").fix
+    def fetch_model(ctx: Context) -> None:
+        parts.fixes += 1
+        if parts.download_fails:
+            raise StepFailed("the download failed")
+        (ctx.checkout / "models").mkdir(exist_ok=True)
+        (ctx.checkout / "models" / "m.bin").write_text("model")
+
+    return demo, parts
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> World:
+    return World(tmp_path)
+
+
+def ready(world: World, demo: Demo) -> None:
+    assert world.run(demo, "setup").code == 0
+    world.clear_calls()
+
+
+def tree(folder: Path) -> list[tuple[str, bytes | None]]:
+    return sorted(
+        (str(path.relative_to(folder)), path.read_bytes() if path.is_file() else None)
+        for path in folder.rglob("*")
+    )
+
+
+def copy_mode(world: World) -> None:
+    """The board does not see the checkout: up copies it."""
+    world.fake.on("test -f", returncode=1)
+
+
+# --- The command line -----------------------------------------------------------------------------
+
+
+def test_usage(world: World):
+    demo, _ = make_demo(world)
+    help = world.run(demo, "--help")
+    assert help.code == 0 and "Usage: ./demo.py setup" in help.out
+    assert world.run(demo).code == 2
+    for args in (
+        ["start"],
+        ["down", "--board", "devkit"],
+        ["status", "--board", "devkit"],
+        ["logs", "--board", "devkit"],
+        ["up", "--check"],
+        ["up", "--board"],
+        ["logs", "nothing"],
+        ["up", "app"],
+        ["up", "--set", "CHANNEL"],
+        ["up", "--set", "NOWHERE=1"],
+    ):
+        result = world.run(demo, *args)
+        assert result.code == 2, args
+        assert "(./demo.py --help)" in result.err, args
+    assert world.fake.calls == []
+
+
+def test_settings_from_the_environment_and_the_command_line(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.environ["SIMA_DEMO_CHANNEL"] = "2"
+    assert world.run(demo, "up").code == 0
+    assert "DEMO_CHANNEL=2 " in world.started()[0]
+    assert world.run(demo, "down").code == 0
+    channel = "it's 3"
+    assert world.run(demo, "up", "--set", f"CHANNEL={channel}").code == 0
+    assert f"DEMO_CHANNEL={shlex.quote(channel)} " in world.started()[-1]
+
+
+# --- setup ----------------------------------------------------------------------------------------
+
+
+def test_check_lists_what_is_missing_and_changes_nothing(world: World):
+    demo, parts = make_demo(world)
+    before = tree(world.root)
+    result = world.run(demo, "setup", "--check")
+    assert result.code == 1
+    assert result.lines == [
+        f"setup --check on {TARGET}:22:",
+        "  ok        pairing",
+        "  ok        insight",
+        "  missing   model: models/m.bin is missing [README.md, Requirements: Model]",
+    ]
+    assert parts.fixes == 0
+    assert tree(world.root) == before  # no .demo, no lock, no log
+
+
+def test_setup_makes_what_is_missing_once(world: World):
+    demo, parts = make_demo(world)
+    result = world.run(demo, "setup")
+    assert result.code == 0, result.out + result.err
+    assert result.lines[-1] == "setup done: ./demo.py up starts the demo"
+    assert parts.fixes == 1 and (world.checkout / "models" / "m.bin").is_file()
+    assert world.run(demo, "setup").code == 0
+    assert parts.fixes == 1
+    assert world.run(demo, "setup", "--check").lines[-1] == "ready"
+
+
+def test_setup_reports_what_it_cannot_fix(world: World):
+    demo, parts = make_demo(world)
+    world.fake.unreachable = True
+    parts.insight.up = False
+    parts.download_fails = True
+    result = world.run(demo, "setup")
+    assert result.code == 1
+    assert result.lines == [
+        f"  missing   pairing: the board does not answer at {TARGET} "
+        "[README.md, Requirements: Pairing]",
+        f"  missing   insight: Insight does not answer at {HOST_IP} "
+        "[README.md, Requirements: Insight]",
+        "  missing   model: model could not be made ready: the download failed "
+        "(./demo.py logs setup) [README.md, Requirements: Model]",
+    ]
+    assert "setup is not complete" in result.err
+
+
+def test_a_step_that_fixes_nothing_is_reported_after_its_fix(world: World):
+    demo, parts = make_demo(world)
+
+    @demo.step("cats", readme="Cats").check
+    def cats(ctx: Context) -> Problem | None:
+        return Problem("no cats in cats/", "Cats")
+
+    @demo.step("cats").fix
+    def fetch_cats(ctx: Context) -> None:
+        ctx.say("  fetching cats")
+
+    result = world.run(demo, "setup")
+    assert result.code == 1
+    assert "  fetching cats" in result.lines
+    assert (
+        "  missing   cats: cats could not be made ready: no cats in cats/ (./demo.py logs setup) "
+        "[README.md, Requirements: Cats]" in result.lines
+    )
+
+
+def test_a_demo_step_needs_a_check_and_a_fix_unless_it_only_reports(world: World):
+    demo, _ = make_demo(world)
+    demo.step("half", readme="Half")
+    with pytest.raises(ValueError, match="half"):
+        world.run(demo, "setup", "--check")
+    with pytest.raises(ValueError, match="readme"):
+        demo.step("unknown")
+    with pytest.raises(ValueError, match="only reports"):
+        demo.step("report", readme="Report", fixable=False).fix(lambda ctx: None)
+
+
+# --- up -------------------------------------------------------------------------------------------
+
+
+def test_up_starts_the_app_and_waits_for_its_first_results(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.health_after = 3
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert result.lines[-1] == f"the demo is up: {PAGE}"
+    [started] = world.started()
+    state = f"{world.checkout}/.demo"
+    for part in (
+        f"cd {world.checkout}/board || exit 1;",
+        f"DEMO_INSTANCE={world.app} ",
+        f"DEMO_INSIGHT_HOST={HOST_IP} ",
+        f"DEMO_INSIGHT_OFFER_URL='https://{HOST_IP}:9900/api/channels/{{channel}}/offer' ",
+        "DEMO_CHANNEL=0 ",
+        "DEMO_PORT=8090 ",
+        f"DEMO_STATE_DIR={state} ",
+        f'PYTHONPATH={state}/board-lib"${{PYTHONPATH:+:$PYTHONPATH}}" ',
+        "setsid nohup ~/pyneat/bin/python -u -m tracker_demo ",
+        f">> {state}/logs/app.log 2>&1 < /dev/null &",
+    ):
+        assert part in started, part
+    record = load_up(world.up_file)
+    assert record.instance == world.app and record.board.host == BOARD_IP
+    assert (record.mode, record.board_dir, record.state_dir) == ("nfs", str(world.checkout), state)
+    assert world.health_calls == 4  # three times starting, then ready
+
+
+def test_up_says_how_long_it_waits_and_what_the_app_reports(world: World):
+    demo, _ = make_demo(world, up_timeout_s=40)
+    ready(world, demo)
+    world.health_after = 20
+    world.health_state = "failing"
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert [line for line in result.lines if "waiting" in line] == [
+        "  waiting for the first results (15 s)",
+        "  waiting for the first results (30 s); the app says: the pipeline stopped: no frame",
+    ]
+
+
+def test_up_again_changes_nothing(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    assert world.run(demo, "up").code == 0
+    world.clear_calls()
+    again = world.run(demo, "up")
+    assert again.code == 0 and again.lines[-1] == f"the demo is up: {PAGE}"
+    assert world.started() == [] and world.kills() == []
+
+
+def test_up_starts_a_dead_app_again(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.app = None
+    result = world.run(demo, "up")
+    assert (
+        "the demo up started before is gone (./demo.py logs app): starting it again" in result.lines
+    )
+    assert result.code == 0 and world.app is not None
+
+
+def test_up_runs_setup_first(world: World):
+    demo, parts = make_demo(world)
+    result = world.run(demo, "up")
+    assert result.code == 0
+    assert parts.fixes == 1 and world.app is not None
+
+
+def test_up_refuses_when_setup_cannot_finish(world: World):
+    demo, parts = make_demo(world)
+    parts.insight.up = False
+    result = world.run(demo, "up")
+    assert result.code == 1 and any(line.startswith("  missing   insight") for line in result.lines)
+    assert "setup is not complete" in result.err
+    assert world.started() == [] and not world.up_file.exists()
+
+
+def test_an_app_that_dies_while_starting(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.health_state = "none"
+    world.dies = True
+    log = world.checkout / ".demo" / "logs" / "app.log"
+    log.write_text("".join(f"line {i}\n" for i in range(30)) + "Traceback: no model\n")
+    result = world.run(demo, "up")
+    assert result.code == 1 and "the app ended while starting" in result.err
+    assert "Traceback: no model" in result.err and "line 9\n" not in result.err  # its last 20
+    assert "up failed (./demo.py logs app)" in result.err
+    assert not world.up_file.exists()
+    assert world.run(demo, "logs").out.endswith("Traceback: no model\n")
+
+
+def test_up_gives_up_after_its_timeout(world: World):
+    demo, _ = make_demo(world, up_timeout_s=3)
+    ready(world, demo)
+    world.health_state = "starting"
+    result = world.run(demo, "up")
+    assert result.code == 1 and "gave no result in 3 s" in result.err
+    assert world.clock.slept == 3
+    assert world.up_file.exists()  # still starting: down stops it
+    assert world.run(demo, "down").code == 0 and world.app is None
+
+
+def test_up_stops_waiting_on_ctrl_c_and_keeps_its_record(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.health_state = "starting"
+
+    def interrupt(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    host = world.host()
+    host.sleep = interrupt
+    with pytest.raises(SystemExit) as exit:
+        demo.main(["up"], host=host)
+    assert exit.value.code == 1
+    assert "up stopped waiting; the demo keeps starting" in host.stderr.getvalue()
+    assert world.up_file.exists() and world.app is not None
+
+
+def test_up_on_another_board_is_refused(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.clear_calls()
+    result = world.run(demo, "up", "--board", f"sima@{OTHER_IP}")
+    assert result.code == 1
+    assert f"the demo is up on {TARGET}:22: ./demo.py down first" in result.err
+    assert world.fake.calls == []
+
+
+def test_up_does_not_take_another_apps_answer_for_its_own(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.health_state = "other"
+    result = world.run(demo, "up")
+    assert result.code == 1 and f"another app answers on {PAGE}" in result.err
+    assert world.up_file.exists()  # what up started can still be stopped
+    assert world.run(demo, "down").code == 0 and world.app is None
+
+
+def test_down_stops_an_app_whose_start_lost_its_connection(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.launch_drops = True
+    result = world.run(demo, "up")
+    assert result.code == 1 and "could not start the app" in result.err
+    assert world.app is not None
+    assert world.run(demo, "down").code == 0 and world.app is None
+
+
+# --- down -----------------------------------------------------------------------------------------
+
+
+def test_down_stops_what_up_started(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    result = world.run(demo, "down")
+    assert result.code == 0 and result.lines == ["down"]
+    assert world.app is None and not world.up_file.exists()
+    assert world.kills() == [f"kill -TERM {PID}"]
+    again = world.run(demo, "down")
+    assert again.code == 0 and again.lines == ["nothing is up"]
+
+
+def test_down_kills_an_app_that_ignores_term(world: World):
+    demo, _ = make_demo(world, stop_timeout_s=30)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.stubborn = True
+    world.clock.slept = 0
+    result = world.run(demo, "down")
+    assert result.code == 0 and "the app did not stop in 30 s: killing it" in result.lines
+    assert world.kills() == [f"kill -TERM {PID}", f"kill -KILL {PID}"]
+    assert world.clock.slept == 31  # 30 s for TERM, 1 s after KILL
+
+
+def test_down_after_a_crash(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.app = None
+    world.clear_calls()
+    assert world.run(demo, "down").code == 0
+    assert world.kills() == []
+
+
+def test_down_keeps_its_record_while_the_board_is_unreachable(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.fake.unreachable = True
+    result = world.run(demo, "down")
+    assert result.code == 1
+    assert "the demo may still run there; run ./demo.py down again" in result.err
+    assert world.up_file.exists()
+
+
+def test_down_keeps_its_record_when_the_board_stops_answering_while_it_stops(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.stubborn = True
+
+    def term_then_silence(call: Call) -> Completed:
+        world.fake.unreachable = True
+        return Completed(0, "", "")
+
+    world.fake.on("kill -TERM", respond=term_then_silence)
+    result = world.run(demo, "down")
+    assert result.code == 1
+    assert "the demo may still run there; run ./demo.py down again" in result.err
+    assert world.up_file.exists()
+
+
+def test_a_process_with_another_mark_is_not_the_app(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.app = "0-0-0"  # the app is gone, its process id now someone else's
+    world.clear_calls()
+    assert world.run(demo, "status").lines[2].split() == ["app", "DOWN"]
+    assert world.run(demo, "down").code == 0
+    assert world.kills() == [] and world.app == "0-0-0"
+
+
+def test_one_up_or_down_at_a_time(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    with open(world.checkout / ".demo" / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # as a running up holds it
+        for verb in ("up", "down", "setup"):
+            result = world.run(demo, verb)
+            assert result.code == 1 and "is running in this checkout" in result.err, verb
+    assert world.run(demo, "up").code == 0
+
+
+# --- status ---------------------------------------------------------------------------------------
+
+
+def test_status(world: World):
+    demo, parts = make_demo(world)
+    ready(world, demo)
+    down = world.run(demo, "status")
+    assert down.code == 1 and down.lines == ["app        DOWN (not up)"]
+    world.run(demo, "up")
+    up = world.run(demo, "status")
+    assert up.code == 0
+    assert up.lines == [
+        f"board      {TARGET}:22",
+        "checkout   nfs",
+        "app        OK",
+        "insight    OK",
+        "source     OK",
+        f"page       {PAGE}",
+    ]
+    world.health_state = "starting"
+    assert world.run(demo, "status").lines[2] == "app        STARTING"
+    world.health_state = "failing"
+    failing = world.run(demo, "status")
+    assert failing.code == 1
+    assert failing.lines[2] == "app        FAILING (the pipeline stopped: no frame; trying again)"
+    world.health_state = "other"
+    assert world.run(demo, "status").lines[2] == (
+        "app        STARTING (another app answers on the page's port)"
+    )
+    world.health_state = "ready"
+    parts.source.live = False
+    source_down = world.run(demo, "status")
+    assert source_down.code == 1 and source_down.lines[4] == "source     DOWN (src1 not live)"
+    world.app = None
+    gone = world.run(demo, "status")
+    assert gone.code == 1 and gone.lines[2] == "app        DOWN"
+    world.fake.unreachable = True
+    assert world.run(demo, "status").lines[2] == "app        DOWN (the board does not answer)"
+
+
+def test_status_parts_default_to_the_steps_that_report_a_status(world: World):
+    demo, _ = make_demo(world, status_parts=None)
+    ready(world, demo)
+    world.run(demo, "up")
+    assert [line.split()[0] for line in world.run(demo, "status").lines] == [
+        "board",
+        "checkout",
+        "app",
+        "insight",
+        "page",
+    ]
+
+
+# --- logs -----------------------------------------------------------------------------------------
+
+
+def test_logs(world: World):
+    demo, _ = make_demo(world)
+    no_log = world.run(demo, "logs")
+    assert no_log.code == 1 and "no app log yet" in no_log.err
+    ready(world, demo)
+    world.run(demo, "up")
+    log = world.checkout / ".demo" / "logs" / "app.log"
+    log.write_text("".join(f"line {i}\n" for i in range(100)))
+    assert world.run(demo, "logs").lines == [f"line {i}" for i in range(50, 100)]
+    world.environ["DEMO_LOG_LINES"] = "5"
+    assert len(world.run(demo, "logs", "app").lines) == 5
+    del world.environ["DEMO_LOG_LINES"]
+    world.environ["LINES"] = "5"  # a terminal's LINES
+    assert len(world.run(demo, "logs", "app").lines) == 50
+    assert world.run(demo, "logs", "setup").code == 1  # the steps wrote nothing to it
+    (world.checkout / ".demo" / "logs" / "setup.log").write_text("built\n")
+    assert world.run(demo, "logs", "setup").out == "built\n"
+    world.environ["DEMO_LOG_LINES"] = "many"
+    assert world.run(demo, "logs").code == 2
+
+
+# --- the board up used ----------------------------------------------------------------------------
+
+
+def test_down_and_status_act_on_the_board_up_used(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.pairing.write_text(PAIRING.replace(BOARD_IP, OTHER_IP))
+    world.clear_calls()
+    assert f"page       {PAGE}" in world.run(demo, "status").lines
+    assert world.run(demo, "down").code == 0
+    targets = {call.argv[call.argv.index("--") + 1] for call in world.fake.calls}
+    assert targets == {TARGET}
+
+
+def test_status_down_and_logs_keep_the_checkout_up_used_when_the_board_sees_it_differently(
+    world: World,
+):
+    """Review Focus 2: up ran with the checkout over NFS; then the board stops seeing it (the PC
+    exports to a new address). status, logs and down act on the record and never probe again;
+    a status part that asks the context where the demo runs gets the record's answer too."""
+
+    class Where:
+        name = "where"
+
+        def status(self, ctx: Context) -> str:
+            return f"{ctx.mode} {ctx.state_dir}"
+
+    demo, _ = make_demo(world, status_parts=[Where()])
+    ready(world, demo)
+    world.run(demo, "up")
+    copy_mode(world)
+    world.clear_calls()
+    status = world.run(demo, "status").lines
+    assert "checkout   nfs" in status
+    assert f"where      nfs {world.checkout}/.demo" in status
+    (world.checkout / ".demo" / "logs" / "app.log").write_text("from the checkout\n")
+    assert world.run(demo, "logs").out == "from the checkout\n"
+    assert world.run(demo, "down").code == 0 and world.app is None
+    assert not [command for command in world.fake.remote_commands if "test -f" in command]
+    assert not [argv for argv in world.fake.host_commands if argv[0] in ("rsync", "bash")]
+
+
+# --- copy mode ------------------------------------------------------------------------------------
+
+
+def test_copy_mode_copies_the_checkout_before_it_starts_the_app(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    texts = [call.text for call in world.fake.calls]
+    rsync = next(i for i, text in enumerate(texts) if text.startswith("rsync -a"))
+    start = next(i for i, text in enumerate(texts) if "setsid nohup" in text)
+    assert rsync < start
+    assert f"{world.checkout}/ {TARGET}:{BOARD_FOLDER}/checkout.partial/" in texts[rsync]
+    started = texts[start]
+    assert started.startswith(f"cd {BOARD_FOLDER}/checkout/board || exit 1;")
+    assert f"DEMO_STATE_DIR={BOARD_FOLDER}/state " in started
+    assert f'PYTHONPATH={BOARD_FOLDER}/lib"${{PYTHONPATH:+:$PYTHONPATH}}" ' in started
+    assert f">> {BOARD_FOLDER}/state/logs/app.log 2>&1" in started
+    record = load_up(world.up_file)
+    assert (record.mode, record.transport) == ("copy", "rsync")
+    assert (record.board_dir, record.state_dir) == (
+        f"{BOARD_FOLDER}/checkout",
+        f"{BOARD_FOLDER}/state",
+    )
+    assert record.pushed == copy_fingerprint(world.checkout, COPY_EXCLUDES)
+    assert world.run(demo, "status").lines[1] == "checkout   copy (rsync)"
+
+
+def test_copy_mode_copies_again_before_every_start(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    world.app = None  # crashed; the copy on the board may be gone too
+    world.clear_calls()
+    assert world.run(demo, "up").code == 0
+    assert [argv for argv in world.fake.host_commands if argv[0] == "rsync" and "-a" in argv]
+
+
+def test_copy_mode_adopts_a_running_app_while_the_checkout_is_unchanged(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    world.clear_calls()
+    again = world.run(demo, "up")
+    assert again.code == 0 and again.lines[-1] == f"the demo is up: {PAGE}"
+    assert world.started() == [] and world.kills() == []
+    assert not [argv for argv in world.fake.host_commands if argv[0] == "rsync" and "-a" in argv]
+
+
+def test_copy_mode_stops_the_app_before_it_copies_a_changed_checkout(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    first = world.app
+    (world.checkout / "board" / "tracker_demo" / "server.py").write_text("# changed\n")
+    world.clear_calls()
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    texts = [call.text for call in world.fake.calls]
+    term = next(i for i, text in enumerate(texts) if text == f"kill -TERM {PID}")
+    rsync = next(i for i, text in enumerate(texts) if text.startswith("rsync -a"))
+    start = next(i for i, text in enumerate(texts) if "setsid nohup" in text)
+    assert term < rsync < start
+    assert world.app not in (None, first)
+
+
+def test_copy_mode_logs_come_from_the_board_also_after_down(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    log = f"{BOARD_FOLDER}/state/logs/app.log"
+    world.fake.on(f"tail -n 50 -- {log}", stdout="from the board\n")
+    assert world.run(demo, "logs").out == "from the board\n"
+    assert world.run(demo, "down").code == 0
+    assert world.run(demo, "logs").out == "from the board\n"
+    world.fake.on(f"tail -n 50 -- {log}", returncode=1, stderr="tail: cannot open\n")
+    missing = world.run(demo, "logs")
+    assert missing.code == 1 and "no app log yet" in missing.err
+
+
+# --- the context's deletes ------------------------------------------------------------------------
+
+
+def test_the_context_deletes_only_inside_its_roots(world: World):
+    demo, _ = make_demo(world)
+    copy_mode(world)
+    host = world.host()
+    ctx = Context(demo, host, Board(host=BOARD_IP), {})
+    inside = f"{world.checkout}/.demo/download"
+    ctx.delete_host(world.checkout / ".demo" / "download")
+    assert world.removed == [inside]
+    for outside in (world.checkout, world.checkout / ".demo", world.home):
+        with pytest.raises(UnsafeDelete):
+            ctx.delete_host(outside)
+    assert world.removed == [inside]
+    ctx.delete_board(f"{BOARD_FOLDER}/lib")
+    expected = board_delete_command(f"{BOARD_FOLDER}/lib", BOARD_FOLDER, home="/home/sima")
+    assert world.fake.remote_commands[-1] == expected
+    with pytest.raises(UnsafeDelete):
+        ctx.delete_board(BOARD_FOLDER)

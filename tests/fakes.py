@@ -7,7 +7,7 @@ call (rsync, the tar pipeline, a host tool's version check) by its argv joined i
 from __future__ import annotations
 
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 from sima_demo.remote import Completed
@@ -38,13 +38,16 @@ class FakeBoard:
 
     The board's home is served for `printf %s "$HOME"`; an unreachable board answers every ssh,
     rsync and tar-over-ssh call with ssh's exit status 255. Anything else succeeds with no output
-    unless a rule says otherwise; the rule added last wins.
+    unless a rule says otherwise; the rule added last wins. A rule's `respond` plays a board with
+    state: it gets the call and returns the result.
     """
 
     home: str = "/home/sima"
     unreachable: bool = False
     calls: list[Call] = field(default_factory=list)
-    _rules: list[tuple[str, Completed | BaseException]] = field(default_factory=list)
+    _rules: list[tuple[str, Completed | BaseException | Callable[[Call], Completed]]] = field(
+        default_factory=list
+    )
 
     def on(
         self,
@@ -54,9 +57,11 @@ class FakeBoard:
         stdout: str = "",
         stderr: str = "",
         raises: BaseException | None = None,
+        respond: Callable[[Call], Completed] | None = None,
     ) -> None:
-        """Calls whose text contains `text` return this result (or raise `raises`)."""
-        self._rules.append((text, raises or Completed(returncode, stdout, stderr)))
+        """Calls whose text contains `text` return this result (or raise `raises`, or return
+        what `respond` returns for the call)."""
+        self._rules.append((text, raises or respond or Completed(returncode, stdout, stderr)))
 
     def __call__(self, argv: Sequence[str], *, input: bytes | None = None) -> Completed:
         call = Call(list(argv), input)
@@ -67,7 +72,7 @@ class FakeBoard:
             if text in call.text:
                 if isinstance(result, BaseException):
                     raise result
-                return result
+                return result(call) if callable(result) else result
         if call.remote == 'printf %s "$HOME"':
             return Completed(0, self.home, "")
         return Completed(0, "", "")

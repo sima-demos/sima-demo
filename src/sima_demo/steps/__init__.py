@@ -1,0 +1,112 @@
+"""What setup is made of: steps that check one thing a demo needs and, where they can, fix it.
+
+A step is anything with a `name`, `fixable`, `check(ctx)` and `fix(ctx)` (`Step`). The library's
+ready-made steps live in this package's modules; a demo's own steps are plain functions turned
+into a step with `Demo.step`. A step that can also say how its part is doing right now has a
+`status(ctx)` (`StatusPart`), which `./demo.py status` shows as a line of its own.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from sima_demo.context import Context
+
+
+@dataclass(frozen=True)
+class Problem:
+    """What a check found missing or wrong, and the README section (under Requirements) that
+    says more."""
+
+    message: str
+    readme: str
+
+
+class StepFailed(Exception):
+    """A step's fix could not do its work; the message says why."""
+
+
+class Step(Protocol):
+    name: str
+    fixable: bool  # False: the step only reports, setup cannot fix what it finds
+
+    def check(self, ctx: Context) -> Problem | None:
+        """None when the step's part is ready; changes nothing."""
+        ...
+
+    def fix(self, ctx: Context) -> None:
+        """Make the part ready; raises StepFailed when it cannot."""
+        ...
+
+
+@runtime_checkable
+class StatusPart(Protocol):
+    name: str
+
+    def status(self, ctx: Context) -> str:
+        """The part's state: `OK`, or what is wrong in a few words (`DOWN (src1 not live)`)."""
+        ...
+
+
+Check = Callable[["Context"], "Problem | str | None"]
+Fix = Callable[["Context"], None]
+
+
+class FunctionStep:
+    """A step from a demo's own functions: a check, and a fix unless the step only reports.
+
+    The check may return a plain message, which becomes a Problem with the step's README section.
+    """
+
+    def __init__(self, name: str, readme: str, fixable: bool):
+        self.name = name
+        self.readme = readme
+        self.fixable = fixable
+        self.check_function: Check | None = None
+        self.fix_function: Fix | None = None
+
+    def check(self, ctx: Context) -> Problem | None:
+        if self.check_function is None:
+            raise ValueError(f"the step {self.name!r} has no check")
+        result = self.check_function(ctx)
+        return Problem(result, self.readme) if isinstance(result, str) else result
+
+    def fix(self, ctx: Context) -> None:
+        if self.fix_function is None:
+            raise ValueError(f"the step {self.name!r} has no fix")
+        self.fix_function(ctx)
+
+    def missing(self) -> str | None:
+        """What the step still lacks before it can run, or None."""
+        if self.check_function is None:
+            return f"the step {self.name!r} has no check (@demo.step({self.name!r}).check)"
+        if self.fixable and self.fix_function is None:
+            return (
+                f"the step {self.name!r} has no fix (@demo.step({self.name!r}).fix, or "
+                "fixable=False for a step that only reports)"
+            )
+        return None
+
+
+class StepBuilder:
+    """Decorators that give a FunctionStep its check and its fix; each returns the step."""
+
+    def __init__(self, step: FunctionStep):
+        self.step = step
+
+    def check(self, function: Check) -> FunctionStep:
+        if self.step.check_function is not None:
+            raise ValueError(f"the step {self.step.name!r} has a check already")
+        self.step.check_function = function
+        return self.step
+
+    def fix(self, function: Fix) -> FunctionStep:
+        if not self.step.fixable:
+            raise ValueError(f"the step {self.step.name!r} only reports: it takes no fix")
+        if self.step.fix_function is not None:
+            raise ValueError(f"the step {self.step.name!r} has a fix already")
+        self.step.fix_function = function
+        return self.step

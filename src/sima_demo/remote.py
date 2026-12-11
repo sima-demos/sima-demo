@@ -7,6 +7,8 @@ quoted paths, and every board path deleted through `safety.board_delete_command`
 
 from __future__ import annotations
 
+import hashlib
+import os
 import posixpath
 import re
 import shlex
@@ -209,6 +211,25 @@ def check_board_folder(folder: str, *, home: str) -> str:
             "--delete: choose another folder for this board in the boards file"
         )
     return folder
+
+
+def copy_fingerprint(src: Path, excludes: Sequence[str]) -> str:
+    """A hash of what a push of `src` without `excludes` copies: every path's name, type, size
+    and modification time. It changes when a file is added, removed or written."""
+    excluded = {_exclude(path) for path in excludes}
+    digest = hashlib.sha256()
+    for top, folders, files in os.walk(src):
+        relative = os.path.relpath(top, src)
+
+        def inside(name: str, relative: str = relative) -> str:
+            return name if relative == "." else f"{relative}/{name}"
+
+        folders[:] = sorted(name for name in folders if inside(name) not in excluded)
+        for name in sorted([*folders, *(name for name in files if inside(name) not in excluded)]):
+            info = os.lstat(os.path.join(top, name))
+            entry = f"{inside(name)}\0{info.st_mode}\0{info.st_size}\0{info.st_mtime_ns}\n"
+            digest.update(entry.encode("utf-8", errors="surrogateescape"))
+    return digest.hexdigest()
 
 
 class Transfer(Protocol):
