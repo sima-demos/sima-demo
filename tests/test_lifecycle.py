@@ -1083,7 +1083,7 @@ def test_logs(world: World):
     assert world.run(demo, "logs").code == 2
 
 
-# --- the board and the host's address -------------------------------------------------------------
+# --- the board and the host's address -----------------------------------------------------------
 
 
 def test_the_host_address_on_the_paired_board_is_the_pairings(world: World):
