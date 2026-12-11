@@ -52,6 +52,8 @@ def read_pairing(path: Path) -> dict[str, str]:
         text = path.read_text()
     except OSError:
         return {}
+    except UnicodeDecodeError as error:
+        raise BoardError(f"cannot read the pairing file {path}: {error}") from error
     values: dict[str, str] = {}
     for line in text.splitlines():
         name, separator, value = line.strip().removeprefix("export ").partition("=")
@@ -77,6 +79,15 @@ def _port(text: str, where: str) -> int:
     raise BoardError(f"{where}: {text!r} is not a port (1-65535)")
 
 
+def _check_ssh_word(value: str, what: str, where: str) -> str:
+    """A user or host that ssh cannot mistake for an option or split into several words."""
+    if value.startswith("-") or any(char.isspace() for char in value):
+        raise BoardError(
+            f"{where}: {value!r} is not a valid {what} (starts with '-' or has spaces)"
+        )
+    return value
+
+
 def _parse_board_string(text: str, *, where: str, user: str, port: int) -> Board:
     user_part, at, host_part = text.rpartition("@")
     if at and not user_part:
@@ -88,7 +99,11 @@ def _parse_board_string(text: str, *, where: str, user: str, port: int) -> Board
         port = _port(port_text, where)
     if not host:
         raise BoardError(f"{where}: {text!r} has no host (expected user@host[:port] or host)")
-    return Board(host=host, user=user_part or user, port=port)
+    return Board(
+        host=_check_ssh_word(host, "host", where),
+        user=_check_ssh_word(user_part or user, "user", where),
+        port=port,
+    )
 
 
 def _named_boards(boards_file: Path) -> dict[str, dict]:
@@ -97,7 +112,7 @@ def _named_boards(boards_file: Path) -> dict[str, dict]:
             data = tomllib.load(file)
     except FileNotFoundError:
         return {}
-    except (OSError, tomllib.TOMLDecodeError) as error:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise BoardError(f"cannot read the boards file {boards_file}: {error}") from error
     boards = data.get("boards", {})
     return boards if isinstance(boards, dict) else {}
@@ -112,8 +127,8 @@ def _named_board(name: str, entry: object, boards_file: Path) -> Board:
     if port is not None:
         board = replace(board, port=_port(str(port), where))
     folder = entry.get("folder")
-    if folder is not None and not isinstance(folder, str):
-        raise BoardError(f"{where}: folder must be a string")
+    if folder is not None and not (isinstance(folder, str) and folder.startswith("/")):
+        raise BoardError(f"{where}: folder must be an absolute path on the board, like /data/demos")
     return replace(board, folder=folder, name=name)
 
 
@@ -129,8 +144,13 @@ def resolve_board(
                 f"no board: {PAIRING_IP} is not set in {pairing} or the environment. Pair the "
                 "SDK with the board, or pass --board <name | user@host[:port] | host>."
             )
-        port = _port(values[PAIRING_PORT], str(pairing)) if PAIRING_PORT in values else DEFAULT_PORT
-        return Board(host=host, user=values.get(PAIRING_USER, DEFAULT_USER), port=port)
+        where = str(pairing)
+        port = _port(values[PAIRING_PORT], where) if PAIRING_PORT in values else DEFAULT_PORT
+        return Board(
+            host=_check_ssh_word(host, "host", where),
+            user=_check_ssh_word(values.get(PAIRING_USER, DEFAULT_USER), "user", where),
+            port=port,
+        )
     named = _named_boards(boards_file)
     if arg in named:
         return _named_board(arg, named[arg], boards_file)

@@ -180,3 +180,48 @@ def test_default_boards_file():
         Path.home() / ".config/sima-demo/boards.toml"
     )
     assert default_boards_file({}) == Path.home() / ".config/sima-demo/boards.toml"
+
+
+@pytest.mark.parametrize(
+    "arg", ["-oProxyCommand=x", "-oProxyCommand=x@host", "ann@-host", "an n@host", "host\tx"]
+)
+def test_board_strings_that_ssh_would_take_as_options_or_words(tmp_path, arg):
+    with pytest.raises(BoardError, match="--board.*not a valid"):
+        resolve(arg, tmp_path)
+
+
+def test_named_board_address_that_ssh_would_take_as_an_option(tmp_path):
+    with pytest.raises(BoardError, match="lab.*not a valid host"):
+        resolve("lab", tmp_path, boards_text='[boards.lab]\naddress = "-oProxyCommand=x"\n')
+
+
+@pytest.mark.parametrize(
+    "pairing_text",
+    [
+        "export DEVKIT_SYNC_DEVKIT_IP=-oProxyCommand=x\n",
+        "export DEVKIT_SYNC_DEVKIT_IP=h\nexport DEVKIT_SYNC_DEVKIT_USER=-lroot\n",
+        "export DEVKIT_SYNC_DEVKIT_IP='h x'\n",
+    ],
+)
+def test_pairing_values_that_ssh_would_take_as_options_or_words(tmp_path, pairing_text):
+    with pytest.raises(BoardError, match="pairing.rc.*not a valid"):
+        resolve(None, tmp_path, pairing_text=pairing_text)
+
+
+@pytest.mark.parametrize("folder", ['""', '"demos"', '"~/demos"', "3"])
+def test_named_board_folder_must_be_absolute(tmp_path, folder):
+    boards_text = f'[boards.lab]\naddress = "10.1.2.3"\nfolder = {folder}\n'
+    with pytest.raises(BoardError, match="lab.*folder must be an absolute path"):
+        resolve("lab", tmp_path, boards_text=boards_text)
+
+
+def test_undecodable_pairing_file(tmp_path):
+    (tmp_path / "pairing.rc").write_bytes(b"export DEVKIT_SYNC_DEVKIT_IP=\xff\n")
+    with pytest.raises(BoardError, match="pairing file"):
+        resolve(None, tmp_path)
+
+
+def test_undecodable_boards_file(tmp_path):
+    (tmp_path / "boards.toml").write_bytes(b'[boards.lab]\naddress = "\xff"\n')
+    with pytest.raises(BoardError, match="boards file"):
+        resolve("lab", tmp_path)
