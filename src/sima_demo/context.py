@@ -12,11 +12,12 @@ import os
 import posixpath
 import shlex
 import shutil
+import stat
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
@@ -40,7 +41,12 @@ from sima_demo.remote import (
     probe_checkout,
     run_process,
 )
-from sima_demo.safety import board_delete_command, check_delete_path, guarded_delete
+from sima_demo.safety import (
+    UnsafeDelete,
+    board_delete_command,
+    check_delete_path,
+    guarded_delete,
+)
 from sima_demo.state import Failing, Fetch, Health, StateError, UpRecord, health, urlopen_fetch
 from sima_demo.steps import StepFailed
 
@@ -48,6 +54,10 @@ if TYPE_CHECKING:
     from sima_demo.demo import Demo
 
 HOST_STATE = ".demo"  # in the checkout: the lock, the up record, logs, downloads and tools
+# In the checkout's .demo: the app's own folder in nfs mode (DEMO_STATE_DIR, with its logs), the
+# only one there the board writes to. Run as root, up gives it to the board user; the library
+# then makes, writes and deletes nothing in it.
+APP_STATE = "app"
 # In the checkout's .demo: the board-side base, as the app finds it in nfs mode and as up copies it
 # to the board folder's `lib` in copy mode.
 NFS_BASE = "board-lib"
@@ -146,8 +156,9 @@ class Layout:
     """Where the demo lives on the board.
 
     nfs: the board sees the checkout at the host's path; the app runs from it and the board writes
-    to the checkout's `.demo`. copy: the demo's board folder holds the copy (`checkout`), what the
-    board writes (`state`) and the board-side base (`lib`); it is the root of every board delete.
+    to the checkout's `.demo/app` (an up before v0.2.5 recorded `.demo` itself). copy: the demo's
+    board folder holds the copy (`checkout`), what the board writes (`state`) and the board-side
+    base (`lib`); it is the root of every board delete.
     """
 
     mode: CheckoutMode
@@ -159,7 +170,8 @@ class Layout:
     @classmethod
     def nfs(cls, checkout: str) -> Layout:
         state = posixpath.join(checkout, HOST_STATE)
-        return cls("nfs", checkout, state, posixpath.join(state, NFS_BASE), state)
+        app = posixpath.join(state, APP_STATE)
+        return cls("nfs", checkout, app, posixpath.join(state, NFS_BASE), state)
 
     @classmethod
     def copy(cls, folder: str) -> Layout:
@@ -176,6 +188,8 @@ class Layout:
         """The layout `up` used, as its record says; a record that fits neither is damaged."""
         if record.mode == "nfs":
             layout = cls.nfs(record.board_dir)
+            if record.state_dir == layout.root:  # the app's folder of an up before v0.2.5
+                layout = replace(layout, state_dir=layout.root)
         else:
             layout = cls.copy(posixpath.dirname(record.board_dir))
         if (layout.board_dir, layout.state_dir) != (record.board_dir, record.state_dir):
@@ -402,21 +416,63 @@ class Context:
         for path in checked:
             self.host.chown(str(path), uid, gid)
 
-    def give_state_to_board(self) -> None:
-        """Give the checkout's `.demo` and its `logs` to the board user (`give_to_board`): in nfs
-        mode the app writes its log and its state (`DEMO_STATE_DIR`) there."""
-        logs = self.host_state / "logs"
-        logs.mkdir(parents=True, exist_ok=True)
-        self.give_to_board(self.host_state, logs)
+    @property
+    def app_folder(self) -> Path:
+        """The app's own folder in the checkout's `.demo` (its `state_dir` in nfs mode)."""
+        return self.host_state / APP_STATE
+
+    def give_app_folder_to_board(self) -> None:
+        """In nfs mode, run as root: give the app's folder and its `logs` to the board user, so
+        the app can write its log and state there (up calls it before every start).
+
+        Root makes them inside its own `.demo` when the folder is not there yet; in a folder
+        that is there it makes nothing (the board's start makes `logs`). Each must be a folder
+        exactly where it should be (no symlink, resolved); `logs` gets the board user first, the
+        folder last, never following a symlink. As any other user, or in copy mode, nothing
+        happens and nothing is checked: the board's start makes them.
+        """
+        if self.host.euid() != 0 or self.mode != "nfs":
+            return
+        root = Path(os.path.realpath(self.checkout))
+
+        def in_place(path: Path) -> Path:
+            expected = root / path.relative_to(self.checkout)
+            if not stat.S_ISDIR(os.lstat(path).st_mode) or Path(os.path.realpath(path)) != expected:
+                raise StepFailed(f"{path} is not a folder of its own (a symlink, or no folder)")
+            return path
+
+        folder, logs = self.app_folder, self.app_folder / "logs"
+        uid, gid = self._board_ids
+        in_place(self.host_state)  # root's: what root makes in it stays there
+        if not os.path.lexists(folder):
+            folder.mkdir()
+            logs.mkdir()
+        children = [logs] if os.path.lexists(logs) else []
+        for path in (*children, folder):  # the folder last: until then, it is root's
+            self.host.chown(str(in_place(path)), uid, gid)
+
+    def _host_delete_path(self, path: Path | str) -> str:
+        """`path` normalised, when the host may delete it: strictly inside the checkout's `.demo`
+        and outside the app's folder, which may belong to the board user."""
+        checked = check_delete_path(str(path), str(self.host_state), home=self.host.home)
+        app = str(self.app_folder)
+        if checked == app or checked.startswith(app + "/"):
+            raise UnsafeDelete(
+                f"refusing to delete {checked!r}: it is in the app's folder, which the library "
+                "leaves to the app"
+            )
+        return checked
 
     def delete_host(self, path: Path | str) -> None:
-        """Delete `path` on the host, only strictly inside the checkout's `.demo`."""
-        guarded_delete(str(path), str(self.host_state), self.host.remover, home=self.host.home)
+        """Delete `path` on the host, only strictly inside the checkout's `.demo` and outside
+        the app's folder."""
+        checked = self._host_delete_path(path)
+        guarded_delete(checked, str(self.host_state), self.host.remover, home=self.host.home)
 
     def delete_host_if_present(self, path: Path | str) -> None:
-        """`delete_host(path)` when something is there; a path outside `.demo` is refused even
-        when nothing is."""
-        checked = check_delete_path(str(path), str(self.host_state), home=self.host.home)
+        """`delete_host(path)` when something is there; a path `delete_host` refuses is refused
+        even when nothing is."""
+        checked = self._host_delete_path(path)
         if os.path.lexists(checked):
             self.delete_host(checked)
 

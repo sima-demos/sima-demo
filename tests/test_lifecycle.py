@@ -564,7 +564,7 @@ def test_up_starts_the_app_and_waits_for_its_first_results(world: World):
     assert result.code == 0, result.out + result.err
     assert result.lines[-1] == f"the demo is up: {PAGE}"
     [started] = world.started()
-    state = f"{world.checkout}/.demo"
+    state = f"{world.checkout}/.demo/app"
     for part in (
         f"cd {world.checkout}/board || exit 1;",
         f"DEMO_INSTANCE={world.app} ",
@@ -573,7 +573,7 @@ def test_up_starts_the_app_and_waits_for_its_first_results(world: World):
         "DEMO_CHANNEL=0 ",
         "DEMO_PORT=8090 ",
         f"DEMO_STATE_DIR={state} ",
-        f'PYTHONPATH={state}/board-lib"${{PYTHONPATH:+:$PYTHONPATH}}" ',
+        f'PYTHONPATH={world.checkout}/.demo/board-lib"${{PYTHONPATH:+:$PYTHONPATH}}" ',
         "setsid nohup ~/pyneat/bin/python -u -m tracker_demo ",
         f">> {state}/logs/app.log 2>&1 < /dev/null &",
     ):
@@ -640,7 +640,8 @@ def test_an_app_that_dies_while_starting(world: World):
     ready(world, demo)
     world.health_state = "none"
     world.dies = True
-    log = world.checkout / ".demo" / "logs" / "app.log"
+    log = world.checkout / ".demo" / "app" / "logs" / "app.log"
+    log.parent.mkdir(parents=True)  # as the board's start makes it
     log.write_text("".join(f"line {i}\n" for i in range(30)) + "Traceback: no model\n")
     result = world.run(demo, "up")
     assert result.code == 1 and "the app ended while starting" in result.err
@@ -1068,7 +1069,8 @@ def test_logs(world: World):
     assert no_setup_log.code == 1 and "no setup log yet" in no_setup_log.err
     ready(world, demo)
     world.run(demo, "up")
-    log = world.checkout / ".demo" / "logs" / "app.log"
+    log = world.checkout / ".demo" / "app" / "logs" / "app.log"
+    log.parent.mkdir(parents=True)
     log.write_text("".join(f"line {i}\n" for i in range(100)))
     assert world.run(demo, "logs").lines == [f"line {i}" for i in range(50, 100)]
     world.environ["DEMO_LOG_LINES"] = "5"
@@ -1237,8 +1239,10 @@ def test_status_down_and_logs_keep_the_checkout_up_used_when_the_board_sees_it_d
     world.clear_calls()
     status = world.run(demo, "status").lines
     assert "checkout   nfs" in status
-    assert f"where      nfs {world.checkout}/.demo" in status
-    (world.checkout / ".demo" / "logs" / "app.log").write_text("from the checkout\n")
+    assert f"where      nfs {world.checkout}/.demo/app" in status
+    log = world.checkout / ".demo" / "app" / "logs" / "app.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("from the checkout\n")
     assert world.run(demo, "logs").out == "from the checkout\n"
     assert world.run(demo, "down").code == 0 and world.app is None
     assert not [command for command in world.fake.remote_commands if "test -f" in command]
@@ -1386,6 +1390,14 @@ def test_the_context_deletes_only_inside_its_roots(world: World):
     for outside in (world.checkout, world.checkout / ".demo", world.home):
         with pytest.raises(UnsafeDelete):
             ctx.delete_host(outside)
+    assert world.removed == [inside]
+    app = world.checkout / ".demo" / "app"
+    (app / "logs").mkdir(parents=True)
+    for board_users in (app, app / "logs", app / "logs" / "app.log"):
+        with pytest.raises(UnsafeDelete, match="the app's folder"):
+            ctx.delete_host(board_users)
+        with pytest.raises(UnsafeDelete, match="the app's folder"):
+            ctx.delete_host_if_present(board_users)
     assert world.removed == [inside]
     ctx.delete_host_if_present(world.checkout / ".demo" / "nothing-here")
     for outside in (world.checkout / "absent", world.home / "absent"):
@@ -1564,16 +1576,110 @@ def id_probes(world: World) -> list[str]:
     return [command for command in world.fake.remote_commands if "id -u" in command]
 
 
-def test_up_as_root_in_nfs_mode_gives_the_board_user_the_demo_folder_and_its_logs(world: World):
+def app_folder(world: World) -> Path:
+    return world.checkout / ".demo" / "app"
+
+
+def test_up_as_root_in_nfs_mode_gives_the_board_user_the_app_s_folder_and_its_logs(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)
     as_root(world)
     assert world.run(demo, "up").code == 0
-    state = world.checkout / ".demo"
-    assert sorted(path for path, *_ in world.given) == [str(state), str(state / "logs")]
-    assert {(uid, gid, starts) for _, uid, gid, starts in world.given} == {(1001, 1002, 0)}
+    app = app_folder(world)
+    assert world.given == [(str(app / "logs"), 1001, 1002, 0), (str(app), 1001, 1002, 0)]
     assert id_probes(world) == ["id -u && id -g"]  # asked once
-    assert world.started()
+    assert world.started() and f"DEMO_STATE_DIR={app} " in world.started()[0]
+
+
+def test_up_as_root_gives_the_app_s_folder_again_and_creates_nothing_in_it_once_made(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    world.run(demo, "up")
+    world.given.clear()
+    assert world.run(demo, "up").code == 0  # adopts the running app: nothing changes
+    assert world.given == []
+    app = app_folder(world)
+    (app / "logs").rmdir()  # what the board's start makes again itself
+    world.app = None
+    assert world.run(demo, "up").code == 0
+    assert world.given == [(str(app), 1001, 1002, 1)]
+    assert not (app / "logs").exists()
+
+
+@pytest.mark.parametrize("where", ["folder", "logs"])
+@pytest.mark.parametrize("what", ["symlink out", "symlink inside", "file"])
+def test_up_as_root_refuses_an_app_folder_that_is_not_where_it_should_be(
+    world: World, where: str, what: str
+):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    as_root(world)
+    outside = world.root / "outside"
+    (outside / "logs").mkdir(parents=True)
+    app = app_folder(world)
+    path = app if where == "folder" else app / "logs"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if what == "symlink out":
+        path.symlink_to(outside if where == "folder" else outside / "logs")
+    elif what == "symlink inside":
+        path.symlink_to(world.checkout / "board")
+    else:
+        path.write_text("not a folder")
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert "could not give the board's user the app's folder" in result.err
+    assert world.given == [] and world.started() == [] and not world.up_file.exists()
+
+
+def test_up_as_another_user_makes_and_checks_no_app_folder(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    outside = world.root / "outside"
+    outside.mkdir()
+    assert world.run(demo, "up").code == 0
+    assert not app_folder(world).exists()  # the board's start makes it
+    assert world.run(demo, "down").code == 0
+    app_folder(world).symlink_to(outside)  # not looked at: nothing is given
+    assert world.run(demo, "up").code == 0
+    assert world.given == [] and id_probes(world) == []
+
+
+@pytest.mark.parametrize("link", ["log", "logs folder", "pipe"])
+def test_logs_app_does_not_follow_a_symlink_in_the_app_s_folder(world: World, link: str):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    secret = world.root / "outside" / "app.log"
+    secret.parent.mkdir()
+    secret.write_text("root's secret\n")
+    logs = app_folder(world) / "logs"
+    if link == "log":
+        logs.mkdir(parents=True)
+        (logs / "app.log").symlink_to(secret)
+    elif link == "pipe":  # nothing writes to it: a blocking read would wait forever
+        logs.mkdir(parents=True)
+        os.mkfifo(logs / "app.log")
+    else:
+        app_folder(world).mkdir()
+        logs.symlink_to(secret.parent)
+    result = world.run(demo, "logs", "app")
+    assert result.code == 1 and "root's secret" not in result.out
+    assert "cannot read the app log" in result.err
+
+
+def test_status_logs_and_down_of_an_up_before_the_app_s_folder_use_its_record(world: World):
+    """An nfs up of v0.2.4 or before recorded the checkout's .demo as the app's state folder."""
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    data = json.loads(world.up_file.read_text())
+    data["state_dir"] = f"{world.checkout}/.demo"
+    world.up_file.write_text(json.dumps(data))
+    (world.checkout / ".demo" / "logs" / "app.log").write_text("from before\n")
+    assert world.run(demo, "status").code == 0
+    assert world.run(demo, "logs").out == "from before\n"
+    assert world.run(demo, "down").code == 0 and world.app is None
 
 
 def test_up_as_root_never_gives_the_base_which_the_board_only_reads(world: World):
@@ -1626,7 +1732,7 @@ def test_up_as_root_fails_before_the_start_when_the_board_user_s_ids_are_no_numb
     world.fake.on("id -u", stdout=answer)
     result = world.run(demo, "up")
     assert result.code == 1
-    assert "could not give the board's user the checkout's .demo" in result.err
+    assert "could not give the board's user the app's folder" in result.err
     assert "not its user's and group's ids" in result.err
     assert world.given == [] and world.started() == [] and not world.up_file.exists()
 

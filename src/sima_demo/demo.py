@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shlex
+import stat
 import sys
 import time
 from collections import deque
@@ -64,6 +65,7 @@ DEFAULT_PYTHON = "~/pyneat/bin/python"
 PROGRESS_EVERY_S = 15
 APP_LOG_TAIL = 20  # lines of the app's log shown when it ends while starting
 DEFAULT_LOG_LINES = 50
+APP_LOG = "logs/app.log"  # in the app's state folder
 DOWN_UNREACHABLE = "DOWN (the board does not answer)"
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")  # up sets these
@@ -440,7 +442,7 @@ class _Session:
         return None
 
     def _start(self, ctx: Context, own_env: Mapping[str, str]) -> UpRecord:
-        """Copy (copy mode), give the board user the checkout's .demo (nfs, as root), place the
+        """Copy (copy mode), give the board user the app's folder (nfs, as root), place the
         base, record and start the app with `own_env` (the demo's env, evaluated by the caller
         before anything changes)."""
         pushed = transport = None
@@ -451,11 +453,10 @@ class _Session:
             except (BoardUnreachable, CommandFailed) as error:
                 raise Failed(f"could not copy the checkout to the board: {error}") from error
         try:
-            ctx.give_state_to_board()
+            ctx.give_app_folder_to_board()
         except PREPARE_ERRORS as error:
             raise Failed(
-                f"could not give the board's user the checkout's .demo, where the app writes: "
-                f"{error}"
+                f"could not give the board's user the app's folder {ctx.app_folder}: {error}"
             ) from error
         try:
             ctx.place_base()
@@ -515,7 +516,7 @@ class _Session:
         assignments = " ".join(f"{name}={q(value)}" for name, value in env.items())
         python_path = f'PYTHONPATH={q(ctx.base_dir)}"${{PYTHONPATH:+:$PYTHONPATH}}"'
         logs = f"{record.state_dir}/logs"
-        log = q(f"{logs}/app.log")
+        log = q(f"{record.state_dir}/{APP_LOG}")
         header = q(f"--- {record.started}: ./demo.py up on {describe(record.board)}")
         return (
             f"cd {q(record.board_dir + '/board')} || exit 1; "
@@ -681,9 +682,11 @@ class _Session:
 
     def _app_log(self, record: UpRecord | None, lines: int) -> str:
         """The app's last `lines` log lines: on the host unless up copied the checkout."""
-        if record is None or record.mode == "nfs":
-            return _tail(self.state / "logs" / "app.log", lines, "app")
-        path = f"{record.state_dir}/logs/app.log"
+        if record is None:
+            return _tail(Path(Layout.nfs(str(self.host.checkout)).state_dir, APP_LOG), lines, "app")
+        if record.mode == "nfs":
+            return _tail(Path(record.state_dir, APP_LOG), lines, "app")
+        path = f"{record.state_dir}/{APP_LOG}"
         ctx = self._recorded(record)
         try:
             result = ctx.remote.run(f"tail -n {lines} -- {shlex.quote(path)}", check=False)
@@ -698,8 +701,23 @@ class _Session:
 
 
 def _tail(path: Path, lines: int, part: str) -> str:
+    """The last `lines` lines of the log `path`, a plain file read without following a symlink
+    at it or its folder and without waiting on a pipe: the app's folder may belong to the board
+    user."""
     try:
-        with path.open(errors="replace") as file:
-            return "".join(deque(file, maxlen=lines))
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            log = os.open(path.name, flags, dir_fd=folder)
+        finally:
+            os.close(folder)
     except FileNotFoundError:
         raise Failed(f"no {part} log yet") from None
+    except OSError as error:
+        raise Failed(
+            f"cannot read the {part} log {path}: {error.strerror} (a symlink is not followed)"
+        ) from None
+    with open(log, errors="replace") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise Failed(f"cannot read the {part} log {path}: it is no plain file")
+        return "".join(deque(file, maxlen=lines))

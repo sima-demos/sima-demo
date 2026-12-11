@@ -120,7 +120,7 @@ Up on another board than the running one is refused: `down` first.
 `setup` probes how the board gets the demo:
 
 - `nfs`: the board sees the checkout at the same path (`<checkout>/board/<app>/__main__.py`). The
-  app runs straight from it and writes into the checkout's `.demo`.
+  app runs straight from it and writes into the checkout's `.demo/app`.
 - `copy`: the board does not see it. `up` copies the checkout to `<home>/sima-demo/<demo-name>` on
   the board (or `<folder>/<demo-name>` for a named board with `folder`), with rsync when both ends
   have it, else a tar stream over ssh. `status` names the mode and the transport. Never under
@@ -131,17 +131,29 @@ and `lib` (the board-side base). A change in the checkout is copied again by the
 interrupted copy is copied in full again.
 
 Everything the library deletes goes through `sima_demo.safety`, which refuses anything not strictly
-inside `<checkout>/.demo` on the host or the demo's board folder on the board.
+inside `<checkout>/.demo` on the host (and refuses the app's folder, `.demo/app`) or the demo's board
+folder on the board.
 
 ### Running as root in the SDK container
 
 The Neat SDK container runs `./demo.py` as root, and the host's NFS export of the workspace to the
 board keeps root as root (`no_root_squash`): in nfs mode, what root makes in the checkout is root's
 on the board too. The board's user (such as `sima`) then could neither write the app's log into a
-root-owned `.demo` nor read a file only its owner may read, such as a page's key (`0600`). So when
-`./demo.py` runs as root and the checkout is nfs, `up` gives the board's user (its user and group
-ids, asked once per run) the folders the app writes to: the checkout's `.demo` and `.demo/logs`,
-before the app starts. A demo whose own steps make such files in the checkout calls
+root-owned folder nor read a file only its owner may read, such as a page's key (`0600`).
+
+So the board writes to one folder only, the app's: `.demo/app` (`DEMO_STATE_DIR`, with its
+`logs/app.log`). When `./demo.py` runs as root and the checkout is nfs, `up` gives that folder and
+its `logs` to the board's user (its user and group ids, asked once per run) before the app starts:
+it makes them inside `.demo` when the folder is not there yet (in one that is, it makes nothing: the
+app's start makes `logs`), checks that each is a folder exactly where it should be (no symlink) and
+changes the owner of `logs` first and of the folder last, never through a symlink. Everything else
+in `.demo` stays root's: the lock, `up.json`, `logs/setup.log`, the board-side base in `board-lib`,
+downloads and tools. That is the boundary: after giving the app's folder away, the library makes,
+writes and deletes nothing in it (its guarded deletes refuse it), and `./demo.py logs app` reads the
+log there without following a symlink. As any other user, or in copy mode (the board then owns its
+copy on the board), nothing is given and nothing checked.
+
+A demo whose own steps make files the app reads in the checkout calls
 `ctx.give_to_board(path, ...)` for them, e.g. for its key and certificate:
 
 ```python
@@ -329,7 +341,7 @@ the background, with:
 |---|---|
 | `DEMO_INSTANCE` | `up`'s mark for this start; the page's health answers with it, and `down` finds the app's processes by it. |
 | `DEMO_PORT` | The page's port (`page_port`). |
-| `DEMO_STATE_DIR` | The folder the app may write to on the board; its log is `logs/app.log` there. The checkout's `.demo` (nfs) or the board folder's `state` (copy). |
+| `DEMO_STATE_DIR` | The folder the app may write to on the board; its log is `logs/app.log` there. The checkout's `.demo/app` (nfs) or the board folder's `state` (copy). |
 | `PYTHONPATH` | The board-side base first, then what the board had. |
 | what `env` returns | The demo's own: a name of letters, digits and `_`, none of the four above. |
 
