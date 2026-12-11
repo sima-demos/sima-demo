@@ -172,6 +172,41 @@ Ready-made steps, in `sima_demo.steps`:
 | `models.release_models(manifest, repo, tag)` | The packages a manifest pins, from a GitHub release. |
 | `page.node(version, sha256)` | A Node for the page's build (the container's, or a checked download). |
 | `page.page(build_dir="ui")` | The page is built (`npm ci`, `npm run build`) when its inputs changed. |
+| `cmake.cmake_cross(source, target, build_dir="board/build", toolchain=None)` | A C++ program is built for the board with CMake when its inputs changed (see [A C++ program](#a-c-program)). |
+
+### A C++ program
+
+`cmake_cross("board/inference", "my-inference")` builds the CMake project in the checkout's
+`board/inference` (its `CMakeLists.txt`) for the board and puts the program `my-inference` into the
+checkout's `board/build/my-inference` (`build_dir`), where the app finds it on the board: straight
+from the checkout (nfs) or in its copy. The step is named after the target, and its problems point
+to your README's section "Build".
+
+The build runs on the host, in the Neat SDK container: its login shell (`bash -l`) sets the cross
+compiler and its flags (`CXX`, `CXXFLAGS`, `LDFLAGS`, `SYSROOT`, pkg-config's variables), which
+CMake takes from the environment. Without `$CXX` the fix says so and builds nothing, so that no
+program for the host ends up on the board. `toolchain="cmake/aarch64.cmake"` (a path in the
+checkout) passes a toolchain file as `CMAKE_TOOLCHAIN_FILE` instead; it may name the compiler
+itself.
+
+setup builds again when a file in the source folder, the toolchain file or one of those variables
+(`sima_demo.steps.cmake.BUILD_ENV`) changed. Every build configures a fresh build tree in
+`.demo/cmake/<target>` (CMake keeps the environment of its first configure) and replaces the
+program only once it is built, so a failed build leaves the last one and builds again next time.
+The CMakeLists.txt leaves the program's output folder to the step (no
+`RUNTIME_OUTPUT_DIRECTORY` of its own):
+
+```cmake
+cmake_minimum_required(VERSION 3.16)
+project(my_inference CXX)
+set(CMAKE_CXX_STANDARD 20)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET gstreamer-1.0 opencv4)
+add_executable(my-inference main.cpp)
+target_link_libraries(my-inference PRIVATE PkgConfig::DEPS sima_neat)
+```
+
+A demo without C++ leaves the step out and needs neither CMake nor the cross compiler.
 
 ## Settings
 

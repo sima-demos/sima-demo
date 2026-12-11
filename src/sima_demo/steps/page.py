@@ -7,17 +7,22 @@ version and sha256, in the checkout's `.demo/tools`. The page: `npm ci` when its
 
 from __future__ import annotations
 
-import hashlib
 import os
 import platform
 import re
 import shutil
-from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sima_demo.steps import Problem, StepFailed
-from sima_demo.steps._files import SHA256, checkout_file, sha256_of
+from sima_demo.steps._files import (
+    SHA256,
+    checkout_file,
+    hash_files,
+    read_value,
+    sha256_of,
+    write_value,
+)
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -130,37 +135,19 @@ def node(version: str, sha256: dict[str, str]):
     return _Node(version, sha256)
 
 
-def _hash_files(folder: Path, paths: Iterable[Path]) -> str:
-    """One hash of the files' paths (inside `folder`) and contents; missing files are left out."""
-    digest = hashlib.sha256()
-    for path in sorted({path for path in paths if path.is_file()}):
-        entry = f"{path.relative_to(folder).as_posix()}\0{sha256_of(path)}\n"
-        digest.update(entry.encode("utf-8", errors="surrogateescape"))
-    return digest.hexdigest()
-
-
 def deps_hash(ui: Path) -> str:
     """What the page's packages depend on: a change means `npm ci` again. The kit may come as a
     tarball in vendor/ or from a registry."""
-    return _hash_files(ui, [ui / "package-lock.json", *ui.glob("vendor/*.tgz")])
+    return hash_files(ui, [ui / "package-lock.json", *ui.glob("vendor/*.tgz")])
 
 
 def inputs_hash(ui: Path) -> str:
     """What the page's build depends on: a change means building again."""
     sources = [path for folder in ("src", "public") for path in (ui / folder).rglob("*")]
     configs = [ui / "package.json", ui / "package-lock.json", ui / "angular.json"]
-    return _hash_files(
+    return hash_files(
         ui, [*sources, *configs, *ui.glob("tsconfig*.json"), *ui.glob("vendor/*.tgz")]
     )
-
-
-def _read(path: Path) -> str | None:
-    return path.read_text().strip() if path.is_file() else None
-
-
-def _write(path: Path, value: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(value + "\n")
 
 
 class _Page:
@@ -180,7 +167,7 @@ class _Page:
             return Problem(self._missing(), self.readme)
         dist = ui / "dist"
         built = dist.is_dir() and any(dist.rglob("index.html"))
-        if built and _read(ctx.host_state / PAGE_HASH) == inputs_hash(ui):
+        if built and read_value(ctx.host_state / PAGE_HASH) == inputs_hash(ui):
             return None
         return Problem("the page is not built, or its sources changed since", self.readme)
 
@@ -196,13 +183,13 @@ class _Page:
         npm_hash, page_hash = ctx.host_state / NPM_HASH, ctx.host_state / PAGE_HASH
         env = {"PATH": f"{bin}{os.pathsep}{ctx.host.environ.get('PATH', os.defpath)}"}
         ctx.say("  building the page")
-        if _read(npm_hash) != deps or not (ui / "node_modules").is_dir():
+        if read_value(npm_hash) != deps or not (ui / "node_modules").is_dir():
             ctx.delete_host_if_present(npm_hash)  # a failed install installs again
             ctx.run_logged(["npm", "ci", "--no-audit", "--no-fund"], cwd=ui, env=env)
-            _write(npm_hash, deps)
+            write_value(npm_hash, deps)
         ctx.delete_host_if_present(page_hash)  # a failed build builds again
         ctx.run_logged(["npm", "run", "build"], cwd=ui, env=env)
-        _write(page_hash, inputs)
+        write_value(page_hash, inputs)
 
 
 def page(build_dir: str = "ui"):
