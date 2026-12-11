@@ -149,11 +149,16 @@ checks that each is a folder exactly where it should be (no symlink) and changes
 first and of the folder last, never through a symlink. A folder the board's user owns already is
 left alone (the app's start makes `logs` in it); one another user owns (another board's) is refused:
 `./demo.py down`, then remove `.demo/app`. Everything else in `.demo` stays root's: the lock,
-`up.json`, `logs/setup.log`, the board-side base in `board-lib`, downloads and tools. That is the
-boundary: after giving the app's folder away, the library makes, writes and deletes nothing in it
-(its guarded deletes refuse it), and `./demo.py logs app` reads the log there without following a
-symlink. As any other user, or in copy mode (the board then owns its copy on the board), nothing is
-given and nothing checked.
+`up.json`, `logs/setup.log`, the board-side base in `board-lib`, downloads and tools. Once the
+folder is given, the library makes, writes, deletes and re-owns nothing in it (its guarded deletes
+refuse it), and `./demo.py logs app` only reads the log there, without following a symlink. As any
+other user, or in copy mode (the board then owns its copy on the board), nothing is given and
+nothing checked.
+
+The board's user is trusted: on a DevKit it usually has the uid of the checkout's owner and `sudo`,
+and the export keeps root as root, so it can write the checkout and act as root on it anyway. The
+split keeps the app working (it can write its log and read its key) and root's own files to root;
+it is not a security boundary.
 
 sima-demo v0.2.4 gave the whole `.demo` and `.demo/logs` to the board's user. As root, `setup` and
 `up` refuse such a `.demo` (one that someone else than root and the checkout's owner owns): run
