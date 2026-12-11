@@ -1,10 +1,13 @@
 """A demo-style test of one custom step with `sima_demo.testing`: no board, a stubbed host tool."""
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from sima_demo import Demo, StepFailed
+from sima_demo.safety import UnsafeDelete
 from sima_demo.testing import (
     BOARD_ADDRESS,
     CheckoutRemover,
@@ -87,7 +90,7 @@ def test_host_time_moves_only_when_the_code_sleeps(tmp_path):
 )
 def test_the_test_remover_refuses_paths_that_leave_the_checkout(tmp_path, inside):
     remover = CheckoutRemover(tmp_path / "checkout")
-    with pytest.raises(AssertionError, match="a test deletes only inside its checkout"):
+    with pytest.raises(UnsafeDelete, match="a test deletes only inside its checkout"):
         remover.check(f"{tmp_path / 'checkout'}/{inside}")
     assert remover.removed == []
 
@@ -97,7 +100,7 @@ def test_the_test_remover_refuses_a_path_through_a_symlink_out_of_the_checkout(t
     (tmp_path / "elsewhere").mkdir()
     (tmp_path / "checkout" / "link").symlink_to(tmp_path / "elsewhere")
     remover = CheckoutRemover(tmp_path / "checkout")
-    with pytest.raises(AssertionError, match="a test deletes only inside its checkout"):
+    with pytest.raises(UnsafeDelete, match="a test deletes only inside its checkout"):
         remover.check(str(tmp_path / "checkout" / "link" / "file"))
     assert remover.check(str(tmp_path / "checkout" / "link")) == str(
         tmp_path / "checkout" / "link"
@@ -131,3 +134,27 @@ def test_the_test_context_has_the_demos_settings_with_the_ones_given(tmp_path):
     demo = Demo("cat-demo", "cat_app", steps=[], settings={"cats": "3", "dogs": "0"})
     ctx = make_context(demo, tmp_path / "checkout", settings={"dogs": "1"})
     assert ctx.settings == {"cats": "3", "dogs": "1"}
+
+
+def test_the_test_remover_refuses_also_when_python_drops_asserts(tmp_path):
+    """`python -O` strips asserts: the refusal must not be one. Only `check` runs, on a string."""
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from sima_demo.safety import UnsafeDelete\n"
+        "from sima_demo.testing import CheckoutRemover\n"
+        "checkout = Path(sys.argv[1])\n"
+        "try:\n"
+        "    CheckoutRemover(checkout).check(f'{checkout}/../elsewhere')\n"
+        "except UnsafeDelete:\n"
+        "    print('refused')\n"
+        "else:\n"
+        "    print('accepted')\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-O", "-c", code, str(tmp_path / "checkout")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert done.stdout == "refused\n"

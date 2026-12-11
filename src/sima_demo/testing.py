@@ -31,6 +31,7 @@ from sima_demo.boards import Board
 from sima_demo.context import Context, Host
 from sima_demo.demo import Demo
 from sima_demo.remote import Completed, run_process
+from sima_demo.safety import UnsafeDelete
 
 __all__ = [
     "BOARD_ADDRESS",
@@ -180,8 +181,8 @@ class Clock:
 
 @dataclass
 class CheckoutRemover:
-    """The host's remover for a test: deletes a path only strictly inside `checkout` (`check`)
-    and records each path it deleted in `removed`."""
+    """The host's remover for a test: deletes a path only strictly inside `checkout` (`check`,
+    which raises UnsafeDelete otherwise) and records each path it deleted in `removed`."""
 
     checkout: Path
     removed: list[str] = field(default_factory=list)
@@ -190,14 +191,16 @@ class CheckoutRemover:
         """`path`, when it is strictly inside the checkout: absolute, without `..`, and inside
         once the folders above it are resolved (a symlink in them may lead out; the last part
         may be a symlink, which a delete removes without following)."""
-        refused = f"a test deletes only inside its checkout ({self.checkout}), not {path!r}"
-        assert isinstance(path, str) and os.path.isabs(path), refused
-        assert ".." not in path.split("/"), refused
-        normalised = os.path.normpath(path)
-        parent, name = os.path.split(normalised)
+        refused = UnsafeDelete(
+            f"a test deletes only inside its checkout ({self.checkout}), not {path!r}"
+        )
+        if not (isinstance(path, str) and os.path.isabs(path)) or ".." in path.split("/"):
+            raise refused
+        parent, name = os.path.split(os.path.normpath(path))
         resolved = Path(os.path.realpath(parent)) / name
         root = Path(os.path.realpath(self.checkout))
-        assert name and resolved != root and resolved.is_relative_to(root), refused
+        if not name or resolved == root or not resolved.is_relative_to(root):
+            raise refused
         return path
 
     def __call__(self, path: str) -> None:
