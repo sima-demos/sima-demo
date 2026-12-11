@@ -32,6 +32,7 @@ import re
 import ssl
 import sys
 import threading
+import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -167,11 +168,17 @@ class PageServer(ThreadingHTTPServer):
         self._listeners: list[_Listener] = []
         # Held by `publish` and `subscribe`. An app that keeps events to replay in `initial_events`
         # appends and publishes them while holding it, so a new page gets each event exactly once.
+        # `initial_events` and each `every`'s `make_event` run under it (when a page connects), so
+        # they must not take a lock the app holds while it calls `publish`: that is a lock-order
+        # deadlock.
         self.events_lock = threading.RLock()
         self._tickers: list[tuple[float, Callable[[], dict], bool]] = []
+        self._ticker_threads: list[threading.Thread] = []
         self._started = False
 
     def start(self) -> "PageServer":
+        if self._started:
+            raise RuntimeError("the page server is already started")
         self._started = True
         threading.Thread(
             target=self.serve_forever, args=(0.05,), name="page-server", daemon=True
@@ -195,15 +202,31 @@ class PageServer(ThreadingHTTPServer):
         def run():
             while not self.stopping.wait(interval_s):
                 if self.listening() or not only_while_listening:
-                    self.publish(make_event())
+                    event = self._tick(make_event)
+                    if event is not None:
+                        self.publish(event)
 
-        threading.Thread(target=run, name="page-events", daemon=True).start()
+        thread = threading.Thread(target=run, name="page-events", daemon=True)
+        self._ticker_threads.append(thread)
+        thread.start()
+
+    @staticmethod
+    def _tick(make_event: Callable[[], dict]) -> dict | None:
+        """`make_event()`, or None after logging why it raised: one bad tick must not end the
+        ticker, nor keep a page from connecting."""
+        try:
+            return make_event()
+        except Exception:
+            traceback.print_exc()
+            return None
 
     def stop(self) -> None:
         self.stopping.set()  # ends the event streams
         with self.events_lock:
             for listener in self._listeners:
                 listener.close()
+        for thread in self._ticker_threads:
+            thread.join(timeout=2)
         self.shutdown()
         self.server_close()
 
@@ -244,7 +267,8 @@ class PageServer(ThreadingHTTPServer):
         the starting events and in the queue as well, and none falls between them."""
         listener = _Listener(self.max_queued_events)
         with self.events_lock:
-            first = [*self.initial_events(), *(make() for _, make, _ in self._tickers)]
+            ticks = (self._tick(make) for _, make, _ in self._tickers)
+            first = [*self.initial_events(), *(event for event in ticks if event is not None)]
             self._listeners.append(listener)
         return listener, first
 
@@ -305,16 +329,24 @@ class _Handler(BaseHTTPRequestHandler):
                 self._page(unquote(path))
             else:
                 self._json(404, api_error("not_found", "no such route"))
-        except ApiError as error:
-            self._json(error.status, api_error(error.code, error.message))
         except (ConnectionError, TimeoutError):
             raise
+        except ApiError as error:
+            self._fail(error.status, api_error(error.code, error.message))
         except Exception:
-            self.server.handle_error(self.request, self.client_address)  # logged by the base
-            if self.headers_sent:
-                self.close_connection = True  # an answer is under way: no second status in it
-            else:
-                self._json(500, api_error("internal_error", "the demo failed to answer"))
+            self._fail(500, api_error("internal_error", "the demo failed to answer"))
+
+    def _fail(self, status: int, error: dict):
+        """Answers with `error`, unless an answer is already under way (`request.stream`, events):
+        a second status would end up in its body, so the error is only logged and the connection
+        closed."""
+        if self.headers_sent:
+            self.server.handle_error(self.request, self.client_address)
+            self.close_connection = True
+        else:
+            if status == 500:
+                self.server.handle_error(self.request, self.client_address)  # logged by the base
+            self._json(status, error)
 
     def _health(self) -> dict:
         """The app's health with `instance` (and `error`). An app whose health raises is not ready,

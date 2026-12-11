@@ -493,3 +493,62 @@ def test_the_page_does_not_leave_its_folder(page_dir, tmp_path, served):
     assert get(served + "/linked/secret.txt")[0] == 404
     # `//etc/passwd` reads as a host and a path `/passwd`: the page's route, not the file
     assert get(served + "//etc/passwd")[2] == b"<html>index</html>"
+
+
+def test_an_api_error_after_the_headers_adds_no_second_status(page_dir):
+    def refuses_midway(request):
+        out = request.stream(200, "text/plain")
+        out.write(b"partial")
+        out.flush()
+        raise ApiError(503, "late", "too late")
+
+    server, _ = start(page_dir, routes={("GET", "/api/half"): refuses_midway})
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1])) as client:
+            client.sendall(b"GET /api/half HTTP/1.0\r\n\r\n")
+            answer = b""
+            while chunk := client.recv(4096):
+                answer += chunk
+        assert answer.startswith(b"HTTP/1.0 200")
+        assert answer.endswith(b"partial")
+        assert answer.count(b"HTTP/1.") == 1
+    finally:
+        server.stop()
+
+
+def test_stop_ends_the_tickers(page_dir):
+    server, _ = start(page_dir)
+    server.every(0.01, lambda: {"type": "stats"}, only_while_listening=False)
+    tickers = [t for t in threading.enumerate() if t.name == "page-events"]
+    assert tickers
+    server.stop()
+    assert not any(t.is_alive() for t in tickers)
+
+
+def test_a_failing_make_event_is_logged_and_the_ticker_goes_on(page_dir, capfd):
+    calls = []
+
+    def make_event():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("sensor gone")
+        return {"type": "stats", "n": len(calls)}
+
+    server, url = start(page_dir)
+    server.every(0.02, make_event, only_while_listening=False)
+    try:
+        # connecting works although the first value fails; the later ticks arrive
+        with urllib.request.urlopen(url + "/api/events", timeout=5) as stream:
+            assert read_events(stream, 1)[0]["type"] == "stats"
+    finally:
+        server.stop()
+    assert "sensor gone" in capfd.readouterr().err
+
+
+def test_start_twice_is_refused(page_dir):
+    server, _ = start(page_dir)
+    try:
+        with pytest.raises(RuntimeError, match="already started"):
+            server.start()
+    finally:
+        server.stop()
