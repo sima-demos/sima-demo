@@ -140,9 +140,8 @@ board keeps root as root (`no_root_squash`): in nfs mode, what root makes in the
 on the board too. The board's user (such as `sima`) then could neither write the app's log into a
 root-owned `.demo` nor read a file only its owner may read, such as a page's key (`0600`). So when
 `./demo.py` runs as root and the checkout is nfs, `up` gives the board's user (its user and group
-ids, asked once per run) what the board writes or reads of the library's: the checkout's `.demo` and
-`.demo/logs`, and the board-side base in `.demo/board-lib` with every folder and file in it, before
-the app starts. A demo whose own steps make such files in the checkout calls
+ids, asked once per run) the folders the app writes to: the checkout's `.demo` and `.demo/logs`,
+before the app starts. A demo whose own steps make such files in the checkout calls
 `ctx.give_to_board(path, ...)` for them, e.g. for its key and certificate:
 
 ```python
@@ -155,7 +154,8 @@ def make_certificate(ctx):
 Paths are absolute or relative to the checkout and must exist and lie inside it once resolved (a
 symlink leading out is refused); each gets a plain `chown`, never a recursive one. As any other
 user, or in copy mode (the board then owns its copy), nothing changes and the board is not asked.
-Files the board only reads and anyone may read (models, a built program) are left as they are.
+Files the board only reads and anyone may read (the board-side base in `.demo/board-lib`, models,
+a built program) are left as they are.
 
 ## Writing a step
 

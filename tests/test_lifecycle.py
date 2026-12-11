@@ -1564,38 +1564,27 @@ def id_probes(world: World) -> list[str]:
     return [command for command in world.fake.remote_commands if "id -u" in command]
 
 
-def base_paths(folder: Path) -> list[str]:
-    """`folder` and the folders and files in it, without Python's caches."""
-    paths = [folder, *folder.rglob("*")]
-    return sorted(str(path) for path in paths if "__pycache__" not in path.parts)
-
-
-def test_up_as_root_in_nfs_mode_gives_the_board_user_the_demo_folder_its_logs_and_the_base(
-    world: World,
-):
+def test_up_as_root_in_nfs_mode_gives_the_board_user_the_demo_folder_and_its_logs(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)
     as_root(world)
     assert world.run(demo, "up").code == 0
     state = world.checkout / ".demo"
-    expected = [str(state), str(state / "logs"), *base_paths(state / "board-lib")]
-    assert sorted(path for path, *_ in world.given) == sorted(expected)
+    assert sorted(path for path, *_ in world.given) == [str(state), str(state / "logs")]
     assert {(uid, gid, starts) for _, uid, gid, starts in world.given} == {(1001, 1002, 0)}
     assert id_probes(world) == ["id -u && id -g"]  # asked once
     assert world.started()
 
 
-def test_up_as_root_gives_the_base_again_with_every_start(world: World):
+def test_up_as_root_never_gives_the_base_which_the_board_only_reads(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)
     as_root(world)
     world.run(demo, "up")
-    world.given.clear()
-    assert world.run(demo, "up").code == 0  # adopts the running app: nothing changes
-    assert world.given == []
-    world.app = None
+    world.app = None  # a new start places the base again
     assert world.run(demo, "up").code == 0
-    assert str(world.checkout / ".demo" / "board-lib") in [path for path, *_ in world.given]
+    base = world.checkout / ".demo" / "board-lib"
+    assert not [path for path, *_ in world.given if Path(path).is_relative_to(base)]
 
 
 def test_up_gives_nothing_when_the_host_does_not_run_as_root(world: World):

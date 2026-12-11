@@ -53,7 +53,6 @@ HOST_STATE = ".demo"  # in the checkout: the lock, the up record, logs, download
 NFS_BASE = "board-lib"
 # The board-side base as installed with this library; never imported on the host.
 BASE_PACKAGE = Path(importlib.util.find_spec("sima_demo_board").submodule_search_locations[0])
-BASE_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc")  # what is not copied of the base
 # The board user's ids, which a host running as root gives what the board reads and writes.
 BOARD_IDS = "id -u && id -g"
 NO_ID = 2**32 - 1  # (uid_t)-1, which chown reads as "leave as it is"; ids are below it
@@ -76,19 +75,6 @@ def remove_path(path: str) -> None:
         shutil.rmtree(path)
     else:
         os.unlink(path)
-
-
-def base_paths() -> list[Path]:
-    """The base's folders and files as `place_base` copies them (`BASE_IGNORE` left out), relative
-    to the folder that holds the package: `sima_demo_board`, then what is in it."""
-    paths = []
-    for folder, folders, files in os.walk(BASE_PACKAGE):
-        ignored = BASE_IGNORE(folder, folders + files)
-        folders[:] = sorted(name for name in folders if name not in ignored)
-        relative = Path(folder).relative_to(BASE_PACKAGE.parent)
-        paths.append(relative)
-        paths += [relative / name for name in sorted(files) if name not in ignored]
-    return paths
 
 
 @contextmanager
@@ -456,19 +442,22 @@ class Context:
 
         The base is staged in the checkout's `.demo/board-lib`, which is `base_dir` in nfs mode:
         copied into a fresh `board-lib.partial`, which replaces `board-lib` only once it is
-        complete; then the board user gets it (`give_to_board`). In copy mode up then copies it
-        to the board folder's `lib` the way it copies the checkout.
+        complete. In copy mode up then copies it to the board folder's `lib` the way it copies
+        the checkout. The board only reads it: it is not given to the board user.
         """
         staged = self.host_state / NFS_BASE
         partial = staged.with_name(f"{NFS_BASE}.partial")
         old = staged.with_name(f"{NFS_BASE}.old")
         for leftover in (partial, old):
             self.delete_host_if_present(leftover)
-        shutil.copytree(BASE_PACKAGE, partial / BASE_PACKAGE.name, ignore=BASE_IGNORE)
+        shutil.copytree(
+            BASE_PACKAGE,
+            partial / BASE_PACKAGE.name,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         if os.path.lexists(staged):
             os.rename(staged, old)
         os.rename(partial, staged)
         self.delete_host_if_present(old)
-        self.give_to_board(staged, *(staged / path for path in base_paths()))
         if self.mode == "copy":
             self._transfer.push(staged, (), board_folder=self.layout.root, into=BOARD_BASE)
