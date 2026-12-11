@@ -228,8 +228,7 @@ def make_demo(world: World, **options) -> tuple[Demo, Parts]:
             "DEMO_INSIGHT_OFFER_URL": (
                 f"https://{ctx.host_address}:9900/api/channels/{{channel}}/offer"
             ),
-            "DEMO_CHANNEL": ctx.settings["CHANNEL"],
-            "DEMO_PORT": str(ctx.demo.page_port),
+            "DEMO_CHANNEL": ctx.settings["channel"],
         },
     )
     options.setdefault("status_parts", [parts.insight, parts.source])
@@ -237,7 +236,7 @@ def make_demo(world: World, **options) -> tuple[Demo, Parts]:
         "demo-template",
         "tracker_demo",
         steps=[Pairing(), parts.insight],
-        settings={"CHANNEL": "0"},
+        settings={"channel": "0"},
         **options,
     )
 
@@ -295,7 +294,10 @@ def test_usage(world: World):
         ["up", "--board"],
         ["logs", "nothing"],
         ["up", "app"],
-        ["up", "--set", "CHANNEL"],
+        ["up", "--set", "channel"],
+        ["status", "--set", "channel=1"],
+        ["down", "--set", "channel=1"],
+        ["logs", "--set", "channel=1"],
         ["up", "--set", "NOWHERE=1"],
     ):
         result = world.run(demo, *args)
@@ -312,8 +314,36 @@ def test_settings_from_the_environment_and_the_command_line(world: World):
     assert "DEMO_CHANNEL=2 " in world.started()[0]
     assert world.run(demo, "down").code == 0
     channel = "it's 3"
-    assert world.run(demo, "up", "--set", f"CHANNEL={channel}").code == 0
+    assert world.run(demo, "up", "--set", f"channel={channel}").code == 0
     assert f"DEMO_CHANNEL={shlex.quote(channel)} " in world.started()[-1]
+
+
+@pytest.mark.parametrize("key", ["Channel", "CHANNEL", "a-b", "a.b", ""])
+def test_a_setting_is_named_so_that_its_environment_variable_sets_it(world: World, key: str):
+    with pytest.raises(ValueError, match="setting"):
+        Demo("demo-template", "tracker_demo", steps=[], settings={key: "0"})
+
+
+def test_a_checkout_without_the_demos_board_app_is_refused(world: World):
+    demo, _ = make_demo(world)
+    (world.checkout / "board" / "tracker_demo" / "__main__.py").unlink()
+    for verb in ("setup", "up", "down", "status", "logs"):
+        result = world.run(demo, verb)
+        assert result.code == 1, verb
+        assert result.err == (
+            f"demo.py: {world.checkout} is not the checkout of demo-template: it has no "
+            "board/tracker_demo/__main__.py (run the demo's own ./demo.py)\n"
+        )
+    assert world.fake.calls == [] and not (world.checkout / ".demo").exists()
+
+
+def test_a_host_error_is_one_line(world: World):
+    demo, _ = make_demo(world)
+    (world.checkout / ".demo").write_text("not a folder")
+    result = world.run(demo, "setup")
+    assert result.code == 1
+    assert result.err.startswith("demo.py: [Errno 17] File exists: ")
+    assert result.err.count("\n") == 1
 
 
 # --- setup ----------------------------------------------------------------------------------------
@@ -654,14 +684,55 @@ def test_up_records_the_settings_that_status_and_down_use(world: World):
         name = "channel"
 
         def status(self, ctx: Context) -> str:
-            return f"OK on {ctx.settings['CHANNEL']}"
+            return f"OK on {ctx.settings['channel']}"
 
     demo, _ = make_demo(world, status_parts=[Channel()])
     ready(world, demo)
-    assert world.run(demo, "up", "--set", "CHANNEL=3").code == 0
-    assert load_up(world.up_file).settings == {"CHANNEL": "3"}
+    assert world.run(demo, "up", "--set", "channel=3").code == 0
+    assert load_up(world.up_file).settings == {"channel": "3"}
     world.environ["SIMA_DEMO_CHANNEL"] = "4"
-    assert "channel    OK on 3" in world.run(demo, "status", "--set", "CHANNEL=5").lines
+    assert "channel    OK on 3" in world.run(demo, "status").lines
+
+
+def test_up_starts_the_app_again_when_the_settings_changed(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    first = world.app
+    world.clear_calls()
+    result = world.run(demo, "up", "--set", "channel=3")
+    assert result.code == 0, result.out + result.err
+    assert "the settings changed since up started the demo: stopping it" in result.lines
+    assert world.kills() == [f"kill -TERM {PID}"]
+    [started] = world.started()
+    assert "DEMO_CHANNEL=3 " in started and world.app not in (None, first)
+    assert load_up(world.up_file).settings == {"channel": "3"}
+    world.clear_calls()
+    again = world.run(demo, "up", "--set", "channel=3")  # the same settings: kept running
+    assert again.code == 0 and world.started() == [] and world.kills() == []
+
+
+@pytest.mark.parametrize("name", ["BAD NAME", "1X", "DEMO_INSTANCE", "DEMO_PORT", "PYTHONPATH"])
+def test_an_env_the_demo_cannot_set_fails_before_anything_is_copied_or_recorded(
+    world: World, name: str
+):
+    demo, _ = make_demo(world, env=lambda ctx: {name: "x"})
+    ready(world, demo)
+    copy_mode(world)
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert result.err == f"demo.py: the demo's env cannot set {name!r}\n"
+    assert world.started() == [] and not world.up_file.exists()
+    assert not [argv for argv in world.fake.host_commands if argv[0] in ("rsync", "bash")]
+
+
+def test_an_up_whose_host_address_is_unusable_fails_before_it_starts(world: World):
+    world.pairing.write_text(PAIRING.replace(f"export CONTAINER_HOST_IP={HOST_IP}\n", ""))
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    result = world.run(demo, "up")
+    assert result.code == 1 and "SSH_CLIENT" in result.err and "is empty" in result.err
+    assert world.started() == [] and not world.up_file.exists()
 
 
 # --- down -----------------------------------------------------------------------------------------

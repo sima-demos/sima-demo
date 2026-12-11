@@ -14,7 +14,7 @@ USAGE = """\
 Usage: ./demo.py setup [--check] [--board BOARD] [--set KEY=VALUE]...
        ./demo.py up    [--board BOARD] [--set KEY=VALUE]...
        ./demo.py down
-       ./demo.py status [--set KEY=VALUE]...
+       ./demo.py status
        ./demo.py logs  [app|setup]
 
   setup    The one-time work and the checks of what the demo needs (the board, its Neat, Insight,
@@ -23,8 +23,9 @@ Usage: ./demo.py setup [--check] [--board BOARD] [--set KEY=VALUE]...
            that says more, and exits 0 when all is ready.
   up       Runs setup when something is missing, starts the demo on the board, waits until its
            first results arrive and prints the page's address. Up again changes nothing while the
-           demo runs; a demo that died is started again. Up on another board than the running
-           one is refused: down first.
+           demo runs as it was started; a demo that died, or whose settings or copied checkout
+           changed, is started again. Up on another board than the running one is refused: down
+           first.
   down     Stops what up started, also after a crash or a Ctrl-C of up. Nothing up is no error.
   status   One line per part (OK, STARTING, FAILING or DOWN) and the page's address. Exit 0 when
            all OK.
@@ -40,7 +41,7 @@ Exit codes: 0 done, 1 failed (the message says why and what to do), 2 usage erro
 
 VERBS = ("setup", "up", "down", "status", "logs")
 TAKES_BOARD = ("setup", "up")
-TAKES_SETTINGS = ("setup", "up", "status")
+TAKES_SETTINGS = ("setup", "up")
 
 
 class UsageError(Exception):

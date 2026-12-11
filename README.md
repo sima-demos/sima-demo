@@ -53,7 +53,7 @@ the running `demo.py`.
 | Command | What it does |
 |---|---|
 | `./demo.py setup [--check]` | Runs every step's check and fixes what is missing. `--check` changes nothing: it lists what is missing, with the README section that explains it, and exits 0 when all is ready. |
-| `./demo.py up` | Runs setup, starts the app on the board, waits for the app's first results and prints the page's address. Up again while the demo runs changes nothing. |
+| `./demo.py up` | Runs setup, starts the app on the board, waits for the app's first results and prints the page's address. Up again while the demo runs changes nothing; when the settings or a copied checkout changed since, it stops the app and starts it again. |
 | `./demo.py down` | Stops what `up` started. Nothing up is no error. When the board does not answer, `down` keeps its record and says the demo may still run. |
 | `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`) and the page's address; exit 0 when all are `OK`. |
 | `./demo.py logs [app\|setup]` | The last lines of a log (`DEMO_LOG_LINES=200` for more). |

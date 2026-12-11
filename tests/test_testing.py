@@ -120,3 +120,8 @@ def test_up_and_down_of_an_app_that_never_answers_end_after_their_timeouts(tmp_p
     assert f"the demo gave no result in {ctx.demo.up_timeout_s} s" in errors
     assert "could not make sure the app stopped (processes 4242" in errors
     assert ctx.host.clock.slept >= ctx.demo.up_timeout_s + ctx.demo.stop_timeout_s
+
+
+def test_the_test_context_has_the_demos_board_app(tmp_path):
+    ctx = make(tmp_path)
+    assert (ctx.checkout / "board" / "cat_app" / "__main__.py").is_file()

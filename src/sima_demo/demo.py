@@ -64,8 +64,9 @@ PROGRESS_EVERY_S = 15
 APP_LOG_TAIL = 20  # lines of the app's log shown when it ends while starting
 DEFAULT_LOG_LINES = 50
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_STATE_DIR", "PYTHONPATH")
+RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")  # up sets these
 SETTINGS_ENV_PREFIX = "SIMA_DEMO_"
+SETTING_KEY = re.compile(r"[a-z0-9_]+")  # so that SIMA_DEMO_<KEY upper-cased> names one setting
 
 
 class Failed(Exception):
@@ -112,6 +113,12 @@ class Demo:
         if not (app.isascii() and app.isidentifier()):
             raise ValueError(f"the app {app!r} is not a Python module name")
         check_python(python)
+        for key in settings or {}:
+            if not (isinstance(key, str) and SETTING_KEY.fullmatch(key)):
+                raise ValueError(
+                    f"the setting {key!r} is not a setting name (a-z, 0-9 and '_', so that "
+                    f"{SETTINGS_ENV_PREFIX}<KEY> sets it)"
+                )
         self.name = name
         self.app = app
         self.steps: list[Step] = []
@@ -180,6 +187,7 @@ class Demo:
                 print(USAGE, end="", file=host.out)
                 return 0
             self._check_steps()
+            self._check_checkout(host.checkout)
             return _Session(self, host, args).run()
         except UsageError as error:
             if not argv:
@@ -193,12 +201,23 @@ class Demo:
             CommandFailed,
             StateError,
             UnsafeDelete,
+            OSError,  # on the host: a read-only or full disk, a .demo that is no folder
         ) as error:
             print(f"demo.py: {error}", file=host.err)
             return 1
         except KeyboardInterrupt:
             print("\ndemo.py: interrupted", file=host.err)
             return 130
+
+    def _check_checkout(self, checkout: Path) -> None:
+        """The checkout is this demo's: it has the board app. The default checkout is the running
+        script's folder, which is not the demo's when it runs from elsewhere (a REPL, a test)."""
+        app = f"board/{self.app}/__main__.py"
+        if not (checkout / app).is_file():
+            raise Failed(
+                f"{checkout} is not the checkout of {self.name}: it has no {app} (run the demo's "
+                "own ./demo.py)"
+            )
 
 
 class _Session:
@@ -351,13 +370,12 @@ class _Session:
                         f"the board does not answer at {describe(record.board)}: the demo may "
                         "still run there; ./demo.py status, or ./demo.py down when it answers"
                     ) from None
-                if pids and not self._copy_is_stale(record):
-                    self._wait_ready(recorded, record)
-                    return 0
                 if pids:
-                    self.host.say(
-                        "the checkout changed since up copied it: stopping the demo to copy it"
-                    )
+                    why = self._why_restart(record)
+                    if why is None:
+                        self._wait_ready(recorded, record)
+                        return 0
+                    self.host.say(why)
                     self._stop(recorded, record, pids)
                 else:
                     self.host.say(
@@ -368,13 +386,19 @@ class _Session:
             self._wait_ready(ctx, record)
         return 0
 
-    def _copy_is_stale(self, record: UpRecord) -> bool:
-        """True when up copied the checkout and it changed since."""
-        return record.mode == "copy" and record.pushed != copy_fingerprint(
+    def _why_restart(self, record: UpRecord) -> str | None:
+        """Why the app `record` started cannot be kept running (what up says before it stops
+        it), None when it can: the checkout up copied changed since, or the settings did."""
+        if record.mode == "copy" and record.pushed != copy_fingerprint(
             self.host.checkout, COPY_EXCLUDES
-        )
+        ):
+            return "the checkout changed since up copied it: stopping the demo to copy it"
+        if record.settings != self.settings:
+            return "the settings changed since up started the demo: stopping it"
+        return None
 
     def _start(self, ctx: Context) -> UpRecord:
+        own_env = self._own_env(ctx)  # a demo's mistake fails before anything is copied
         pushed = transport = None
         if ctx.mode == "copy":
             pushed = copy_fingerprint(self.host.checkout, COPY_EXCLUDES)
@@ -401,7 +425,7 @@ class _Session:
         )
         save_up(self.up_file, record)  # before anything starts: down finds what did
         try:
-            ctx.remote.run(self._start_command(ctx, record))
+            ctx.remote.run(self._start_command(ctx, record, own_env))
         except (BoardUnreachable, CommandFailed) as error:
             raise Failed(
                 f"could not start the app on the board ({error}): ./demo.py down cleans up "
@@ -410,15 +434,24 @@ class _Session:
         self.host.say(f"started the app on {ctx.board.host}")
         return record
 
-    def _start_command(self, ctx: Context, record: UpRecord) -> str:
+    def _own_env(self, ctx: Context) -> dict[str, str]:
+        """The variables the demo's `env` gives the app, when it may set them."""
+        own = {name: str(value) for name, value in self.demo.env(ctx).items()}
+        for name in own:
+            if not (isinstance(name, str) and ENV_NAME.fullmatch(name)) or name in RESERVED_ENV:
+                raise Failed(f"the demo's env cannot set {name!r}")
+        return own
+
+    def _start_command(self, ctx: Context, record: UpRecord, own_env: Mapping[str, str]) -> str:
         """The board command that starts the app in the background, detached from ssh."""
         q = shlex.quote
-        own = dict(self.demo.env(ctx))
-        for name in own:
-            if not ENV_NAME.fullmatch(name) or name in RESERVED_ENV:
-                raise ValueError(f"the demo's env cannot set {name!r}")
-        env = {"DEMO_INSTANCE": record.instance, **own, "DEMO_STATE_DIR": record.state_dir}
-        assignments = " ".join(f"{name}={q(str(value))}" for name, value in env.items())
+        env = {
+            "DEMO_INSTANCE": record.instance,
+            **own_env,
+            "DEMO_PORT": str(self.demo.page_port),
+            "DEMO_STATE_DIR": record.state_dir,
+        }
+        assignments = " ".join(f"{name}={q(value)}" for name, value in env.items())
         python_path = f'PYTHONPATH={q(ctx.base_dir)}"${{PYTHONPATH:+:$PYTHONPATH}}"'
         logs = f"{record.state_dir}/logs"
         log = q(f"{logs}/app.log")

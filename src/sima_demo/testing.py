@@ -231,15 +231,18 @@ def make_context(
     settings: Mapping[str, str] | None = None,
     fetch: Callable[[str], str] | None = None,
 ) -> Context:
-    """A `Context` for `demo` in the folder `checkout` (made when missing) and a board played by
-    `fake` (a new FakeBoard by default).
+    """A `Context` for `demo` in the folder `checkout` and a board played by `fake` (a new
+    FakeBoard by default). The checkout and its `board/<app>/__main__.py` are made when missing.
 
     Host time moves only when the code sleeps (`Clock`), so a wait ends after its timeout at
     once; deletes happen only inside `checkout` (`ctx.host.remover.removed` lists them). Output
     goes to `ctx.host.stdout` and `.stderr` (StringIO); `ctx.host.runner.calls` lists the host
     tools run. The board's answers are `fake`'s rules (`fake.on(...)`).
     """
-    checkout.mkdir(parents=True, exist_ok=True)
+    app = checkout / "board" / demo.app / "__main__.py"
+    if not app.exists():  # what makes `checkout` the demo's for `demo.run`
+        app.parent.mkdir(parents=True, exist_ok=True)
+        app.write_text("# the demo's board app, as make_context leaves it\n")
     fake = fake if fake is not None else FakeBoard()
     environ = {"PATH": "/usr/bin:/bin", "HOME": str(checkout)} if environ is None else environ
     clock = Clock()
