@@ -245,12 +245,26 @@ Ready-made steps, in `sima_demo.steps`:
 | `board.checkout()` | The board can run the checkout (nfs), or its folder for a copy exists. |
 | `board.neat(version)` | The board's `pyneat` has this version. |
 | `insight.insight(channel)` | Insight answers and has the channel. |
-| `insight.source(slot)` | Insight's source `src<slot>` has a stream. |
+| `insight.source(slot, codecs=None)` | Insight's source `src<slot>` has a stream, and with `codecs` (names as Insight gives them, `("h264", "h265")`) one in one of them. |
 | `models.model_browser(id, variant, file)` | A model package from the Model Browser (`sima-cli models download`). |
 | `models.release_models(manifest, repo, tag)` | The packages a manifest pins, from a GitHub release. |
 | `page.node(version, sha256)` | A Node for the page's build (the container's, or a checked download). |
 | `page.page(build_dir="ui")` | The page is built (`npm ci`, `npm run build`) when its inputs changed. |
 | `cmake.cmake_cross(source, target, build_dir="board/build", toolchain=None)` | A C++ program is built for the board with CMake when its inputs changed (see [A C++ program](#a-c-program)). |
+
+### Insight's source and its codec
+
+`source(1, codecs=("h264", "h265"))` also refuses a stream in another codec: `setup` says
+`Insight's source src1 is mjpeg video: the demo takes h264 or h265`, and `status` shows
+`DOWN (src1 is mjpeg video, not h264 or h265)`. One question to Insight serves each check and each
+status. A codec Insight does not give (or gives in another shape) is `unknown`.
+
+A demo that needs the codec itself (to put it in the app's environment, say) asks the same way:
+
+- `insight_slot(ctx, n)` is Insight's entry for source `src<n>` (a dict), `{}` when Insight has no
+  such source, `None` when it does not answer with a list of slots.
+- `slot_codec(slot)` is that entry's codec, its publisher's else its own: `"h264"`, `"h265"`, ...,
+  or `"unknown"`. It takes `None` too.
 
 ### A C++ program
 
