@@ -16,16 +16,16 @@ import os
 import platform
 import shutil
 import tarfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
-from fakes import Call, FakeBoard
+from fakes import Call, FakeBoard, HostTools
 
 from sima_demo import Context, Demo, Host, StepFailed
 from sima_demo.boards import Board
-from sima_demo.remote import Completed, run_process
+from sima_demo.remote import Completed
 from sima_demo.steps.board import checkout, neat, pairing
 from sima_demo.steps.insight import INSIGHT_URL, insight, source
 from sima_demo.steps.models import model_browser, release_models
@@ -132,29 +132,6 @@ os.chmod(f"{into}/{stem}/bin/node", 0o755)
 
 
 @dataclass
-class Tools:
-    """The host's runner: ssh and rsync go to the fake board, every other tool runs the stub of
-    that name from the temporary PATH. Calls of host tools are recorded with their stdin."""
-
-    fake: FakeBoard
-    environ: Mapping[str, str]
-    calls: list[Call] = field(default_factory=list)
-
-    def __call__(
-        self,
-        argv: Sequence[str],
-        *,
-        input: bytes | None = None,
-        cwd: Path | None = None,
-        env: Mapping[str, str] | None = None,
-    ) -> Completed:
-        if argv[0] in ("ssh", "rsync", "bash"):
-            return self.fake(argv, input=input, cwd=cwd, env=env)
-        self.calls.append(Call(list(argv), input, cwd, env))
-        return run_process(argv, input=input, cwd=cwd, env=self.environ if env is None else env)
-
-
-@dataclass
 class Result:
     code: int
     out: str
@@ -197,7 +174,7 @@ class Rig:
             "STUB": str(self.stub),
             "STUB_TOKEN": TOKEN,
         }
-        self.tools = Tools(self.fake, self.environ)
+        self.tools = HostTools(self.fake, self.environ)
         self.fake.on("import pyneat", stdout="0.6.2\n")
 
     # --- the stubs' state ---
