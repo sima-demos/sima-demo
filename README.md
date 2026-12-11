@@ -30,7 +30,7 @@ The library is private for now. See [Access](#access-while-the-repository-is-pri
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+ssh://git@github.com/sima-demos/sima-demo@v0.1.2"]
+# dependencies = ["sima-demo @ git+ssh://git@github.com/sima-demos/sima-demo@v0.1.3"]
 # ///
 from sima_demo import Demo
 from sima_demo.steps.board import checkout, neat, pairing
@@ -55,6 +55,10 @@ Make it executable (`chmod +x demo.py`) and run `./demo.py --help`. The checkout
 the running `demo.py`; a `demo.py` refuses to run in a folder without its
 `board/<app>/__main__.py`.
 
+A demo commits `demo.py.lock`, uv's lock of the script, written with `uv lock --script demo.py`
+(again after changing the header). With it, runs after the first one work offline and pin exactly
+the versions it names.
+
 `Demo` takes, besides its name, app and steps:
 
 | Option | Default | What it is |
@@ -71,7 +75,7 @@ the running `demo.py`; a `demo.py` refuses to run in a folder without its
 
 | Command | What it does |
 |---|---|
-| `./demo.py setup [--check]` | Runs every step's check and fixes what is missing. `--check` changes nothing: it lists what is missing, with the README section that explains it, and exits 0 when all is ready. |
+| `./demo.py setup [--check]` | Runs every step's check and fixes what is missing. `--check` changes nothing and takes no lock (so it also runs beside another command): it lists what is missing, with the README section that explains it, and exits 0 when all is ready. |
 | `./demo.py up` | Runs setup, starts the app on the board, waits for the app's first results and prints the page's address. Up again while the demo runs changes nothing; when the settings or a copied checkout changed since, it stops the app and starts it again. |
 | `./demo.py down` | Stops what `up` started. Nothing up is no error. When the board does not answer, `down` keeps its record and says the demo may still run. |
 | `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`) and the page's address; exit 0 when all are `OK`. |
@@ -81,7 +85,7 @@ Exit codes: 0 done, 1 failed (the message says why and what to do), 2 usage erro
 
 `setup` and `up` take `--set KEY=VALUE`, which overrides a setting for this run (see
 [Settings](#settings)). Only one `setup`, `up` or `down` runs in a checkout at a time; a second
-one is refused (`status` and `logs` run any time).
+one is refused (`setup --check`, `status` and `logs` take no lock and run any time).
 
 ## Boards
 
@@ -276,7 +280,7 @@ checkout, and `ctx.host.remover.removed` lists them.
 
 ## Access while the repository is private
 
-The pin `git+ssh://git@github.com/sima-demos/sima-demo@v0.1.2` fetches over ssh with your GitHub
+The pin `git+ssh://git@github.com/sima-demos/sima-demo@v0.1.3` fetches over ssh with your GitHub
 key (an account that can read the repository). In the SDK container, the container user needs
 such a key too (the container sees no host agent unless you forward it). Without access, uv fails
 fetching the library with a `Permission denied (publickey)` error.
