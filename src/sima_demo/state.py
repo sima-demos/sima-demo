@@ -12,6 +12,7 @@ import http.client
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import ssl
 import urllib.error
@@ -105,6 +106,16 @@ def _folder(data: dict, key: str, *, optional: bool = False) -> str | None:
     return value
 
 
+def _path(data: dict, key: str) -> str:
+    """A path on the board that nothing deletes: absolute, normalised and not `/`."""
+    value = _text(data, key)
+    if not value.startswith("/") or value.startswith("//") or value == "/":
+        raise ValueError(f"{key} {value!r} is not an absolute path below /")
+    if posixpath.normpath(value) != value:
+        raise ValueError(f"{key} {value!r} is not a normalised path")
+    return value
+
+
 def _settings(data: dict) -> dict[str, str]:
     """The recorded settings: text to text (values reach the board only shell-quoted)."""
     settings = data.get("settings", {})
@@ -140,7 +151,7 @@ def _parse(data: object) -> UpRecord:
         instance=instance,
         board=checked,
         mode=mode,
-        board_dir=_folder(data, "board_dir"),
+        board_dir=_path(data, "board_dir"),  # the app's checkout: nfs may see it at /demo
         state_dir=_folder(data, "state_dir"),
         transport=_text(data, "transport", optional=True),
         started=_text(data, "started"),

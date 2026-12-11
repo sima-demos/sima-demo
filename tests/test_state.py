@@ -9,6 +9,7 @@ import pytest
 from fakes import FakeBoard
 
 from sima_demo.boards import Board
+from sima_demo.context import Layout
 from sima_demo.remote import BoardUnreachable, Remote
 from sima_demo.state import (
     Failing,
@@ -65,6 +66,15 @@ def test_nfs_record_without_transport_round_trips(tmp_path: Path):
     assert load_up(path) == nfs
 
 
+def test_an_nfs_checkout_at_depth_one_round_trips(tmp_path: Path):
+    """Only the state folder must be deep enough to delete in; the checkout may be /demo."""
+    path = tmp_path / "up.json"
+    shallow = record(mode="nfs", transport=None, board_dir="/demo", state_dir="/demo/.demo")
+    save_up(path, shallow)
+    assert load_up(path) == shallow
+    assert Layout.of_record(load_up(path)).board_dir == "/demo"
+
+
 def test_missing_record_is_none(tmp_path: Path):
     assert load_up(tmp_path / "up.json") is None
 
@@ -108,7 +118,10 @@ def test_damaged_record_names_the_file(tmp_path: Path, text: str):
         {"board": "b"},
         {"board_dir": "relative"},
         {"board_dir": "/"},
-        {"board_dir": "/x"},
+        {"board_dir": "//x/y"},
+        {"board_dir": "/x/y/"},
+        {"board_dir": "/.."},
+        {"state_dir": "/x"},
         {"board_dir": "/x/../y/z"},
         {"board_dir": "/x/y/./z"},
         {"board_dir": "/x/y//z"},
