@@ -32,11 +32,18 @@ INSTANCE = re.compile(r"[A-Za-z0-9-]+")
 HEALTH_TIMEOUT = 3  # seconds
 
 Health = Literal["ready", "starting", "other", "none"]
-Fetch = Callable[[str], str]  # the body of a URL; raises OSError when nothing answers
+# The body of a URL; raises OSError when nothing answers. Called as `fetch(url)`, and as
+# `fetch(url, cafile=<path>)` for a page with a certificate of its own (`urlopen_fetch`).
+Fetch = Callable[..., str]
 
 
 class StateError(Exception):
     """The up record is unusable or another command holds the checkout; the message says what."""
+
+
+class PageCertificateError(StateError):
+    """A page that must show a certificate of its own does not, or its certificate file is not
+    there: not a page that is still starting."""
 
 
 @dataclass(frozen=True)
@@ -220,6 +227,22 @@ def app_pids(remote: Remote, instance: str) -> list[int]:
     return [int(word) for word in words]
 
 
+def _pinned_context(url: str, cafile: str) -> ssl.SSLContext:
+    """A TLS context that trusts `cafile` and nothing else, for its host name only."""
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError(f"a certificate to check {url} with needs an https URL")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # verifies the certificate and the name
+    try:
+        context.load_verify_locations(cafile=cafile)
+    except FileNotFoundError:
+        raise PageCertificateError(
+            f"no certificate {cafile} to check the page with (the demo's setup makes it)"
+        ) from None
+    except ssl.SSLError as error:
+        raise PageCertificateError(f"{cafile} is not a certificate: {error}") from None
+    return context
+
+
 def _tls_context(url: str) -> ssl.SSLContext | None:
     """No certificate check for HTTPS to a loopback address (Insight in the SDK container has a
     self-signed one); the default checks for anything else."""
@@ -250,8 +273,8 @@ class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open(url: str):
-    context = _tls_context(url)
+def _open(url: str, cafile: str | None):
+    context = _tls_context(url) if cafile is None else _pinned_context(url, cafile)
     if context is None:
         return urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT)
     opener = urllib.request.build_opener(
@@ -260,21 +283,43 @@ def _open(url: str):
     return opener.open(url, timeout=HEALTH_TIMEOUT)
 
 
-def urlopen_fetch(url: str) -> str:
+def _not_verified(error: BaseException) -> ssl.SSLCertVerificationError | None:
+    """The certificate check that failed behind `error` (urllib wraps it), if one did."""
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return reason if isinstance(reason, ssl.SSLCertVerificationError) else None
+
+
+def urlopen_fetch(url: str, *, cafile: str | None = None) -> str:
     """The body of `url` whatever the status: the page answers 503 before its first result, and
-    that body says whether the app is starting or failing. HTTPS to this host's loopback address
-    (Insight) is not checked for its certificate, and follows no redirect to another host."""
+    that body says whether the app is starting or failing.
+
+    With `cafile`, `url` is https and its server must show exactly that certificate, for the
+    URL's host name (a demo's own self-signed one): a server that does not raises
+    PageCertificateError. Without, HTTPS to this host's loopback address (Insight) is not checked
+    for its certificate, and follows no redirect to another host.
+    """
     try:
-        with _open(url) as response:
+        with _open(url, cafile) as response:
             return response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as error:
         with error:
             return error.read().decode("utf-8", errors="replace")
+    except OSError as error:
+        failed = _not_verified(error) if cafile is not None else None
+        if failed is None:
+            raise
+        host = urllib.parse.urlsplit(url).netloc
+        raise PageCertificateError(
+            f"the page at {host} does not show the certificate {cafile} "
+            f"({failed.verify_message or failed}): another app may answer there, or the "
+            "certificate changed since up started the demo (./demo.py down, then ./demo.py up)"
+        ) from None
 
 
 def health(page_url: str, instance: str, fetch: Fetch = urlopen_fetch) -> Health | Failing:
     """What the page's health says: ready, starting, Failing (the app is trying again after a
-    failure), other (another app answers: not the one `up` started) or none (nothing answers)."""
+    failure), other (another app answers: not the one `up` started) or none (nothing answers).
+    A PageCertificateError from `fetch` is no answer of the page's: it is raised."""
     try:
         body = json.loads(fetch(f"{page_url}/api/health"))
     except (OSError, http.client.HTTPException, ValueError):

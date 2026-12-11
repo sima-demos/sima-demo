@@ -125,6 +125,12 @@ def test_up_and_down_of_an_app_that_never_answers_end_after_their_timeouts(tmp_p
     assert ctx.host.clock.slept >= ctx.demo.up_timeout_s + ctx.demo.stop_timeout_s
 
 
+def test_the_test_context_of_a_demo_with_an_https_page_has_no_page_either(tmp_path):
+    demo = Demo("cat-demo", "cat_app", steps=[], page_cert=".demo/tls/cert.pem")
+    ctx = make_context(demo, tmp_path / "checkout")
+    assert ctx.page_health("1-2-3") == "none"
+
+
 def test_the_test_context_has_the_demos_board_app(tmp_path):
     ctx = make(tmp_path)
     assert (ctx.checkout / "board" / "cat_app" / "__main__.py").is_file()

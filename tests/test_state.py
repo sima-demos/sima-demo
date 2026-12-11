@@ -2,6 +2,8 @@ import json
 import ssl
 import subprocess
 import threading
+from contextlib import contextmanager
+from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from sima_demo.context import Layout
 from sima_demo.remote import BoardUnreachable, Remote
 from sima_demo.state import (
     Failing,
+    PageCertificateError,
     StateError,
     UpRecord,
     app_pids,
@@ -314,22 +317,27 @@ def test_health_with_nothing_listening_is_none():
     assert health(url, "i1", urlopen_fetch) == "none"
 
 
-@pytest.fixture
-def tls_page(tmp_path: Path):
-    """A local HTTPS page with a self-signed certificate, as Insight in the SDK container has."""
-    key, cert = tmp_path / "key.pem", tmp_path / "cert.pem"
+def make_cert(folder: Path, name: str) -> tuple[Path, Path]:
+    """A self-signed certificate for `name` (`IP:<address>` or `DNS:<name>`) and its key, made as
+    genai-studio makes its page's; skips the test where openssl cannot make one."""
+    folder.mkdir(parents=True, exist_ok=True)
+    cert, key = folder / "cert.pem", folder / "key.pem"
     made = subprocess.run(
         [
             "openssl",
             "req",
             "-x509",
             "-newkey",
-            "rsa:2048",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
             "-nodes",
             "-days",
             "1",
             "-subj",
-            "/CN=insight",
+            "/CN=sima-demo test",
+            "-addext",
+            f"subjectAltName={name}",
             "-keyout",
             str(key),
             "-out",
@@ -340,11 +348,18 @@ def tls_page(tmp_path: Path):
     )
     if made.returncode != 0:
         pytest.skip("openssl cannot make a certificate here")
+    return cert, key
+
+
+@contextmanager
+def serving_tls(cert: Path, key: Path, answer: tuple[int, str] = (200, "")):
+    """A local HTTPS page on 127.0.0.1 with this certificate, answering `answer`."""
     server = HTTPServer(("127.0.0.1", 0), _Page)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     server.socket = context.wrap_socket(server.socket, server_side=True)
-    server.answer = (200, '{"max_video_channels": 48}')
+    server.answer = answer
+    server.url = f"https://127.0.0.1:{server.server_port}"
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -353,6 +368,14 @@ def tls_page(tmp_path: Path):
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+@pytest.fixture
+def tls_page(tmp_path: Path):
+    """A local HTTPS page with a self-signed certificate, as Insight in the SDK container has."""
+    cert, key = make_cert(tmp_path / "insight", "DNS:insight")
+    with serving_tls(cert, key, (200, '{"max_video_channels": 48}')) as server:
+        yield server
 
 
 def test_https_on_this_host_does_not_verify_the_self_signed_certificate(tls_page):
@@ -403,3 +426,51 @@ def test_https_on_this_host_follows_no_redirect_to_another_host(tls_page, other_
     tls_page.location = f"http://127.0.0.2:{other_host.server_port}/elsewhere"
     with pytest.raises(OSError, match="another host"):
         urlopen_fetch(f"https://127.0.0.1:{port}/moved")
+
+
+# --- a page with its own certificate (pinned) -----------------------------------------------------
+
+
+def test_a_pinned_https_page_is_checked_against_its_own_certificate(tmp_path: Path):
+    cert, key = make_cert(tmp_path / "page", "IP:127.0.0.1")
+    with serving_tls(cert, key, (200, reply(instance="i1", ready=True))) as page:
+        assert health(page.url, "i1", partial(urlopen_fetch, cafile=str(cert))) == "ready"
+
+
+def test_a_pinned_page_with_another_certificate_is_refused_also_on_this_host(tmp_path: Path):
+    cert, _ = make_cert(tmp_path / "page", "IP:127.0.0.1")
+    other_cert, other_key = make_cert(tmp_path / "other", "IP:127.0.0.1")
+    with serving_tls(other_cert, other_key, (200, reply(instance="i1", ready=True))) as page:
+        assert urlopen_fetch(f"{page.url}/api/health")  # unpinned, this host is not checked
+        with pytest.raises(PageCertificateError, match=f"does not show the certificate {cert}"):
+            urlopen_fetch(f"{page.url}/api/health", cafile=str(cert))
+        # not a page that is not there yet: health does not wait for it
+        with pytest.raises(PageCertificateError):
+            health(page.url, "i1", partial(urlopen_fetch, cafile=str(cert)))
+
+
+def test_a_pinned_page_reached_by_another_name_than_its_certificates_is_refused(tmp_path: Path):
+    cert, key = make_cert(tmp_path / "page", "IP:192.0.2.10")
+    with serving_tls(cert, key) as page:
+        with pytest.raises(PageCertificateError, match="192.0.2.10|127.0.0.1"):
+            urlopen_fetch(f"{page.url}/api/health", cafile=str(cert))
+
+
+def test_a_pinned_page_without_its_certificate_file_says_so(tmp_path: Path):
+    missing = tmp_path / "tls" / "cert.pem"
+    with pytest.raises(PageCertificateError, match=f"no certificate {missing}"):
+        urlopen_fetch("https://127.0.0.1:9/api/health", cafile=str(missing))
+
+
+def test_a_pinned_page_that_does_not_answer_is_none(tmp_path: Path):
+    cert, _ = make_cert(tmp_path / "page", "IP:127.0.0.1")
+    server = HTTPServer(("127.0.0.1", 0), _Page)
+    url = f"https://127.0.0.1:{server.server_port}"
+    server.server_close()
+    assert health(url, "i1", partial(urlopen_fetch, cafile=str(cert))) == "none"
+
+
+def test_a_certificate_for_a_plain_http_page_is_refused(tmp_path: Path):
+    cert, _ = make_cert(tmp_path / "page", "IP:127.0.0.1")
+    with pytest.raises(ValueError, match="https"):
+        urlopen_fetch("http://127.0.0.1:9/api/health", cafile=str(cert))

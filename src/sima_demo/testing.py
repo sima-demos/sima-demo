@@ -32,6 +32,7 @@ from sima_demo.context import Context, Host
 from sima_demo.demo import Demo
 from sima_demo.remote import Completed, run_process
 from sima_demo.safety import UnsafeDelete
+from sima_demo.state import Fetch
 
 __all__ = [
     "BOARD_ADDRESS",
@@ -232,7 +233,7 @@ def make_context(
     fake: FakeBoard | None = None,
     environ: Mapping[str, str] | None = None,
     settings: Mapping[str, str] | None = None,
-    fetch: Callable[[str], str] | None = None,
+    fetch: Fetch | None = None,
 ) -> Context:
     """A `Context` for `demo` in the folder `checkout` and a board played by `fake` (a new
     FakeBoard by default). The checkout and its `board/<app>/__main__.py` are made when missing.
@@ -241,7 +242,8 @@ def make_context(
     Host time moves only when the code sleeps (`Clock`), so a wait ends after its timeout at
     once; deletes happen only inside `checkout` (`ctx.host.remover.removed` lists them). Output
     goes to `ctx.host.stdout` and `.stderr` (StringIO); `ctx.host.runner.calls` lists the host
-    tools run. The board's answers are `fake`'s rules (`fake.on(...)`).
+    tools run. The board's answers are `fake`'s rules (`fake.on(...)`). `fetch(url)` plays the
+    page and Insight; for a demo with `page_cert` it is called as `fetch(url, cafile=<path>)`.
     """
     app = checkout / "board" / demo.app / "__main__.py"
     if not app.exists():  # what makes `checkout` the demo's for `demo.run`
@@ -251,7 +253,7 @@ def make_context(
     environ = {"PATH": "/usr/bin:/bin", "HOME": str(checkout)} if environ is None else environ
     clock = Clock()
 
-    def no_fetch(url: str) -> str:
+    def no_fetch(url: str, **options: str) -> str:
         raise OSError(f"no answer for {url} (give make_context a fetch)")
 
     host = Host(

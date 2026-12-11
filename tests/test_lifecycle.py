@@ -31,7 +31,7 @@ from sima_demo.remote import (
     copy_fingerprint,
 )
 from sima_demo.safety import UnsafeDelete, board_delete_command
-from sima_demo.state import load_up
+from sima_demo.state import PageCertificateError, load_up
 from sima_demo.testing import Clock
 
 BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
@@ -77,6 +77,9 @@ class World:
     stubborn: bool = False  # the app ignores TERM
     launch_drops: bool = False  # the connection drops after the start
     removed: list[str] = field(default_factory=list)  # every host delete, in order
+    page: str = PAGE  # where the app's page answers
+    fetch_options: list[dict] = field(default_factory=list)  # what each fetch got beside its URL
+    certificate_fails: bool = False  # the page shows another certificate than the demo's
 
     def __post_init__(self):
         self.checkout = self.root / "workspace" / "demo-template"
@@ -113,9 +116,12 @@ class World:
         self.app = None
         return Completed(0, "", "")
 
-    def fetch(self, url: str) -> str:
-        if url != f"{PAGE}/api/health":
+    def fetch(self, url: str, **options) -> str:
+        self.fetch_options.append(options)
+        if url != f"{self.page}/api/health":
             raise OSError("nothing answers")
+        if self.certificate_fails:
+            raise PageCertificateError("the page does not show the certificate")
         calls, self.health_calls = self.health_calls, self.health_calls + 1
         state = "starting" if calls < self.health_after else self.health_state
         answers = {
@@ -773,6 +779,44 @@ def test_an_up_whose_host_address_is_unusable_fails_before_it_starts(world: Worl
     result = world.run(demo, "up")
     assert result.code == 1 and "SSH_CLIENT" in result.err and "is empty" in result.err
     assert world.started() == [] and not world.up_file.exists()
+
+
+def test_a_page_with_its_own_certificate_is_waited_for_over_https_against_it(world: World):
+    world.page = f"https://{BOARD_IP}:8443"
+    demo, _ = make_demo(world, page_port=8443, page_cert=".demo/tls/cert.pem")
+    ready(world, demo)
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert result.lines[-1] == f"the demo is up: https://{BOARD_IP}:8443"
+    cert = str(world.checkout / ".demo" / "tls" / "cert.pem")
+    assert world.fetch_options and all(o == {"cafile": cert} for o in world.fetch_options)
+    status = world.run(demo, "status")
+    assert status.code == 0 and f"page       https://{BOARD_IP}:8443" in status.lines
+
+
+def test_a_page_without_a_certificate_is_fetched_as_before(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    assert world.run(demo, "up").code == 0
+    assert world.fetch_options and all(options == {} for options in world.fetch_options)
+
+
+def test_a_page_that_does_not_show_the_demos_certificate_fails_up_and_status(world: World):
+    world.page = f"https://{BOARD_IP}:8090"
+    demo, _ = make_demo(world, page_cert="tls/cert.pem")
+    ready(world, demo)
+    world.certificate_fails = True
+    up = world.run(demo, "up")
+    assert up.code == 1 and "does not show the certificate" in up.err
+    assert load_up(world.up_file).instance == world.app  # down still finds the app
+    status = world.run(demo, "status")
+    assert status.code == 1 and "does not show the certificate" in status.err
+
+
+@pytest.mark.parametrize("cert", ["../cert.pem", "/etc/ssl/cert.pem", "", "a/../../b"])
+def test_a_page_certificate_outside_the_checkout_is_refused(world: World, cert: str):
+    with pytest.raises(ValueError, match="certificate"):
+        make_demo(world, page_cert=cert)
 
 
 # --- down -----------------------------------------------------------------------------------------

@@ -16,7 +16,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
@@ -37,7 +37,7 @@ from sima_demo.remote import (
     run_process,
 )
 from sima_demo.safety import board_delete_command, check_delete_path, guarded_delete
-from sima_demo.state import Fetch, StateError, UpRecord, urlopen_fetch
+from sima_demo.state import Failing, Fetch, Health, StateError, UpRecord, health, urlopen_fetch
 from sima_demo.steps import StepFailed
 
 if TYPE_CHECKING:
@@ -216,7 +216,18 @@ class Context:
 
     @property
     def page_url(self) -> str:
-        return f"http://{self.board.address}:{self.demo.page_port}"
+        """The app's page: `https://` when the demo has a certificate of its own for it."""
+        scheme = "https" if self.demo.page_cert is not None else "http"
+        return f"{scheme}://{self.board.address}:{self.demo.page_port}"
+
+    def page_health(self, instance: str) -> Health | Failing:
+        """What the page's health says (`state.health`) to the app `instance`; a page with a
+        certificate of its own is checked against exactly that certificate (the host's fetch
+        gets it as `cafile`), and one that does not show it raises PageCertificateError."""
+        fetch = self.host.fetch
+        if self.demo.page_cert is not None:
+            fetch = partial(fetch, cafile=str(self.checkout / self.demo.page_cert))
+        return health(self.page_url, instance, fetch)
 
     @cached_property
     def host_address(self) -> str:

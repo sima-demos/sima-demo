@@ -65,7 +65,8 @@ the versions it names.
 |---|---|---|
 | `settings` | none | The demo's settings and their defaults (see [Settings](#settings)). |
 | `env` | none | `ctx -> {name: value}`: the variables the app gets beyond the ones `up` sets (see [The app's environment](#the-apps-environment)). |
-| `page_port` | `8090` | The port of the app's page on the board. `up` passes it as `DEMO_PORT` and waits on `http://<board>:<page_port>/api/health`. |
+| `page_port` | `8090` | The port of the app's page on the board. `up` passes it as `DEMO_PORT` and waits on `http://<board>:<page_port>/api/health` (`https://` with `page_cert`). |
+| `page_cert` | none | The page's own certificate, a path in the checkout (`.demo/tls/cert.pem`): the page is HTTPS, checked against exactly this certificate (see [An HTTPS page](#an-https-page)). |
 | `up_timeout_s` | `120` | How long `up` waits for the app's first results before it fails. An app that loads a model needs more (the template's tracker: 180). |
 | `stop_timeout_s` | `30` | How long `down` waits for the app to end after `TERM` before it kills it. |
 | `python` | `~/pyneat/bin/python` | The board's Python the app runs with (absolute or `~/`), the one `neat()` checks. |
@@ -225,6 +226,22 @@ on ssh's command line (its process list shows them), so secrets go through neith
 (for a private release) comes from the environment only, is passed to tools on stdin or in their
 environment, never on a command line, and is never logged.
 
+## An HTTPS page
+
+A page that needs a secure context in the browser (the microphone, the camera) is served over
+HTTPS, usually with a certificate the demo makes itself for the board's address
+(`ctx.board.address`), in a step of its own. `Demo(..., page_port=8443,
+page_cert=".demo/tls/cert.pem")` tells the library: `ctx.page_url` is `https://<board>:8443`, and
+`up` and `status` check the page's health against exactly that certificate (and the board's
+address in it), not against the host's certificate authorities and not without a check. A page
+that shows another certificate fails `up` and `status` with a message (another app answers, or the
+certificate changed since `up`: `./demo.py down`, then `./demo.py up`); a missing certificate file
+fails them too.
+
+The app serves it with the base's `PageServer(..., ssl_context=...)` and the key beside the
+certificate. In copy mode the checkout's `.demo` is not copied: a certificate and key the app
+reads on the board then live in the checkout outside `.demo`, git-ignored.
+
 ## The board's data folder
 
 `ctx.board_data_dir` is where a demo keeps big data on the board (models, voice files, a venv):
@@ -316,6 +333,7 @@ def test_cats_fix(tmp_path):
     assert step.check(ctx) is None
 ```
 
+For a demo with `page_cert`, `make_context(..., fetch=...)` gets `fetch(url, cafile=<path>)`.
 `demo.run(["setup", "--check", "--board", "sima@192.0.2.10"], host=ctx.host)` runs a whole verb
 against the fake; its output is in `ctx.host.stdout`. Host time in such a context moves only when the
 code sleeps, so `up` and `down` reach their timeouts at once; deletes happen only inside the

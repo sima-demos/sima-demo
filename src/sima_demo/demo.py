@@ -46,7 +46,6 @@ from sima_demo.state import (
     app_pids,
     checkout_lock,
     forget_up,
-    health,
     load_up,
     save_up,
 )
@@ -59,6 +58,7 @@ from sima_demo.steps import (
     StepBuilder,
     StepFailed,
 )
+from sima_demo.steps._files import checkout_file
 
 DEFAULT_PYTHON = "~/pyneat/bin/python"
 PROGRESS_EVERY_S = 15
@@ -96,7 +96,9 @@ def same_board(one: Board, other: Board) -> bool:
 
 class Demo:
     """One demo: its name (the board folder's name in copy mode), its board app (the module in
-    `board/<app>/`), the steps setup runs in order and the settings they and `env` read."""
+    `board/<app>/`), the steps setup runs in order and the settings they and `env` read. The
+    app's page answers on `page_port`, over HTTPS when the demo gives its certificate
+    (`page_cert`, a path in the checkout such as `.demo/tls/cert.pem`)."""
 
     def __init__(
         self,
@@ -107,6 +109,7 @@ class Demo:
         settings: Mapping[str, str] | None = None,
         env: Callable[[Context], Mapping[str, str]] | None = None,
         page_port: int = 8090,
+        page_cert: str | None = None,
         up_timeout_s: int = 120,
         stop_timeout_s: int = 30,
         status_parts: list[StatusPart] | None = None,
@@ -134,6 +137,9 @@ class Demo:
         self.settings = dict(settings or {})
         self.env = env or (lambda ctx: {})
         self.page_port = page_port
+        # The page's own certificate (a path in the checkout): the page is HTTPS, checked
+        # against exactly this certificate.
+        self.page_cert = None if page_cert is None else checkout_file(page_cert, "page certificate")
         self.up_timeout_s = up_timeout_s
         self.stop_timeout_s = stop_timeout_s
         self._status_parts = status_parts
@@ -496,7 +502,7 @@ class _Session:
                     except Failed as error:
                         self.host.warn(f"  ({error})")
                     raise Failed("up failed (./demo.py logs app)")
-                state = health(ctx.page_url, record.instance, self.host.fetch)
+                state = ctx.page_health(record.instance)
                 if state == "ready":
                     self.host.say(f"the demo is up: {ctx.page_url}")
                     return
@@ -603,7 +609,7 @@ class _Session:
                 return "DOWN"
         except BoardUnreachable:
             return DOWN_UNREACHABLE
-        state = health(ctx.page_url, record.instance, self.host.fetch)
+        state = ctx.page_health(record.instance)
         if state == "ready":
             return "OK"
         if state == "other":
