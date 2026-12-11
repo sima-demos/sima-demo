@@ -1,0 +1,929 @@
+"""The ready-made steps against a board played by a FakeBoard and host tools played by stubs.
+
+As in today's `tests/demo_sh/test_demo_sh.py` (demo-template), the host's tools (`sima-cli`,
+`curl`, `npm`, `node`, `tar`) are scripts on a temporary PATH that record their calls and answer
+from files in the test's folder; a test that replaces one of today's cases has that case's name.
+Nothing runs on a real board or reaches the network, and deletes happen only inside the test's
+temporary folder (the remover refuses anything else).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import platform
+import shutil
+import tarfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+from fakes import Call, FakeBoard
+
+from sima_demo import Context, Demo, Host, StepFailed
+from sima_demo.boards import Board
+from sima_demo.remote import Completed, run_process
+from sima_demo.steps.board import checkout, neat, pairing
+from sima_demo.steps.insight import INSIGHT_URL, insight, source
+from sima_demo.steps.models import model_browser, release_models
+from sima_demo.steps.page import node, page
+
+BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
+BOARD_FOLDER = "/home/sima/sima-demo/demo-template"
+NODE_VERSION = "24.22.2"
+ARCH = {"x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}[platform.machine()]
+NODE_STEM = f"node-v{NODE_VERSION}-linux-{ARCH}"
+TOKEN = "test-token-0123456789"  # a stand-in: no real token goes near a test
+REPO, TAG = "example-org/example-demo", "models-example-v1"
+MODEL_FILE = "models/yolo26n_w8a8_mpk.tar.gz"
+
+STUBS = {
+    "sima-cli": r"""#!/usr/bin/env python3
+# The Model Browser's download: a zip with the package and its licence, as sima-cli makes it.
+import io, json, os, sys, tarfile, zipfile
+stub = os.environ["STUB"]
+with open(f"{stub}/calls", "a") as calls:
+    calls.write("sima-cli " + " ".join(sys.argv[1:]) + "\n")
+if os.path.exists(f"{stub}/sima-cli-fails"):
+    print(json.dumps({"error": {"code": "not_found", "message": "no such model variant"}}))
+    sys.exit(1)
+package = io.BytesIO()
+with tarfile.open(fileobj=package, mode="w:gz") as tar:
+    data = b"package"
+    info = tarfile.TarInfo("yolo26n_w8a8_mpk.txt")
+    info.size = len(data)
+    tar.addfile(info, io.BytesIO(data))
+os.makedirs("yolo26n/w8a8")
+with zipfile.ZipFile("yolo26n/w8a8/yolo26n_w8a8_default.zip", "w") as archive:
+    archive.writestr("yolo26n_w8a8_mpk.tar.gz", package.getvalue())
+    archive.writestr("licenses/LICENSE", "AGPL\n")
+print(json.dumps({"path": "yolo26n/w8a8/yolo26n_w8a8_default.zip"}))
+""",
+    "curl": r"""#!/usr/bin/env python3
+# Serves $STUB/nodejs/<file>, the release's API answer and assets (only with the token on stdin)
+# and its public downloads ($STUB/public/<file>); anything else is curl's 404 (exit 22).
+import os, shutil, sys
+stub = os.environ["STUB"]
+args = sys.argv[1:]
+with open(f"{stub}/calls", "a") as calls:
+    calls.write("curl " + " ".join(args) + "\n")
+headers = sys.stdin.read() if "@-" in args else ""
+if headers:
+    with open(f"{stub}/curl-stdin", "a") as seen:
+        seen.write(headers)
+url, out = args[-1], args[args.index("-o") + 1] if "-o" in args else None
+authorized = f"Authorization: Bearer {os.environ['STUB_TOKEN']}\n" in headers
+
+def serve(path):
+    if not os.path.isfile(path):
+        print("curl: (22) The requested URL returned error: 404", file=sys.stderr)
+        sys.exit(22)
+    if out:
+        shutil.copyfile(path, out)
+    else:
+        sys.stdout.write(open(path).read())
+
+name = url.rsplit("/", 1)[1]
+if url.startswith("https://nodejs.org/dist/"):
+    serve(f"{stub}/nodejs/{name}")
+elif url.startswith("https://api.github.com/") and authorized:
+    serve(f"{stub}/release.json" if "/releases/tags/" in url else f"{stub}/assets/{name}")
+elif url.startswith("https://github.com/"):
+    serve(f"{stub}/public/{name}")
+else:
+    serve("/nonexistent")
+""",
+    "npm": r"""#!/usr/bin/env bash
+printf 'npm %s\n' "$*" >>"$STUB/calls"
+printf '%s\n' "${PATH%%:*}" >>"$STUB/npm-path"
+[ -f "$STUB/npm-fails" ] && { echo "npm ERR! build failed" >&2; exit 1; }
+# npm-fails-late: npm does part of its work (node_modules, a dist without its index), then fails.
+if [ -f "$STUB/npm-fails-late" ]; then
+  mkdir -p node_modules dist/tracker/browser; echo "npm ERR! failed late" >&2; exit 1
+fi
+case $1 in
+  ci) mkdir -p node_modules ;;
+  run) mkdir -p dist/tracker/browser && echo '<html>' >dist/tracker/browser/index.html ;;
+esac
+""",
+    "node": r"""#!/usr/bin/env bash
+printf 'node %s\n' "$*" >>"$STUB/calls"
+[ -f "$STUB/node-version" ] || exit 1
+cat "$STUB/node-version"
+""",
+    "tar": r"""#!/usr/bin/env python3
+# Unpacks a Node tarball (by its name) into a folder with an executable bin/node.
+import os, sys
+stub = os.environ["STUB"]
+args = sys.argv[1:]
+with open(f"{stub}/calls", "a") as calls:
+    calls.write("tar " + " ".join(args) + "\n")
+archive, into = args[args.index("-xJf") + 1], args[args.index("-C") + 1]
+stem = os.path.basename(archive).removesuffix(".tar.xz")
+os.makedirs(f"{into}/{stem}/bin")
+with open(f"{into}/{stem}/bin/node", "w") as node:
+    node.write("#!/bin/sh\necho " + stem.split("-")[1][1:] + "\n")
+os.chmod(f"{into}/{stem}/bin/node", 0o755)
+""",
+}
+
+
+@dataclass
+class Tools:
+    """The host's runner: ssh and rsync go to the fake board, every other tool runs the stub of
+    that name from the temporary PATH. Calls of host tools are recorded with their stdin."""
+
+    fake: FakeBoard
+    environ: Mapping[str, str]
+    calls: list[Call] = field(default_factory=list)
+
+    def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        input: bytes | None = None,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Completed:
+        if argv[0] in ("ssh", "rsync", "bash"):
+            return self.fake(argv, input=input, cwd=cwd, env=env)
+        self.calls.append(Call(list(argv), input, cwd, env))
+        return run_process(argv, input=input, cwd=cwd, env=self.environ if env is None else env)
+
+
+@dataclass
+class Result:
+    code: int
+    out: str
+    err: str
+
+
+@dataclass
+class Rig:
+    """A checkout with a page's sources, stubbed host tools, Insight and a board that sees the
+    checkout (nfs) and has Neat 0.6.2."""
+
+    root: Path
+    fake: FakeBoard = field(default_factory=FakeBoard)
+    insight_up: bool = True
+    channels: int = 48
+    slots: list[dict] = field(default_factory=lambda: [{"n": 1, "state": "live"}])
+    removed: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        self.checkout = self.root / "workspace" / "demo-template"
+        (self.checkout / "board" / "tracker_demo").mkdir(parents=True)
+        ui = self.checkout / "ui"
+        (ui / "src").mkdir(parents=True)
+        (ui / "vendor").mkdir()
+        for name in ("package.json", "package-lock.json", "angular.json", "tsconfig.json"):
+            (ui / name).write_text("{}")
+        (ui / "vendor" / "kit.tgz").write_text("kit")
+        (ui / "src" / "main.ts").write_text("// page")
+        self.stub = self.root / "stub"
+        (self.stub / "bin").mkdir(parents=True)
+        for name, body in STUBS.items():
+            (self.stub / "bin" / name).write_text(body)
+            (self.stub / "bin" / name).chmod(0o755)
+        self.set("node-version", "24.15.0")
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.environ = {
+            "PATH": f"{self.stub / 'bin'}:/usr/bin:/bin",
+            "HOME": str(self.home),
+            "STUB": str(self.stub),
+            "STUB_TOKEN": TOKEN,
+        }
+        self.tools = Tools(self.fake, self.environ)
+        self.fake.on("import pyneat", stdout="0.6.2\n")
+
+    # --- the stubs' state ---
+
+    def set(self, name: str, value: str | bytes = "1") -> Path:
+        path = self.stub / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(value if isinstance(value, bytes) else value.encode())
+        return path
+
+    def unset(self, name: str) -> None:
+        (self.stub / name).unlink(missing_ok=True)
+
+    def calls(self, prefix: str = "") -> list[str]:
+        path = self.stub / "calls"
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [line for line in lines if line.startswith(prefix)]
+
+    def clear_calls(self) -> None:
+        (self.stub / "calls").unlink(missing_ok=True)
+        self.tools.calls.clear()
+        self.fake.calls.clear()
+
+    # --- the host ---
+
+    def fetch(self, url: str) -> str:
+        if not self.insight_up:
+            raise OSError("connection refused")
+        if url == f"{INSIGHT_URL}/api/viewer-url":
+            return json.dumps({"max_video_channels": self.channels})
+        if url == f"{INSIGHT_URL}/api/slots":
+            return json.dumps({"slots": self.slots})
+        raise OSError("nothing answers")
+
+    def remove(self, path: str) -> None:
+        """Deletes only inside the test's temporary folder; records every delete."""
+        assert Path(path).is_relative_to(self.root) and Path(path) != self.root, path
+        self.removed.append(path)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+
+    def host(self) -> Host:
+        return Host(
+            environ=self.environ,
+            runner=self.tools,
+            fetch=self.fetch,
+            clock=lambda: 0.0,
+            sleep=lambda seconds: None,
+            remover=self.remove,
+            checkout=self.checkout,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+
+    def ctx(self, demo: Demo | None = None) -> Context:
+        return Context(demo or make_demo(), self.host(), Board(host=BOARD_IP), {})
+
+    def run(self, demo: Demo, *args: str) -> Result:
+        host = self.host()
+        pairing_file = self.home / ".devkit-sync.rc"
+        pairing_file.write_text(f"export DEVKIT_SYNC_DEVKIT_IP={BOARD_IP}\n")
+        code = demo.run(list(args), host=host)
+        return Result(code, host.stdout.getvalue(), host.stderr.getvalue())
+
+    def setup_log(self) -> str:
+        path = self.checkout / ".demo" / "logs" / "setup.log"
+        return path.read_text() if path.exists() else ""
+
+
+def node_tarball(rig: Rig) -> str:
+    """Serve a Node tarball for this machine; returns its sha256."""
+    data = b"a node tarball"
+    rig.set(f"nodejs/{NODE_STEM}.tar.xz", data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def make_demo(*extra, node_sha256: str = "0" * 64) -> Demo:
+    return Demo(
+        "demo-template",
+        "tracker_demo",
+        steps=[
+            pairing(),
+            checkout(),
+            neat("0.6.2"),
+            insight(0),
+            source(1),
+            model_browser("yolo26n", "w8a8", MODEL_FILE),
+            node(NODE_VERSION, {ARCH: node_sha256}),
+            page(),
+            *extra,
+        ],
+    )
+
+
+def copy_mode(rig: Rig, *, folder: str = "missing") -> None:
+    """The board does not see the checkout; its board folder is `folder` (missing, ready or
+    unusable) until setup makes it."""
+    state = {"folder": folder}
+
+    def answer(call: Call) -> Completed:
+        return Completed(0, state["folder"] + "\n", "")
+
+    def make(call: Call) -> Completed:
+        if state["folder"] == "unusable":
+            return Completed(1, "", "sima-demo: the board folder is a symlink or inside one\n")
+        state["folder"] = "ready"
+        return Completed(0, "", "")
+
+    rig.fake.on("test -f", returncode=1)
+    rig.fake.on("then echo missing", respond=answer)
+    rig.fake.on(f"mkdir -p -- {BOARD_FOLDER}", respond=make)
+
+
+def tree(folder: Path) -> list[str]:
+    return sorted(str(path.relative_to(folder)) for path in folder.rglob("*"))
+
+
+@pytest.fixture
+def rig(tmp_path: Path) -> Rig:
+    return Rig(tmp_path)
+
+
+def ready(rig: Rig, demo: Demo) -> None:
+    result = rig.run(demo, "setup")
+    assert result.code == 0, result.out + result.err
+    rig.clear_calls()
+
+
+# --- setup with the ready-made steps --------------------------------------------------------------
+
+
+def test_check_lists_what_is_missing_and_changes_nothing(rig: Rig):
+    before = tree(rig.checkout)
+    result = rig.run(make_demo(), "setup", "--check")
+    assert result.code == 1
+    for step in ("pairing", "neat", "insight", "source", "node"):
+        assert f"  ok        {step}\n" in result.out
+    assert "  ok        checkout (nfs)\n" in result.out
+    assert (
+        f"  missing   model: {MODEL_FILE} is missing [README.md, Requirements: Model]" in result.out
+    )
+    assert (
+        "  missing   page: the page is not built, or its sources changed since "
+        "[README.md, Requirements: Page]" in result.out
+    )
+    assert rig.calls("sima-cli") == rig.calls("npm") == rig.calls("curl") == []
+    assert tree(rig.checkout) == before
+
+
+def test_setup_makes_what_is_missing_once(rig: Rig):
+    demo = make_demo()
+    result = rig.run(demo, "setup")
+    assert result.code == 0, result.out + result.err
+    with tarfile.open(rig.checkout / MODEL_FILE) as package:
+        assert package.getnames() == ["yolo26n_w8a8_mpk.txt"]
+    assert (rig.checkout / "models" / "LICENSE.yolo26n").read_text() == "AGPL\n"
+    assert not (rig.checkout / ".demo" / "download").exists()
+    assert rig.calls("sima-cli") == [
+        "sima-cli models download --id yolo26n --variant w8a8 -o . --json"
+    ]
+    assert rig.calls("npm") == ["npm ci --no-audit --no-fund", "npm run build"]
+    assert "$ sima-cli models download" in rig.setup_log()
+    assert "$ npm run build (in " in rig.setup_log()
+    rig.clear_calls()
+    assert rig.run(demo, "setup").code == 0
+    assert rig.calls("sima-cli") == rig.calls("npm") == []
+    assert rig.run(demo, "setup", "--check").out.endswith("ready\n")
+
+
+def test_a_changed_page_source_builds_again_without_reinstalling(rig: Rig):
+    demo = make_demo()
+    ready(rig, demo)
+    (rig.checkout / "ui" / "src" / "main.ts").write_text("// changed")
+    assert rig.run(demo, "setup").code == 0
+    assert rig.calls("npm") == ["npm run build"]
+
+
+def test_changed_packages_install_again_and_a_removed_build_builds_again(rig: Rig):
+    demo = make_demo()
+    ready(rig, demo)
+    (rig.checkout / "ui" / "package-lock.json").write_text('{"lockfileVersion": 3}')
+    assert rig.run(demo, "setup").code == 0
+    assert rig.calls("npm") == ["npm ci --no-audit --no-fund", "npm run build"]
+    rig.clear_calls()
+    shutil.rmtree(rig.checkout / "ui" / "dist")
+    assert rig.run(demo, "setup").code == 0
+    assert rig.calls("npm") == ["npm run build"]
+    rig.clear_calls()
+    shutil.rmtree(rig.checkout / "ui" / "node_modules")
+    assert rig.run(demo, "setup").code == 0  # the build is there and its inputs are the same
+    assert rig.calls("npm") == []
+    (rig.checkout / "ui" / "src" / "main.ts").write_text("// changed")
+    assert rig.run(demo, "setup").code == 0
+    assert rig.calls("npm") == ["npm ci --no-audit --no-fund", "npm run build"]
+
+
+def test_setup_reports_what_it_cannot_fix(rig: Rig):
+    rig.fake.unreachable = True
+    rig.insight_up = False
+    result = rig.run(make_demo(), "setup")
+    assert result.code == 1
+    assert (
+        f"  missing   pairing: the board does not answer at sima@{BOARD_IP}:22: pair the SDK "
+        "with it (sima-cli sdk setup --devkit <address>) or name another board with --board "
+        "[README.md, Requirements: Pairing]" in result.out
+    )
+    assert (
+        f"  missing   insight: Insight does not answer at {INSIGHT_URL}: is the SDK container's "
+        "Insight running? (insight-admin status) [README.md, Requirements: Insight]" in result.out
+    )
+    assert (
+        "  missing   source: Insight's source src1 is unknown: put a camera or a clip on it and "
+        "start it (Insight, Streaming) [README.md, Requirements: Video source]" in result.out
+    )
+
+
+def test_wrong_neat_and_a_stopped_source(rig: Rig):
+    rig.fake.on("import pyneat", stdout="0.5.0\n")
+    result = rig.run(make_demo(), "setup", "--check", "--board", f"sima@{BOARD_IP}")
+    assert (
+        "  missing   neat: the board's pyneat (~/pyneat/bin/python) is 0.5.0, the demo is made "
+        "for 0.6.2 [README.md, Requirements: Neat]" in result.out
+    )
+    assert (
+        "~/pyneat/bin/python -c 'import pyneat; print(pyneat.__version__)'"
+        in rig.fake.remote_commands
+    )
+    rig.slots = [{"n": 1, "state": "stopped"}]
+    assert "  missing   source: Insight's source src1 is stopped" in (
+        rig.run(make_demo(), "setup", "--check").out
+    )
+
+
+def test_a_board_without_pyneat_and_a_demo_with_its_own_python(rig: Rig):
+    rig.fake.on("import pyneat", returncode=1, stderr="ModuleNotFoundError: pyneat\n")
+    problem = neat("0.6.2").check(rig.ctx())
+    assert problem.message == (
+        "the board's pyneat (~/pyneat/bin/python) is none, the demo is made for 0.6.2"
+    )
+    demo = Demo("demo-template", "tracker_demo", steps=[], python="/opt/neat/bin/python")
+    neat("0.6.2").check(rig.ctx(demo))
+    assert rig.fake.remote_commands[-1].startswith("/opt/neat/bin/python -c ")
+    neat("0.6.2", python="~/other/bin/python").check(rig.ctx(demo))
+    assert rig.fake.remote_commands[-1].startswith("~/other/bin/python -c ")
+    for python in ("pyneat/bin/python", "~/../x/python", "/opt/x; rm -r y"):
+        with pytest.raises(ValueError):
+            neat("0.6.2", python=python)
+    with pytest.raises(ValueError):
+        neat("0.6 .2")
+
+
+def test_a_camera_that_publishes_to_the_source_is_a_source(rig: Rig):
+    rig.slots = [{"n": 1, "state": "external"}]
+    assert "  ok        source\n" in rig.run(make_demo(), "setup", "--check").out
+
+
+def test_insight_without_the_demos_channel(rig: Rig):
+    rig.channels = 2
+    problem = insight(5).check(rig.ctx())
+    assert problem.message == "Insight has channels 0..1, the demo shows on channel 5"
+    assert problem.readme == "Insight"
+    assert insight(1).check(rig.ctx()) is None
+
+
+@pytest.mark.parametrize(
+    "answer", ["not json", "[]", '{"max_video_channels": "48"}', '{"max_video_channels": true}']
+)
+def test_an_insight_answer_without_channels_is_insight_down(rig: Rig, answer: str):
+    ctx = rig.ctx()
+    ctx.host.fetch = lambda url: answer
+    assert insight(0).check(ctx).message.startswith("Insight does not answer at")
+    assert source(1).check(ctx).message.startswith("Insight's source src1 is unknown")
+
+
+def test_insight_and_the_source_report_their_status(rig: Rig):
+    ctx = rig.ctx()
+    assert (insight(0).status(ctx), source(1).status(ctx)) == ("OK", "OK")
+    assert source(2).status(ctx) == "DOWN (src2 not live)"
+    assert source(2).check(ctx).message.startswith("Insight's source src2 is missing:")
+    rig.insight_up = False
+    assert (insight(0).status(ctx), source(1).status(ctx)) == ("DOWN", "DOWN (src1 not live)")
+    demo = make_demo()
+    assert [part.name for part in demo.status_parts] == ["insight", "source"]
+
+
+def test_the_steps_point_to_their_readme_sections():
+    steps = make_demo(release_models("models/manifest", REPO, TAG)).steps
+    assert {step.name: step.readme for step in steps} == {
+        "pairing": "Pairing",
+        "checkout": "Checkout",
+        "neat": "Neat",
+        "insight": "Insight",
+        "source": "Video source",
+        "model": "Model",
+        "node": "Page",
+        "page": "Page",
+        "models": "Models",
+    }
+    fixable = {step.name for step in steps if step.fixable}
+    assert fixable == {"checkout", "model", "models", "node", "page"}
+
+
+# --- the checkout: nfs or copy --------------------------------------------------------------------
+
+
+def test_a_checkout_outside_the_workspace(rig: Rig):
+    """Today an error; now the board gets a copy in its board folder, which setup makes."""
+    copy_mode(rig)
+    demo = make_demo()
+    check = rig.run(demo, "setup", "--check")
+    assert (
+        "  missing   checkout: the board does not see this checkout, and the folder it is copied "
+        f"to, {BOARD_FOLDER}, does not exist yet [README.md, Requirements: Checkout]" in check.out
+    )
+    assert not [command for command in rig.fake.remote_commands if "mkdir" in command]
+    rig.clear_calls()
+    result = rig.run(demo, "setup")
+    assert result.code == 0, result.out + result.err
+    made = [command for command in rig.fake.remote_commands if command.startswith("mkdir -p")]
+    assert len(made) == 1 and "cd -P" in made[0]
+    assert not [argv for argv in rig.fake.host_commands if argv[0] in ("rsync", "bash")]
+    assert f"  ok        checkout (copy to {BOARD_FOLDER})\n" in (
+        rig.run(demo, "setup", "--check").out
+    )
+
+
+def test_a_board_folder_that_is_not_a_real_folder_is_reported(rig: Rig):
+    copy_mode(rig, folder="unusable")
+    demo = make_demo()
+    check = rig.run(demo, "setup", "--check")
+    assert (
+        "  missing   checkout: the board does not see this checkout, and the folder it is copied "
+        f"to, {BOARD_FOLDER}, is not a folder this user can write to (or a symlink, or inside "
+        "one): set another folder for this board in the boards file" in check.out
+    )
+    result = rig.run(demo, "setup")
+    assert result.code == 1
+    assert "  missing   checkout: checkout could not be made ready: `mkdir -p -- " in result.out
+    assert "sima-demo: the board folder is a symlink or inside one" in result.out
+
+
+def test_a_board_folder_under_the_sdks_mirror_is_a_checkout_problem(rig: Rig):
+    copy_mode(rig)
+    ctx = Context(make_demo(), rig.host(), Board(host=BOARD_IP, folder="/workspace-rsync/x"), {})
+    problem = checkout().check(ctx)
+    assert "/workspace-rsync" in problem.message and problem.readme == "Checkout"
+
+
+def test_pairing_answers(rig: Rig):
+    assert pairing().check(rig.ctx()) is None
+    assert rig.fake.remote_commands == ["true"]
+
+
+# --- the model from the Model Browser -------------------------------------------------------------
+
+
+def test_a_failed_model_download_says_why_and_leaves_no_download(rig: Rig):
+    rig.set("sima-cli-fails")
+    result = rig.run(make_demo(), "setup")
+    assert result.code == 1
+    assert (
+        "  missing   model: model could not be made ready: sima-cli could not download yolo26n "
+        "w8a8: no such model variant (./demo.py logs setup)" in result.out
+    )
+    assert not (rig.checkout / ".demo" / "download").exists()
+    assert not (rig.checkout / MODEL_FILE).exists()
+    assert '"no such model variant"' in rig.setup_log()
+
+
+def test_a_damaged_model_package_is_downloaded_again(rig: Rig):
+    (rig.checkout / "models").mkdir()
+    (rig.checkout / MODEL_FILE).write_bytes(b"\x1f\x8b not a whole archive")
+    step = model_browser("yolo26n", "w8a8", MODEL_FILE)
+    ctx = rig.ctx()
+    assert step.check(ctx).message == f"{MODEL_FILE} is missing"
+    step.fix(ctx)
+    assert step.check(ctx) is None
+
+
+def test_a_leftover_download_folder_is_replaced(rig: Rig):
+    leftover = rig.checkout / ".demo" / "download"
+    leftover.mkdir(parents=True)
+    (leftover / "half.zip").write_text("half")
+    model_browser("yolo26n", "w8a8", MODEL_FILE).fix(rig.ctx())
+    assert str(leftover) in rig.removed and not leftover.exists()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("", "w8a8", MODEL_FILE),
+        ("yolo26n", "w8 a8", MODEL_FILE),
+        ("yolo26n", "w8a8", "/models/m.tar.gz"),
+        ("yolo26n", "w8a8", "models/../../m.tar.gz"),
+        ("yolo26n", "w8a8", ""),
+    ],
+)
+def test_model_browser_refuses_arguments_it_cannot_use(arguments):
+    with pytest.raises(ValueError):
+        model_browser(*arguments)
+
+
+# --- models from a release ------------------------------------------------------------------------
+
+PACKAGES = {"palm_mpk.tar.gz": b"palm package", "LICENSE.palm": b"licence text"}
+
+
+def release(rig: Rig, packages: Mapping[str, bytes] = PACKAGES, *, served=None) -> None:
+    """A manifest pinning `packages`, and a release that serves `served` (default the same)."""
+    lines = ["# name, size in bytes, sha256", ""]
+    for name, data in packages.items():
+        lines.append(f"{name} {len(data)} {hashlib.sha256(data).hexdigest()}  # pinned")
+    (rig.checkout / "models").mkdir(exist_ok=True)
+    (rig.checkout / "models" / "manifest").write_text("\n".join(lines) + "\n")
+    assets = []
+    for name, data in (served or packages).items():
+        rig.set(f"assets/{name}", data)
+        rig.set(f"public/{name}", data)
+        url = f"https://api.github.com/repos/{REPO}/releases/assets/{name}"
+        assets.append({"name": name, "url": url})
+    rig.set("release.json", json.dumps({"tag_name": TAG, "assets": assets}))
+
+
+def all_argv(rig: Rig) -> list[str]:
+    return [" ".join(call.argv) for call in [*rig.tools.calls, *rig.fake.calls]]
+
+
+def test_release_models_download_with_the_token_on_stdin(rig: Rig):
+    release(rig)
+    rig.environ["GH_TOKEN"] = TOKEN
+    step = release_models("models/manifest", REPO, TAG)
+    ctx = rig.ctx()
+    assert step.check(ctx).message == (
+        "missing or not as models/manifest pins it: palm_mpk.tar.gz LICENSE.palm"
+    )
+    step.fix(ctx)
+    assert step.check(ctx) is None
+    for name, data in PACKAGES.items():
+        assert (rig.checkout / "models" / name).read_bytes() == data
+    assert not any(TOKEN in argv for argv in all_argv(rig))
+    assert TOKEN not in rig.setup_log() and TOKEN not in ctx.host.stdout.getvalue()
+    curls = [call for call in rig.tools.calls if call.argv[0] == "curl"]
+    assert len(curls) == 3  # the release once, then each asset
+    assert all(call.input == f"Authorization: Bearer {TOKEN}\n".encode() for call in curls)
+    assert curls[0].argv[-1] == f"https://api.github.com/repos/{REPO}/releases/tags/{TAG}"
+    assert (
+        curls[1].argv[-1] == f"https://api.github.com/repos/{REPO}/releases/assets/palm_mpk.tar.gz"
+    )
+    assert "Accept: application/octet-stream" in curls[1].argv
+    assert not (rig.checkout / ".demo" / "download").exists()
+
+
+def test_release_models_without_a_token_use_the_public_download(rig: Rig):
+    release(rig)
+    step = release_models("models/manifest", REPO, TAG)
+    ctx = rig.ctx()
+    step.fix(ctx)
+    assert step.check(ctx) is None
+    assert rig.calls("curl") == [
+        f"curl -fsSL --max-time 1800 -o {rig.checkout}/.demo/download/{name} "
+        f"https://github.com/{REPO}/releases/download/{TAG}/{name}"
+        for name in PACKAGES
+    ]
+
+
+def test_a_private_release_without_a_token_names_gh_token(rig: Rig):
+    release(rig)
+    rig.unset("public/palm_mpk.tar.gz")
+    with pytest.raises(StepFailed) as failed:
+        release_models("models/manifest", REPO, TAG).fix(rig.ctx())
+    assert "curl failed with exit status 22" in str(failed.value)
+    assert "while example-org/example-demo is private, the download needs GH_TOKEN" in str(
+        failed.value
+    )
+
+
+def test_only_the_packages_that_are_not_as_pinned_are_downloaded(rig: Rig):
+    release(rig)
+    (rig.checkout / "models" / "palm_mpk.tar.gz").write_bytes(PACKAGES["palm_mpk.tar.gz"])
+    (rig.checkout / "models" / "LICENSE.palm").write_bytes(b"licence texT")  # same size
+    step = release_models("models/manifest", REPO, TAG)
+    assert step.check(rig.ctx()).message.endswith("pins it: LICENSE.palm")
+    step.fix(rig.ctx())
+    assert [line.rsplit("/", 1)[1] for line in rig.calls("curl")] == ["LICENSE.palm"]
+
+
+def test_a_release_model_that_is_not_as_pinned_is_refused(rig: Rig):
+    release(rig, served={**PACKAGES, "palm_mpk.tar.gz": b"another package"})
+    with pytest.raises(StepFailed, match="palm_mpk.tar.gz is not as models/manifest pins it"):
+        release_models("models/manifest", REPO, TAG).fix(rig.ctx())
+    assert not (rig.checkout / "models" / "palm_mpk.tar.gz").exists()
+    assert not (rig.checkout / ".demo" / "download").exists()
+
+
+def test_a_release_without_the_package_says_so(rig: Rig):
+    release(rig, served={"LICENSE.palm": PACKAGES["LICENSE.palm"]})
+    rig.environ["GH_TOKEN"] = TOKEN
+    with pytest.raises(StepFailed, match=f"the release {TAG} of {REPO} has no palm_mpk.tar.gz"):
+        release_models("models/manifest", REPO, TAG).fix(rig.ctx())
+
+
+def test_release_models_need_their_manifest(rig: Rig):
+    step = release_models("models/manifest", REPO, TAG)
+    assert step.check(rig.ctx()).message == (
+        "models/manifest is missing: check out the whole repository"
+    )
+    (rig.checkout / "models").mkdir()
+    (rig.checkout / "models" / "manifest").write_text("palm_mpk.tar.gz big abc\n")
+    assert step.check(rig.ctx()).message.startswith("models/manifest is damaged: line 1:")
+    for line in ("../palm 1 " + "0" * 64, "a/b 1 " + "0" * 64):
+        (rig.checkout / "models" / "manifest").write_text(line + "\n")
+        assert "is damaged" in step.check(rig.ctx()).message
+
+
+def test_a_token_with_a_line_break_is_refused(rig: Rig):
+    release(rig)
+    rig.environ["GH_TOKEN"] = TOKEN + "\nX-Other: 1"
+    with pytest.raises(StepFailed, match="GH_TOKEN"):
+        release_models("models/manifest", REPO, TAG).fix(rig.ctx())
+    assert rig.calls("curl") == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("/models/manifest", REPO, TAG),
+        ("models/manifest", "no-owner", TAG),
+        ("models/manifest", "owner/repo/extra", TAG),
+        ("models/manifest", REPO, "tag with space"),
+        ("models/manifest", REPO, "../tag"),
+    ],
+)
+def test_release_models_refuse_arguments_they_cannot_use(arguments):
+    with pytest.raises(ValueError):
+        release_models(*arguments)
+
+
+# --- Node and the page ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("version", "enough"),
+    [
+        ("v24.15.0", True),
+        ("24.22.2", True),
+        ("22.22.0", True),
+        ("25.0.1", True),
+        ("22.21.9", False),
+        ("23.11.0", False),
+        ("24.14.1", False),
+        ("20.19.0", False),
+        ("garbage", False),
+    ],
+)
+def test_the_containers_node_when_it_is_new_enough(rig: Rig, version: str, enough: bool):
+    rig.set("node-version", version + "\n")
+    problem = node(NODE_VERSION, {ARCH: "0" * 64}).check(rig.ctx())
+    if enough:
+        assert problem is None
+    else:
+        assert problem.message == "no Node 22.22 or 24.15 or newer for the page's build"
+    assert rig.calls("node") == ["node -p process.versions.node"]
+
+
+def test_an_old_node_is_replaced_by_demo_shs_own(rig: Rig):
+    rig.set("node-version", "20.19.0")
+    result = rig.run(make_demo(), "setup")
+    assert result.code == 1  # the stubbed download fails
+    assert "  missing   node: node could not be made ready: curl failed with exit status 22" in (
+        result.out
+    )
+    assert rig.calls("curl -fsSL --max-time 300 -o")[0].endswith(
+        f"https://nodejs.org/dist/v{NODE_VERSION}/{NODE_STEM}.tar.xz"
+    )
+    assert "  missing   page:" in result.out and not rig.calls("npm")
+    assert not (rig.checkout / ".demo" / "tools" / f"{NODE_STEM}.tar.xz").exists()
+
+
+def test_an_old_node_is_replaced_by_the_demos_own_and_builds_the_page(rig: Rig):
+    rig.set("node-version", "20.19.0")
+    demo = make_demo(node_sha256=node_tarball(rig))
+    result = rig.run(demo, "setup")
+    assert result.code == 0, result.out + result.err
+    own = rig.checkout / ".demo" / "tools" / f"node-v{NODE_VERSION}"
+    assert os.access(own / "bin" / "node", os.X_OK)
+    assert tree(rig.checkout / ".demo" / "tools") == [
+        f"node-v{NODE_VERSION}",
+        f"node-v{NODE_VERSION}/bin",
+        f"node-v{NODE_VERSION}/bin/node",
+    ]
+    assert (rig.stub / "npm-path").read_text().splitlines() == [str(own / "bin")] * 2
+    assert f"  downloading Node {NODE_VERSION} for the page's build" in result.out
+    rig.clear_calls()
+    assert rig.run(demo, "setup", "--check").out.endswith("ready\n")
+    assert rig.calls("node") == []  # its own Node is there: the container's is not asked
+
+
+def test_a_node_download_with_another_checksum_is_refused(rig: Rig):
+    rig.set("node-version", "20.19.0")
+    node_tarball(rig)
+    step = node(NODE_VERSION, {ARCH: "f" * 64})
+    with pytest.raises(StepFailed, match="does not have the sha256 the demo pins"):
+        step.fix(rig.ctx())
+    assert tree(rig.checkout / ".demo" / "tools") == []
+    assert rig.calls("tar") == []
+
+
+def test_a_node_the_demo_pins_no_checksum_for(rig: Rig):
+    other = "arm64" if ARCH == "x64" else "x64"
+    with pytest.raises(StepFailed, match=f"no sha256 for Node {NODE_VERSION} on {ARCH}"):
+        node(NODE_VERSION, {other: "0" * 64}).fix(rig.ctx())
+    assert rig.calls("curl") == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("24.22", {"x64": "0" * 64}),
+        ("v24.22.2", {"x64": "0" * 64}),
+        (NODE_VERSION, {"x86": "0" * 64}),
+        (NODE_VERSION, {"x64": "0" * 63}),
+        (NODE_VERSION, {}),
+    ],
+)
+def test_node_refuses_arguments_it_cannot_use(arguments):
+    with pytest.raises(ValueError):
+        node(*arguments)
+
+
+def test_the_page_builds_with_the_containers_node_without_a_node_step(rig: Rig):
+    demo = Demo("demo-template", "tracker_demo", steps=[page()])
+    step = demo.steps[0]
+    ctx = rig.ctx(demo)
+    step.fix(ctx)
+    assert step.check(ctx) is None
+    assert (rig.stub / "npm-path").read_text().splitlines() == [str(rig.stub / "bin")] * 2
+
+
+def test_a_failed_page_build_is_built_again(rig: Rig):
+    rig.set("npm-fails")
+    demo = make_demo()
+    result = rig.run(demo, "setup")
+    assert (
+        "  missing   page: page could not be made ready: npm failed with exit status 1: npm ERR! "
+        "build failed (./demo.py logs setup)" in result.out
+    )
+    rig.unset("npm-fails")
+    rig.clear_calls()
+    assert rig.run(demo, "setup").code == 0
+    assert rig.calls("npm") == ["npm ci --no-audit --no-fund", "npm run build"]
+
+
+def test_an_install_or_build_that_fails_part_way_runs_again(rig: Rig):
+    demo = make_demo()
+    ready(rig, demo)
+    main = rig.checkout / "ui" / "src" / "main.ts"
+    main.write_text("// changed")
+    rig.set("npm-fails-late")  # the build fails, the last build's index.html still there
+    assert rig.run(demo, "setup").code == 1
+    rig.unset("npm-fails-late")
+    main.write_text("// page")  # back to the sources of the last good build
+    rig.clear_calls()
+    assert rig.run(demo, "setup").code == 0
+    assert rig.calls("npm") == ["npm run build"]
+    shutil.rmtree(rig.checkout / "ui" / "node_modules")
+    main.write_text("// changed again")
+    rig.set("npm-fails-late")  # npm ci makes node_modules, then fails
+    assert rig.run(demo, "setup").code == 1
+    rig.unset("npm-fails-late")
+    rig.clear_calls()
+    assert rig.run(demo, "setup").code == 0
+    assert rig.calls("npm") == ["npm ci --no-audit --no-fund", "npm run build"]
+
+
+def test_a_missing_page_folder(rig: Rig):
+    step = page("web")
+    assert step.check(rig.ctx()).message == "web is missing: check out the whole repository"
+    with pytest.raises(StepFailed, match="web is missing"):
+        step.fix(rig.ctx())
+    with pytest.raises(ValueError):
+        page("../ui")
+
+
+# --- setup's deletes ------------------------------------------------------------------------------
+
+
+def test_setup_deletes_only_inside_the_checkouts_demo_folder(rig: Rig):
+    release(rig)
+    rig.set("node-version", "20.19.0")
+    (rig.checkout / ".demo" / "download").mkdir(parents=True)
+    result = rig.run(
+        make_demo(release_models("models/manifest", REPO, TAG), node_sha256=node_tarball(rig)),
+        "setup",
+    )
+    assert result.code == 0, result.out + result.err
+    demo_folder = rig.checkout / ".demo"
+    assert rig.removed
+    assert all(Path(path).is_relative_to(demo_folder) for path in rig.removed)
+    assert str(demo_folder) not in rig.removed
+
+
+def test_the_zip_from_the_model_browser_stays_in_the_download_folder(rig: Rig):
+    """A zip whose entries point outside is unpacked inside the download folder anyway."""
+    script = rig.stub / "bin" / "sima-cli"
+    script.write_text(
+        "#!/usr/bin/env python3\nimport json, zipfile\n"
+        "with zipfile.ZipFile('m.zip', 'w') as z:\n"
+        "    z.writestr('../../escaped', 'x')\n"
+        "print(json.dumps({'path': 'm.zip'}))\n"
+    )
+    with pytest.raises(StepFailed, match="has no yolo26n_w8a8_mpk.tar.gz"):
+        model_browser("yolo26n", "w8a8", MODEL_FILE).fix(rig.ctx())
+    assert not (rig.checkout / ".demo" / "escaped").exists()
+    assert not (rig.checkout / "escaped").exists()
+
+
+def test_a_download_path_outside_the_download_folder_is_refused(rig: Rig):
+    (rig.checkout / "models").mkdir()
+    (rig.checkout / "models" / "elsewhere.zip").write_bytes(b"x")
+    script = rig.stub / "bin" / "sima-cli"
+    script.write_text(
+        "#!/usr/bin/env python3\nimport json\n"
+        "print(json.dumps({'path': '../../models/elsewhere.zip'}))\n"
+    )
+    with pytest.raises(StepFailed, match="not a file in the download folder"):
+        model_browser("yolo26n", "w8a8", MODEL_FILE).fix(rig.ctx())
+    assert (rig.checkout / "models" / "elsewhere.zip").read_bytes() == b"x"

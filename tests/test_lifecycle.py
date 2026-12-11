@@ -10,13 +10,16 @@ from __future__ import annotations
 import fcntl
 import io
 import json
+import os
 import shlex
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 from fakes import UNREACHABLE, Call, FakeBoard
 
+import sima_demo_board
 from sima_demo import Context, Demo, Host, Problem, StepFailed
 from sima_demo.boards import Board
 from sima_demo.remote import COPY_EXCLUDES, CommandFailed, Completed, copy_fingerprint
@@ -80,7 +83,7 @@ class World:
     dies: bool = False  # the app ends at once
     stubborn: bool = False  # the app ignores TERM
     launch_drops: bool = False  # the connection drops after the start
-    removed: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)  # every host delete, in order
 
     def __post_init__(self):
         self.checkout = self.root / "workspace" / "demo-template"
@@ -143,7 +146,7 @@ class World:
             fetch=self.fetch,
             clock=self.clock,
             sleep=self.clock.sleep,
-            remover=self.removed.append,
+            remover=self.remove,
             checkout=self.checkout,
             stdout=io.StringIO(),
             stderr=io.StringIO(),
@@ -154,6 +157,16 @@ class World:
         with pytest.raises(SystemExit) as exit:
             demo.main(list(args), host=host)
         return Result(exit.value.code, host.stdout.getvalue(), host.stderr.getvalue())
+
+    def remove(self, path: str) -> None:
+        """The host's remover: records the delete and deletes, only inside the test's temporary
+        folder (the checkout's `.demo`, where the base is staged)."""
+        assert Path(path).is_relative_to(self.checkout / ".demo"), path
+        self.removed.append(path)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.unlink(path)
 
     def started(self) -> list[str]:
         return [command for command in self.fake.remote_commands if "setsid nohup" in command]
@@ -1008,3 +1021,80 @@ def test_the_context_deletes_only_inside_its_roots(world: World):
     assert world.fake.remote_commands[-1] == expected
     with pytest.raises(UnsafeDelete):
         ctx.delete_board(BOARD_FOLDER)
+
+
+# --- the board-side base --------------------------------------------------------------------------
+
+BASE_PACKAGE = Path(sima_demo_board.__file__).parent
+
+
+def base_files(folder: Path) -> list[tuple[str, bytes]]:
+    return sorted(
+        (str(path.relative_to(folder)), path.read_bytes())
+        for path in folder.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    )
+
+
+def test_up_places_the_board_side_base_where_the_app_finds_it(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    assert world.run(demo, "up").code == 0
+    base = world.checkout / ".demo" / "board-lib"
+    assert base_files(base / "sima_demo_board") == base_files(BASE_PACKAGE)
+    assert sorted(path.name for path in base.iterdir()) == ["sima_demo_board"]
+    assert f'PYTHONPATH={base}"' in world.started()[0]
+
+
+def test_every_start_replaces_the_base_and_an_adopted_app_keeps_it(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    demo_folder = world.checkout / ".demo"
+    stale = demo_folder / "board-lib" / "sima_demo_board" / "stale.py"
+    stale.write_text("# from an older library\n")
+    assert world.run(demo, "up").code == 0  # adopts the running app
+    assert stale.exists()
+    for _ in range(2):
+        world.app = None  # crashed
+        assert world.run(demo, "up").code == 0
+        assert not stale.exists()
+        assert base_files(demo_folder / "board-lib" / "sima_demo_board") == base_files(BASE_PACKAGE)
+    assert sorted(path.name for path in demo_folder.iterdir() if "board-lib" in path.name) == [
+        "board-lib"
+    ]
+    assert world.removed == [str(demo_folder / "board-lib.old")] * 2
+
+
+def test_copy_mode_copies_the_board_side_base_after_the_checkout(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    assert world.run(demo, "up").code == 0
+    texts = [call.text for call in world.fake.calls]
+    copies = [i for i, text in enumerate(texts) if text.startswith("rsync -a")]
+    start = next(i for i, text in enumerate(texts) if "setsid nohup" in text)
+    assert len(copies) == 2 and copies[1] < start
+    assert f"{world.checkout}/ {TARGET}:{BOARD_FOLDER}/checkout.partial/" in texts[copies[0]]
+    assert (
+        f"{world.checkout}/.demo/board-lib/ {TARGET}:{BOARD_FOLDER}/lib.partial/"
+        in texts[copies[1]]
+    )
+    assert f"--link-dest={BOARD_FOLDER}/lib " in texts[copies[1]]
+    swap = texts[copies[1] + 1]
+    assert f"mv -- {BOARD_FOLDER}/lib.partial {BOARD_FOLDER}/lib" in swap
+    assert [argv for argv in world.fake.host_commands if argv[:2] == ["rsync", "--version"]] == [
+        ["rsync", "--version"]
+    ]  # one choice of transfer for both copies
+
+
+def test_up_fails_before_the_start_when_the_base_cannot_be_copied(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.fake.on("lib.partial/", returncode=23, stderr="rsync error: some files were not copied\n")
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert "could not place the board-side base in " + f"{BOARD_FOLDER}/lib" in result.err
+    assert "rsync error" in result.err
+    assert world.started() == []

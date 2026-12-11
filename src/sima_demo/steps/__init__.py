@@ -3,7 +3,8 @@
 A step is anything with a `name`, `fixable`, `check(ctx)` and `fix(ctx)` (`Step`). The library's
 ready-made steps live in this package's modules; a demo's own steps are plain functions turned
 into a step with `Demo.step`. A step that can also say how its part is doing right now has a
-`status(ctx)` (`StatusPart`), which `./demo.py status` shows as a line of its own.
+`status(ctx)` (`StatusPart`), which `./demo.py status` shows as a line of its own; one whose ok
+line says more in `setup --check` has a `detail(ctx)` (`Detailed`).
 """
 
 from __future__ import annotations
@@ -42,12 +43,30 @@ class Step(Protocol):
         ...
 
 
+class ReportOnly:
+    """A ready-made step that setup cannot fix: it only reports what it finds."""
+
+    name: str
+    fixable = False
+
+    def fix(self, ctx: Context) -> None:
+        raise StepFailed(f"setup cannot fix the {self.name} step")
+
+
 @runtime_checkable
 class StatusPart(Protocol):
     name: str
 
     def status(self, ctx: Context) -> str:
         """The part's state: `OK`, or what is wrong in a few words (`DOWN (src1 not live)`)."""
+        ...
+
+
+@runtime_checkable
+class Detailed(Protocol):
+    def detail(self, ctx: Context) -> str:
+        """What `setup --check` adds to the step's ok line, in a few words (`copy to <folder>`).
+        Called only after the step's check found it ready."""
         ...
 
 

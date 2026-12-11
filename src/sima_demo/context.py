@@ -19,13 +19,18 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
+import sima_demo_board
 from sima_demo.boards import Board
 from sima_demo.remote import (
+    BOARD_BASE,
+    BOARD_CHECKOUT,
+    BOARD_STATE,
     COPY_EXCLUDES,
     CheckoutMode,
     Completed,
     Remote,
     Runner,
+    Transfer,
     board_folder,
     choose_transfer,
     probe_checkout,
@@ -39,10 +44,10 @@ if TYPE_CHECKING:
     from sima_demo.demo import Demo
 
 HOST_STATE = ".demo"  # in the checkout: the lock, the up record, logs, downloads and tools
-NFS_BASE = "board-lib"  # in the checkout's .demo: the board-side base in nfs mode
-COPY_CHECKOUT = "checkout"  # in the board folder, as remote's push places it
-COPY_STATE = "state"
-COPY_BASE = "lib"
+# In the checkout's .demo: the board-side base, as the app finds it in nfs mode and as up copies it
+# to the board folder's `lib` in copy mode.
+NFS_BASE = "board-lib"
+BASE_PACKAGE = Path(sima_demo_board.__file__).parent  # as installed with this library
 
 
 def remove_path(path: str) -> None:
@@ -116,9 +121,9 @@ class Layout:
     def copy(cls, folder: str) -> Layout:
         return cls(
             "copy",
-            posixpath.join(folder, COPY_CHECKOUT),
-            posixpath.join(folder, COPY_STATE),
-            posixpath.join(folder, COPY_BASE),
+            posixpath.join(folder, BOARD_CHECKOUT),
+            posixpath.join(folder, BOARD_STATE),
+            posixpath.join(folder, BOARD_BASE),
             folder,
         )
 
@@ -245,10 +250,41 @@ class Context:
         command = board_delete_command(path, self.layout.root, home=self.remote.home())
         self.remote.run(command)
 
+    @cached_property
+    def _transfer(self) -> Transfer:
+        return choose_transfer(self.remote, self.host.runner)
+
     def push(self) -> str:
         """Copy the checkout to the board (copy mode); returns the transfer's name."""
         if self.mode != "copy":
             raise ValueError("the checkout is copied only in copy mode")
-        transfer = choose_transfer(self.remote, self.host.runner)
-        transfer.push(self.checkout, COPY_EXCLUDES, board_folder=self.layout.root)
-        return transfer.name
+        self._transfer.push(self.checkout, COPY_EXCLUDES, board_folder=self.layout.root)
+        return self._transfer.name
+
+    def place_base(self) -> None:
+        """Put the board-side base (`sima_demo_board`, as installed with this library) into
+        `base_dir`, replacing what an earlier up put there; up calls it before every start.
+
+        The base is staged in the checkout's `.demo/board-lib`, which is `base_dir` in nfs mode:
+        copied into a fresh `board-lib.partial`, which replaces `board-lib` only once it is
+        complete. In copy mode up then copies it to the board folder's `lib` the way it copies
+        the checkout.
+        """
+        staged = self.host_state / NFS_BASE
+        partial = staged.with_name(f"{NFS_BASE}.partial")
+        old = staged.with_name(f"{NFS_BASE}.old")
+        for leftover in (partial, old):
+            if os.path.lexists(leftover):
+                self.delete_host(leftover)
+        shutil.copytree(
+            BASE_PACKAGE,
+            partial / BASE_PACKAGE.name,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        if os.path.lexists(staged):
+            os.rename(staged, old)
+        os.rename(partial, staged)
+        if os.path.lexists(old):
+            self.delete_host(old)
+        if self.mode == "copy":
+            self._transfer.push(staged, (), board_folder=self.layout.root, into=BOARD_BASE)

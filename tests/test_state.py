@@ -1,4 +1,6 @@
 import json
+import ssl
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -289,3 +291,55 @@ def test_health_with_nothing_listening_is_none():
     url = f"http://127.0.0.1:{server.server_port}"
     server.server_close()
     assert health(url, "i1", urlopen_fetch) == "none"
+
+
+@pytest.fixture
+def tls_page(tmp_path: Path):
+    """A local HTTPS page with a self-signed certificate, as Insight in the SDK container has."""
+    key, cert = tmp_path / "key.pem", tmp_path / "cert.pem"
+    made = subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=insight",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if made.returncode != 0:
+        pytest.skip("openssl cannot make a certificate here")
+    server = HTTPServer(("127.0.0.1", 0), _Page)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.answer = (200, '{"max_video_channels": 48}')
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_https_on_this_host_does_not_verify_the_self_signed_certificate(tls_page):
+    url = f"https://127.0.0.1:{tls_page.server_port}/api/viewer-url"
+    assert json.loads(urlopen_fetch(url)) == {"max_video_channels": 48}
+
+
+def test_https_by_any_other_name_verifies_the_certificate(tls_page):
+    url = f"https://localhost:{tls_page.server_port}/api/viewer-url"
+    with pytest.raises(OSError, match="CERTIFICATE_VERIFY_FAILED"):
+        urlopen_fetch(url)

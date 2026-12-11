@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import fcntl
 import http.client
+import ipaddress
 import json
 import os
 import re
+import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -205,11 +208,30 @@ def app_pids(remote: Remote, instance: str) -> list[int]:
     return [int(word) for word in words]
 
 
+def _tls_context(url: str) -> ssl.SSLContext | None:
+    """No certificate check for HTTPS to a loopback address (Insight in the SDK container has a
+    self-signed one); the default checks for anything else."""
+    parts = urllib.parse.urlsplit(url)
+    try:
+        loopback = ipaddress.ip_address(parts.hostname or "").is_loopback
+    except ValueError:
+        loopback = False
+    if parts.scheme != "https" or not loopback:
+        return None
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 def urlopen_fetch(url: str) -> str:
     """The body of `url` whatever the status: the page answers 503 before its first result, and
-    that body says whether the app is starting or failing."""
+    that body says whether the app is starting or failing. HTTPS to this host's loopback address
+    (Insight) is not checked for its certificate."""
     try:
-        with urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT) as response:
+        with urllib.request.urlopen(
+            url, timeout=HEALTH_TIMEOUT, context=_tls_context(url)
+        ) as response:
             return response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as error:
         with error:

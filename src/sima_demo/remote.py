@@ -53,15 +53,20 @@ SSH_FAILURE = re.compile(
 COPY_EXCLUDES = (".git", ".demo", "ui/node_modules", "ui/.angular")
 
 BOARD_FOLDERS = "sima-demo"  # the demos' board folders, in the board user's home
-# In a demo's board folder: the copy of the checkout, which every push replaces wholesale, and
-# beside it `state`, for what the board writes and keeps (a push never touches it).
+# In a demo's board folder: the copy of the checkout and the board-side base (`lib`), each of
+# which a push replaces wholesale, and beside them `state`, for what the board writes and keeps (a
+# push never touches it).
 BOARD_CHECKOUT = "checkout"
+BOARD_BASE = "lib"
 BOARD_STATE = "state"
+PUSHED_FOLDERS = (BOARD_CHECKOUT, BOARD_BASE)
 SDK_RSYNC_MIRROR = "/workspace-rsync"  # the SDK mirrors this with --delete: never a board folder
 
 DEMO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+PYTHON_PATH = re.compile(r"(~/|/)[A-Za-z0-9._/+-]+")
 
 CheckoutMode = Literal["nfs", "copy"]
+FolderState = Literal["ready", "missing", "unusable"]
 
 
 class BoardUnreachable(Exception):
@@ -234,6 +239,63 @@ def check_board_folder(folder: str, *, home: str) -> str:
     return folder
 
 
+def check_python(python: str) -> str:
+    """`python`, when it is a path to a Python on the board: absolute or `~/`, without `..`."""
+    if (
+        not isinstance(python, str)
+        or not PYTHON_PATH.fullmatch(python)
+        or ".." in python.split("/")
+    ):
+        raise ValueError(f"python {python!r} is not an absolute or ~/ path on the board")
+    return python
+
+
+def shell_python(python: str) -> str:
+    """`python` for the board's shell: quoted, with a leading `~/` left for the shell."""
+    python = check_python(python)
+    if python.startswith("~/"):
+        return "~/" + shlex.quote(python[2:])
+    return shlex.quote(python)
+
+
+def _is_real_folder(folder: str) -> str:
+    """A shell test: `folder` resolves to exactly itself (no symlink in or above it)."""
+    q = shlex.quote(folder)
+    return f'[ "$(CDPATH= cd -P {q} 2>/dev/null && pwd -P)" = {q} ]'
+
+
+def _make_folder(root: str) -> str:
+    """A board command that makes the board folder `root`, and fails when it is not a real
+    folder (a symlink, or inside one)."""
+    symlinked = shlex.quote(
+        f"sima-demo: the board folder {root} is a symlink or inside one: set its real path as "
+        "this board's folder in the boards file"
+    )
+    return (
+        f"mkdir -p -- {shlex.quote(root)} && if {_is_real_folder(root)}; then true; "
+        f"else printf '%s\\n' {symlinked} >&2; false; fi"
+    )
+
+
+def board_folder_state(remote: Remote, folder: str) -> FolderState:
+    """Whether the demo's board folder is `ready` (a real folder the board user can write to),
+    `missing`, or `unusable` (anything else: a file, a symlink or inside one, not writable).
+    Changes nothing."""
+    root = check_board_folder(folder, home=remote.home())
+    q = shlex.quote(root)
+    answer = remote.run(
+        f"if [ ! -e {q} ] && [ ! -L {q} ]; then echo missing; "
+        f"elif [ -d {q} ] && [ -w {q} ] && {_is_real_folder(root)}; then echo ready; "
+        "else echo unusable; fi"
+    ).stdout.strip()
+    return answer if answer in ("ready", "missing") else "unusable"
+
+
+def make_board_folder(remote: Remote, folder: str) -> None:
+    """Make the demo's board folder; fails (CommandFailed) when it is not a real folder."""
+    remote.run(_make_folder(check_board_folder(folder, home=remote.home())))
+
+
 FINGERPRINT_SKIPS = ("__pycache__",)  # folders Python writes as it runs, wherever they are
 
 
@@ -271,7 +333,9 @@ def copy_fingerprint(src: Path, excludes: Sequence[str]) -> str:
 class Transfer(Protocol):
     name: str
 
-    def push(self, src: Path, excludes: Sequence[str], *, board_folder: str) -> None: ...
+    def push(
+        self, src: Path, excludes: Sequence[str], *, board_folder: str, into: str = BOARD_CHECKOUT
+    ) -> None: ...
 
 
 def _exclude(path: str) -> str:
@@ -291,23 +355,16 @@ class _Staging:
     swap: str
 
 
-def _staging(board_folder: str, home: str) -> _Staging:
+def _staging(board_folder: str, home: str, into: str) -> _Staging:
+    if into not in PUSHED_FOLDERS:
+        raise ValueError(f"a push goes into one of {PUSHED_FOLDERS}, not {into!r}")
     root = check_board_folder(board_folder, home=home)
-    dest = f"{root}/{BOARD_CHECKOUT}"
+    dest = f"{root}/{into}"
     partial, old = f"{dest}.partial", f"{dest}.old"
     delete_partial = board_delete_command(partial, root, home=home)
     delete_old = board_delete_command(old, root, home=home)
     q = shlex.quote
-    symlinked = q(
-        f"sima-demo: the board folder {root} is a symlink or inside one: set its real path as "
-        "this board's folder in the boards file"
-    )
-    prepare = (
-        f"mkdir -p -- {q(root)} && "
-        f'if [ "$(CDPATH= cd -P {q(root)} 2>/dev/null && pwd -P)" = {q(root)} ]; then true; '
-        f"else printf '%s\\n' {symlinked} >&2; false; fi && "
-        f"{delete_partial} && mkdir -- {q(partial)}"
-    )
+    prepare = f"{_make_folder(root)} && {delete_partial} && mkdir -- {q(partial)}"
     swap = (
         f"{delete_old} && if [ -e {q(dest)} ] || [ -L {q(dest)} ]; then "
         f"mv -- {q(dest)} {q(old)}; fi && mv -- {q(partial)} {q(dest)} && {delete_old}"
@@ -316,7 +373,7 @@ def _staging(board_folder: str, home: str) -> _Staging:
 
 
 class _StagedTransfer:
-    """A copy into `checkout.partial` that replaces `checkout` only once it is complete."""
+    """A copy into `<into>.partial` that replaces `<into>` only once it is complete."""
 
     name: str
 
@@ -324,19 +381,22 @@ class _StagedTransfer:
         self._remote = remote
         self._runner = runner
 
-    def push(self, src: Path, excludes: Sequence[str], *, board_folder: str) -> None:
-        """Copy the host folder `src`, without `excludes`, to `<board_folder>/checkout`.
+    def push(
+        self, src: Path, excludes: Sequence[str], *, board_folder: str, into: str = BOARD_CHECKOUT
+    ) -> None:
+        """Copy the host folder `src`, without `excludes`, to `<board_folder>/<into>` (the
+        checkout, or the board-side base).
 
         `board_folder` is the demo's folder as `board_folder()` returns it. The copy goes into a
-        fresh `checkout.partial`; only after it succeeded is the old `checkout` moved aside to
-        `checkout.old`, `.partial` moved into its place and `.old` deleted. A failed or
-        interrupted copy leaves `checkout` as it was, and the next push starts a new `.partial`.
-        Nothing else in `board_folder` is touched.
+        fresh `<into>.partial`; only after it succeeded is the old `<into>` moved aside to
+        `<into>.old`, `.partial` moved into its place and `.old` deleted. A failed or interrupted
+        copy leaves `<into>` as it was, and the next push starts a new `.partial`. Nothing else
+        in `board_folder` is touched.
         """
         if not src.is_absolute():
             raise ValueError(f"the folder to copy, {src}, is not an absolute path")
         excludes = [_exclude(path) for path in excludes]
-        staging = _staging(board_folder, self._remote.home())
+        staging = _staging(board_folder, self._remote.home(), into)
         self._remote.run(staging.prepare)
         copied = self._runner(self._copy_argv(src, staging, excludes))
         self._remote.checked(copied, f"the copy to {self._remote.board.ssh_target} ({self.name})")

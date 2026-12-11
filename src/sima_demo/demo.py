@@ -33,7 +33,9 @@ from sima_demo.remote import (
     DEMO_NAME,
     BoardUnreachable,
     CommandFailed,
+    check_python,
     copy_fingerprint,
+    shell_python,
 )
 from sima_demo.safety import UnsafeDelete
 from sima_demo.state import (
@@ -47,7 +49,15 @@ from sima_demo.state import (
     load_up,
     save_up,
 )
-from sima_demo.steps import FunctionStep, Problem, StatusPart, Step, StepBuilder, StepFailed
+from sima_demo.steps import (
+    Detailed,
+    FunctionStep,
+    Problem,
+    StatusPart,
+    Step,
+    StepBuilder,
+    StepFailed,
+)
 
 DEFAULT_PYTHON = "~/pyneat/bin/python"
 PROGRESS_EVERY_S = 15
@@ -56,7 +66,6 @@ DEFAULT_LOG_LINES = 50
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_STATE_DIR", "PYTHONPATH")
 SETTINGS_ENV_PREFIX = "SIMA_DEMO_"
-PYTHON_PATH = re.compile(r"(~/|/)[A-Za-z0-9._/+-]+")
 
 
 class Failed(Exception):
@@ -75,13 +84,6 @@ def same_board(one: Board, other: Board) -> bool:
         other.port,
         other.folder,
     )
-
-
-def _shell_python(python: str) -> str:
-    """`python` for the board's shell: quoted, with a leading `~/` left for the shell."""
-    if python.startswith("~/"):
-        return "~/" + shlex.quote(python[2:])
-    return shlex.quote(python)
 
 
 class Demo:
@@ -109,8 +111,7 @@ class Demo:
             )
         if not (app.isascii() and app.isidentifier()):
             raise ValueError(f"the app {app!r} is not a Python module name")
-        if not PYTHON_PATH.fullmatch(python) or ".." in python.split("/"):
-            raise ValueError(f"python {python!r} is not an absolute or ~/ path on the board")
+        check_python(python)
         self.name = name
         self.app = app
         self.steps: list[Step] = []
@@ -292,7 +293,8 @@ class _Session:
                     ctx.log_setup(f"{step.name}: {problem.message} (setup cannot fix this)")
             if problem is None:
                 if not fix:
-                    self.host.say(f"  {'ok':<9} {step.name}")
+                    detail = f" ({step.detail(ctx)})" if isinstance(step, Detailed) else ""
+                    self.host.say(f"  {'ok':<9} {step.name}{detail}")
                 continue
             self.host.say(
                 f"  {'missing':<9} {step.name}: {problem.message} "
@@ -313,7 +315,7 @@ class _Session:
     def _fix(self, ctx: Context, step: Step, problem: Problem) -> Problem | None:
         try:
             step.fix(ctx)
-        except (StepFailed, CommandFailed, BoardUnreachable) as error:
+        except (StepFailed, CommandFailed, BoardUnreachable, OSError) as error:
             reason, readme = str(error), problem.readme
         else:
             after = self._check(ctx, step)
@@ -377,6 +379,12 @@ class _Session:
                 transport = ctx.push()
             except (BoardUnreachable, CommandFailed) as error:
                 raise Failed(f"could not copy the checkout to the board: {error}") from error
+        try:
+            ctx.place_base()
+        except (BoardUnreachable, CommandFailed, OSError) as error:
+            raise Failed(
+                f"could not place the board-side base in {ctx.base_dir}: {error}"
+            ) from error
         record = UpRecord(
             instance=f"{int(time.time())}-{os.getpid()}-{secrets.randbelow(1 << 16)}",
             board=ctx.board,
@@ -417,7 +425,7 @@ class _Session:
             f"mkdir -p -- {q(logs)} || exit 1; "
             f"printf '\\n%s\\n' {header} >> {log}; "
             f"env {assignments} {python_path} "
-            f"setsid nohup {_shell_python(self.demo.python)} -u -m {self.demo.app} "
+            f"setsid nohup {shell_python(self.demo.python)} -u -m {self.demo.app} "
             f">> {log} 2>&1 < /dev/null &"
         )
 
