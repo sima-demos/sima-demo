@@ -984,3 +984,17 @@ def test_setup_asks_a_dead_board_once_and_reports_the_other_board_steps_as_not_c
             assert f"  missing   {step}: not checked: the board does not answer [README.md" in (
                 result.out
             )
+
+
+def test_neat_checks_the_python_of_the_context_of_a_demo_without_one_of_its_own(rig: Rig):
+    rig.fake.home = "/home/demo-user"
+    demo = Demo(
+        "demo-template",
+        "tracker_demo",
+        steps=[],
+        python=lambda ctx: f"{ctx.remote.home()}/v/python",
+    )
+    neat("0.6.2").check(rig.ctx(demo))
+    assert rig.fake.remote_commands[-1].startswith("/home/demo-user/v/python -c ")
+    neat("0.6.2", python="~/other/bin/python").check(rig.ctx(demo))
+    assert rig.fake.remote_commands[-1].startswith("~/other/bin/python -c ")

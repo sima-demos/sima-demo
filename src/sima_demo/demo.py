@@ -98,7 +98,8 @@ class Demo:
     """One demo: its name (the board folder's name in copy mode), its board app (the module in
     `board/<app>/`), the steps setup runs in order and the settings they and `env` read. The
     app's page answers on `page_port`, over HTTPS when the demo gives its certificate
-    (`page_cert`, a path in the checkout such as `.demo/tls/cert.pem`)."""
+    (`page_cert`, a path in the checkout such as `tls/cert.pem`). The board's Python (`python`)
+    is a path, or a function of the context for one that depends on the board (`ctx.python`)."""
 
     def __init__(
         self,
@@ -113,7 +114,7 @@ class Demo:
         up_timeout_s: int = 120,
         stop_timeout_s: int = 30,
         status_parts: list[StatusPart] | None = None,
-        python: str = DEFAULT_PYTHON,
+        python: str | Callable[[Context], str] = DEFAULT_PYTHON,
     ):
         if not DEMO_NAME.fullmatch(name):
             raise ValueError(
@@ -122,7 +123,8 @@ class Demo:
             )
         if not (app.isascii() and app.isidentifier()):
             raise ValueError(f"the app {app!r} is not a Python module name")
-        check_python(python)
+        if not callable(python):
+            check_python(python)
         for key in settings or {}:
             if not (isinstance(key, str) and SETTING_KEY.fullmatch(key)):
                 raise ValueError(
@@ -306,14 +308,15 @@ class _Session:
 
     def setup(self) -> int:
         board = self._board()
-        ctx = self._context(board)
         if self.args.check:
+            ctx = self._context(board, self._settings_over(load_up(self.up_file)))
             self.host.say(f"setup --check on {describe(board)}:")
             if self._run_setup(ctx, fix=False):
                 return 1
             self.host.say("ready")
             return 0
         with checkout_lock(self.state):
+            ctx = self._context(board, self._settings_over(load_up(self.up_file)))
             if self._run_setup(ctx, fix=True):
                 raise Failed("setup is not complete: fix what is listed above, then run it again")
         self.host.say("setup done: ./demo.py up starts the demo")
@@ -387,6 +390,7 @@ class _Session:
                 raise Failed(
                     "setup is not complete: fix what is listed above, then run ./demo.py up again"
                 )
+            self._python(ctx)  # a demo's mistake fails before anything changes
             own_env = None
             if record is not None:
                 recorded = self._recorded(record)
@@ -471,6 +475,12 @@ class _Session:
         self.host.say(f"started the app on {ctx.board.host}")
         return record
 
+    def _python(self, ctx: Context) -> str:
+        try:
+            return ctx.python
+        except StepFailed as error:
+            raise Failed(str(error)) from error
+
     def _own_env(self, ctx: Context) -> dict[str, str]:
         """The variables the demo's `env` gives the app, when it may set them."""
         own = {name: str(value) for name, value in self.demo.env(ctx).items()}
@@ -498,7 +508,7 @@ class _Session:
             f"mkdir -p -- {q(logs)} || exit 1; "
             f"printf '\\n%s\\n' {header} >> {log}; "
             f"env {assignments} {python_path} "
-            f"setsid nohup {shell_python(self.demo.python)} -u -m {self.demo.app} "
+            f"setsid nohup {shell_python(ctx.python)} -u -m {self.demo.app} "
             f">> {log} 2>&1 < /dev/null &"
         )
 

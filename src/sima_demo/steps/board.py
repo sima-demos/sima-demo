@@ -92,7 +92,7 @@ class _Neat(ReportOnly):
         self.python = None if python is None else check_python(python)
 
     def check(self, ctx: Context) -> Problem | None:
-        python = self.python or ctx.demo.python
+        python = self.python or ctx.python
         result = ctx.remote.run(
             f"{shell_python(python)} -c 'import pyneat; print(pyneat.__version__)'", check=False
         )
@@ -108,5 +108,5 @@ class _Neat(ReportOnly):
 
 def neat(version: str, python: str | None = None):
     """The board's pyneat is `version`, in `python` (default: the Python the demo's app runs
-    with, `Demo(python=...)`)."""
+    with, `Demo(python=...)`, evaluated for the board)."""
     return _Neat(version, python)

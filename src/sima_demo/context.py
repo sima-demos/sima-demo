@@ -32,6 +32,7 @@ from sima_demo.remote import (
     Runner,
     Transfer,
     board_folder,
+    check_python,
     choose_transfer,
     probe_checkout,
     run_process,
@@ -208,6 +209,19 @@ class Context:
     @property
     def base_dir(self) -> str:
         return self.layout.base_dir
+
+    @cached_property
+    def python(self) -> str:
+        """The board's Python the app runs with: the demo's `python`, called with this context
+        when it is a function (evaluated once per context); a result that is no path on the
+        board raises StepFailed."""
+        python = self.demo.python
+        if callable(python):
+            python = python(self)
+        try:
+            return check_python(python)
+        except ValueError as error:
+            raise StepFailed(f"the demo's python: {error}") from error
 
     @property
     def host_state(self) -> Path:

@@ -69,7 +69,7 @@ the versions it names.
 | `page_cert` | none | The page's own certificate, a path in the checkout, outside `.demo` so that copy mode carries it (`tls/cert.pem`, git-ignored): the page is HTTPS, checked against exactly this certificate (see [An HTTPS page](#an-https-page)). |
 | `up_timeout_s` | `120` | How long `up` waits for the app's first results before it fails. An app that loads a model needs more (the template's tracker: 180). |
 | `stop_timeout_s` | `30` | How long `down` waits for the app to end after `TERM` before it kills it. |
-| `python` | `~/pyneat/bin/python` | The board's Python the app runs with (absolute or `~/`), the one `neat()` checks. |
+| `python` | `~/pyneat/bin/python` | The board's Python the app runs with (absolute or `~/`), the one `neat()` checks. A function of the context for a path that depends on the board, evaluated per run: `python=lambda ctx: f"{ctx.board_data_dir}/genai-studio/venv/bin/python"`. Its result is checked like the string; steps read it as `ctx.python`. |
 | `status_parts` | the steps with a status | The parts `./demo.py status` shows beside the app. |
 
 ## The verbs
@@ -233,8 +233,11 @@ and `logs` use those.
 
 Settings set with `--set` stay until `down`: a plain `./demo.py up` keeps the recorded ones, and
 only a value given in that run (`--set` or `SIMA_DEMO_<KEY>`) overrides a recorded one, with a
-restart when it differs. An `up` after `down` starts from the defaults and the values given in
-that run. When the copied checkout changed too, the restart message names both.
+restart when it differs. A `SIMA_DEMO_<KEY>` inherited from the shell counts as given in every
+`up`, so it overrides a recorded value each time. An `up` after `down` starts from the defaults
+and the values given in that run. When the copied checkout changed too, the restart message names
+both. `setup` and `setup --check` work with the same settings as `up`: the recorded ones (while
+the demo is up) and the values given in that run, else the defaults and those values.
 
 The app does not get the settings by themselves: the demo's `env` passes the ones it needs
 (`Demo(env=lambda ctx: {"DEMO_CHANNEL": ctx.settings["channel"]})`).

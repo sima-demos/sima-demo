@@ -1454,3 +1454,66 @@ def test_up_keeps_its_context_when_a_base_path_is_a_symlink(world: World):
     assert "could not place the board-side base in " in result.err
     assert "refusing to delete" in result.err and "is a symlink" in result.err
     assert world.started() == [] and world.removed == []
+
+
+# --- A python that depends on the board -----------------------------------------------------------
+
+
+def board_python(ctx: Context) -> str:
+    return f"{ctx.board_data_dir}/venv/bin/python"
+
+
+def test_a_python_of_the_context_is_evaluated_per_board_for_the_app(world: World):
+    demo, _ = make_demo(world, python=board_python)
+    ready(world, demo)
+    world.fake.on("/proc/self/mounts", returncode=0)
+    assert world.run(demo, "up").code == 0
+    assert "setsid nohup /media/nvme/venv/bin/python -u -m tracker_demo " in world.started()[0]
+    assert world.run(demo, "down").code == 0
+    world.fake.on("/proc/self/mounts", returncode=1)
+    world.fake.home = "/home/demo-user"
+    assert world.run(demo, "up").code == 0
+    assert "setsid nohup /home/demo-user/venv/bin/python -u -m tracker_demo " in world.started()[-1]
+
+
+@pytest.mark.parametrize("python", ["venv/bin/python", "/opt/x; rm -r y", "~/../x/python", 3])
+def test_a_python_of_the_context_that_is_no_board_path_fails_before_anything_starts(
+    world: World, python
+):
+    demo, _ = make_demo(world, python=lambda ctx: python)
+    ready(world, demo)
+    result = world.run(demo, "up")
+    assert result.code == 1 and "python" in result.err
+    assert world.started() == [] and not world.up_file.exists()
+
+
+# --- setup and up use the same settings -----------------------------------------------------------
+
+
+def with_channel_step(world: World) -> Demo:
+    demo, _ = make_demo(world)
+
+    @demo.step("seen", readme="Seen", fixable=False).check
+    def seen(ctx: Context) -> str | None:
+        return f"channel {ctx.settings['channel']}"
+
+    return demo
+
+
+def test_setup_check_uses_the_settings_of_up_the_recorded_ones_and_the_explicit_ones(
+    world: World,
+):
+    demo = with_channel_step(world)
+    ready_demo, _ = make_demo(world)
+    ready(world, ready_demo)
+    assert "missing   seen: channel 0" in world.run(demo, "setup", "--check").out
+    assert world.run(ready_demo, "up", "--set", "channel=3").code == 0
+    assert "missing   seen: channel 3" in world.run(demo, "setup", "--check").out
+    assert "missing   seen: channel 3" in world.run(demo, "setup").out
+    explicit = world.run(demo, "setup", "--check", "--set", "channel=4").out
+    assert "missing   seen: channel 4" in explicit
+    world.environ["SIMA_DEMO_CHANNEL"] = "5"
+    assert "missing   seen: channel 5" in world.run(demo, "setup", "--check").out
+    assert world.run(ready_demo, "down").code == 0
+    del world.environ["SIMA_DEMO_CHANNEL"]
+    assert "missing   seen: channel 0" in world.run(demo, "setup", "--check").out
