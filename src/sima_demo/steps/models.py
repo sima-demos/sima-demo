@@ -7,7 +7,6 @@ after it (through the guarded delete); a package moves into place only once it i
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -16,27 +15,18 @@ import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sima_demo.steps import Problem, StepFailed
+from sima_demo.steps._files import SHA256, checkout_file, sha256_of
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a model id, variant, tag or package name
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
-SHA256 = re.compile(r"[0-9a-f]{64}")
 DOWNLOAD = "download"  # in the checkout's .demo
-CHUNK = 1 << 20
-
-
-def checkout_file(path: str, what: str) -> str:
-    """`path`, when it names a file inside the checkout: relative, without `..`."""
-    parts = PurePosixPath(path).parts if isinstance(path, str) else ()
-    if not parts or path.startswith("/") or ".." in parts or "\\" in path:
-        raise ValueError(f"the {what} {path!r} is not a path inside the checkout")
-    return path
 
 
 def _name(value: str, what: str) -> str:
@@ -45,26 +35,16 @@ def _name(value: str, what: str) -> str:
     return value
 
 
-def sha256_of(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        while chunk := file.read(CHUNK):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 @contextmanager
 def download_folder(ctx: Context) -> Iterator[Path]:
     """A fresh, empty `.demo/download` for the block, deleted after it whatever happens."""
     folder = ctx.host_state / DOWNLOAD
-    if os.path.lexists(folder):
-        ctx.delete_host(folder)
+    ctx.delete_host_if_present(folder)
     folder.mkdir(parents=True)
     try:
         yield folder
     finally:
-        if os.path.lexists(folder):
-            ctx.delete_host(folder)
+        ctx.delete_host_if_present(folder)
 
 
 # --- the Model Browser ----------------------------------------------------------------------------
@@ -293,8 +273,12 @@ class _Release:
         """The release's assets by name: their API URLs (asked once)."""
         if self._assets is None:
             url = f"{self.API}/repos/{self.repo}/releases/tags/{self.tag}"
+            # GitHub's answer is not logged (it says more about the account than setup needs):
+            # only the assets' names are.
             answer = self.ctx.run_logged(
-                ["curl", "-fsS", "--max-time", "60", "-H", "@-", url], input=self.header
+                ["curl", "-fsS", "--max-time", "60", "-H", "@-", url],
+                input=self.header,
+                log_stdout=False,
             )
             try:
                 assets = json.loads(answer.stdout)["assets"]
@@ -307,6 +291,7 @@ class _Release:
                 raise StepFailed(
                     f"GitHub's answer for the release {self.tag} of {self.repo} has no assets"
                 ) from None
+            self.ctx.log_setup(f"the release's assets: {' '.join(self._assets)}")
         return self._assets
 
 

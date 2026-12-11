@@ -19,9 +19,9 @@ from pathlib import Path
 import pytest
 from fakes import UNREACHABLE, Call, FakeBoard
 
-import sima_demo_board
 from sima_demo import Context, Demo, Host, Problem, StepFailed
 from sima_demo.boards import Board
+from sima_demo.context import BASE_PACKAGE
 from sima_demo.remote import COPY_EXCLUDES, CommandFailed, Completed, copy_fingerprint
 from sima_demo.safety import UnsafeDelete, board_delete_command
 from sima_demo.state import load_up
@@ -1016,6 +1016,11 @@ def test_the_context_deletes_only_inside_its_roots(world: World):
         with pytest.raises(UnsafeDelete):
             ctx.delete_host(outside)
     assert world.removed == [inside]
+    ctx.delete_host_if_present(world.checkout / ".demo" / "nothing-here")
+    for outside in (world.checkout / "absent", world.home / "absent"):
+        with pytest.raises(UnsafeDelete):
+            ctx.delete_host_if_present(outside)  # refused even with nothing there
+    assert world.removed == [inside]
     ctx.delete_board(f"{BOARD_FOLDER}/lib")
     expected = board_delete_command(f"{BOARD_FOLDER}/lib", BOARD_FOLDER, home="/home/sima")
     assert world.fake.remote_commands[-1] == expected
@@ -1024,8 +1029,6 @@ def test_the_context_deletes_only_inside_its_roots(world: World):
 
 
 # --- the board-side base --------------------------------------------------------------------------
-
-BASE_PACKAGE = Path(sima_demo_board.__file__).parent
 
 
 def base_files(folder: Path) -> list[tuple[str, bytes]]:
@@ -1098,3 +1101,16 @@ def test_up_fails_before_the_start_when_the_base_cannot_be_copied(world: World):
     assert "could not place the board-side base in " + f"{BOARD_FOLDER}/lib" in result.err
     assert "rsync error" in result.err
     assert world.started() == []
+
+
+def test_up_keeps_its_context_when_a_base_path_is_a_symlink(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    elsewhere = world.root / "elsewhere"
+    elsewhere.mkdir()
+    (world.checkout / ".demo" / "board-lib.partial").symlink_to(elsewhere)
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert "could not place the board-side base in " in result.err
+    assert "refusing to delete" in result.err and "is a symlink" in result.err
+    assert world.started() == [] and world.removed == []

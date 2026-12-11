@@ -224,14 +224,36 @@ def _tls_context(url: str) -> ssl.SSLContext | None:
     return context
 
 
+class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to the host it was asked on: a page reached without a certificate
+    check must not send the fetch elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        here = urllib.parse.urlsplit(req.full_url).hostname
+        there = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl)).hostname
+        if there != here:
+            raise urllib.error.URLError(
+                f"refusing a redirect from {here} to another host ({there})"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(url: str):
+    context = _tls_context(url)
+    if context is None:
+        return urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT)
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=context), _SameHostRedirects
+    )
+    return opener.open(url, timeout=HEALTH_TIMEOUT)
+
+
 def urlopen_fetch(url: str) -> str:
     """The body of `url` whatever the status: the page answers 503 before its first result, and
     that body says whether the app is starting or failing. HTTPS to this host's loopback address
-    (Insight) is not checked for its certificate."""
+    (Insight) is not checked for its certificate, and follows no redirect to another host."""
     try:
-        with urllib.request.urlopen(
-            url, timeout=HEALTH_TIMEOUT, context=_tls_context(url)
-        ) as response:
+        with _open(url) as response:
             return response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as error:
         with error:

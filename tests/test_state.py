@@ -343,3 +343,42 @@ def test_https_by_any_other_name_verifies_the_certificate(tls_page):
     url = f"https://localhost:{tls_page.server_port}/api/viewer-url"
     with pytest.raises(OSError, match="CERTIFICATE_VERIFY_FAILED"):
         urlopen_fetch(url)
+
+
+class _Redirect(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/moved":
+            self.send_response(302)
+            self.send_header("Location", self.server.location)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"answered here")
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def other_host():
+    """A plain HTTP page on another loopback address, which a redirect could lead to."""
+    server = HTTPServer(("127.0.0.2", 0), _Redirect)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_https_on_this_host_follows_no_redirect_to_another_host(tls_page, other_host):
+    tls_page.RequestHandlerClass = _Redirect
+    port = tls_page.server_port
+    tls_page.location = f"https://127.0.0.1:{port}/here"
+    assert urlopen_fetch(f"https://127.0.0.1:{port}/moved") == "answered here"
+    tls_page.location = f"http://127.0.0.2:{other_host.server_port}/elsewhere"
+    with pytest.raises(OSError, match="another host"):
+        urlopen_fetch(f"https://127.0.0.1:{port}/moved")

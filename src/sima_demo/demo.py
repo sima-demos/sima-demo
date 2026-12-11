@@ -315,7 +315,7 @@ class _Session:
     def _fix(self, ctx: Context, step: Step, problem: Problem) -> Problem | None:
         try:
             step.fix(ctx)
-        except (StepFailed, CommandFailed, BoardUnreachable, OSError) as error:
+        except (StepFailed, CommandFailed, BoardUnreachable, OSError, UnsafeDelete) as error:
             reason, readme = str(error), problem.readme
         else:
             after = self._check(ctx, step)
@@ -381,7 +381,7 @@ class _Session:
                 raise Failed(f"could not copy the checkout to the board: {error}") from error
         try:
             ctx.place_base()
-        except (BoardUnreachable, CommandFailed, OSError) as error:
+        except (BoardUnreachable, CommandFailed, OSError, UnsafeDelete) as error:
             raise Failed(
                 f"could not place the board-side base in {ctx.base_dir}: {error}"
             ) from error

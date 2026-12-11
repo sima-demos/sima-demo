@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sima_demo.steps import Problem, StepFailed
-from sima_demo.steps.models import SHA256, checkout_file, sha256_of
+from sima_demo.steps._files import SHA256, checkout_file, sha256_of
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -49,12 +49,6 @@ def container_node(ctx: Context) -> Path | None:
     if result.returncode == 0 and new_enough(result.stdout):
         return Path(found).parent
     return None
-
-
-def _clear(ctx: Context, *paths: Path) -> None:
-    for path in paths:
-        if os.path.lexists(path):
-            ctx.delete_host(path)
 
 
 class _Node:
@@ -108,7 +102,8 @@ class _Node:
         tools = ctx.host_state / TOOLS
         stem = f"node-v{self.version}-linux-{arch}"
         tarball, unpacked, own = tools / f"{stem}.tar.xz", tools / "unpacked", self.own(ctx)
-        _clear(ctx, tarball, unpacked, own)
+        for leftover in (tarball, unpacked, own):
+            ctx.delete_host_if_present(leftover)
         tools.mkdir(parents=True, exist_ok=True)
         ctx.say(f"  downloading Node {self.version} for the page's build")
         try:
@@ -124,7 +119,8 @@ class _Node:
                 raise StepFailed(f"{tarball.name} has no {stem}")
             os.rename(unpacked / stem, own)
         finally:
-            _clear(ctx, tarball, unpacked)
+            for leftover in (tarball, unpacked):
+                ctx.delete_host_if_present(leftover)
 
 
 def node(version: str, sha256: dict[str, str]):
@@ -201,10 +197,10 @@ class _Page:
         env = {"PATH": f"{bin}{os.pathsep}{ctx.host.environ.get('PATH', os.defpath)}"}
         ctx.say("  building the page")
         if _read(npm_hash) != deps or not (ui / "node_modules").is_dir():
-            _clear(ctx, npm_hash)  # a failed install installs again
+            ctx.delete_host_if_present(npm_hash)  # a failed install installs again
             ctx.run_logged(["npm", "ci", "--no-audit", "--no-fund"], cwd=ui, env=env)
             _write(npm_hash, deps)
-        _clear(ctx, page_hash)  # a failed build builds again
+        ctx.delete_host_if_present(page_hash)  # a failed build builds again
         ctx.run_logged(["npm", "run", "build"], cwd=ui, env=env)
         _write(page_hash, inputs)
 

@@ -927,3 +927,27 @@ def test_a_download_path_outside_the_download_folder_is_refused(rig: Rig):
     with pytest.raises(StepFailed, match="not a file in the download folder"):
         model_browser("yolo26n", "w8a8", MODEL_FILE).fix(rig.ctx())
     assert (rig.checkout / "models" / "elsewhere.zip").read_bytes() == b"x"
+
+
+def test_a_symlinked_download_folder_is_refused_and_listed(rig: Rig):
+    elsewhere = rig.root / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "keep").write_text("keep")
+    (rig.checkout / ".demo").mkdir()
+    (rig.checkout / ".demo" / "download").symlink_to(elsewhere)
+    result = rig.run(make_demo(), "setup")
+    assert result.code == 1
+    assert "  missing   model: model could not be made ready: refusing to delete " in result.out
+    assert "is a symlink" in result.out
+    assert rig.removed == [] and (elsewhere / "keep").read_text() == "keep"
+
+
+def test_setup_log_has_the_release_assets_not_githubs_answer(rig: Rig):
+    release(rig)
+    rig.environ["GH_TOKEN"] = TOKEN
+    release_models("models/manifest", REPO, TAG).fix(rig.ctx())
+    log = rig.setup_log()
+    assert f"releases/tags/{TAG}" in log
+    assert "the release's assets: palm_mpk.tar.gz LICENSE.palm" in log
+    assert '"tag_name"' not in log and '"assets"' not in log
+    assert TOKEN not in log

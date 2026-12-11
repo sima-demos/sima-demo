@@ -7,6 +7,7 @@ board writes, for the checkout's two modes. `Context` puts these together for on
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import posixpath
 import shlex
@@ -19,7 +20,6 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
-import sima_demo_board
 from sima_demo.boards import Board
 from sima_demo.remote import (
     BOARD_BASE,
@@ -36,7 +36,7 @@ from sima_demo.remote import (
     probe_checkout,
     run_process,
 )
-from sima_demo.safety import board_delete_command, guarded_delete
+from sima_demo.safety import board_delete_command, check_delete_path, guarded_delete
 from sima_demo.state import Fetch, StateError, UpRecord, urlopen_fetch
 from sima_demo.steps import StepFailed
 
@@ -47,7 +47,8 @@ HOST_STATE = ".demo"  # in the checkout: the lock, the up record, logs, download
 # In the checkout's .demo: the board-side base, as the app finds it in nfs mode and as up copies it
 # to the board folder's `lib` in copy mode.
 NFS_BASE = "board-lib"
-BASE_PACKAGE = Path(sima_demo_board.__file__).parent  # as installed with this library
+# The board-side base as installed with this library; never imported on the host.
+BASE_PACKAGE = Path(importlib.util.find_spec("sima_demo_board").submodule_search_locations[0])
 
 
 def remove_path(path: str) -> None:
@@ -224,17 +225,20 @@ class Context:
         env: Mapping[str, str] | None = None,
         input: bytes | None = None,
         check: bool = True,
+        log_stdout: bool = True,
     ) -> Completed:
         """Run a host tool for a fix, its command line and output appended to setup.log.
 
-        `env` adds to the host's environment; `input` (where a secret goes) is never logged. A
-        failure raises StepFailed naming the tool, unless `check` is False.
+        `env` adds to the host's environment; `input` (where a secret goes) is never logged, nor
+        is the standard output with `log_stdout` False. A failure raises StepFailed naming the
+        tool, unless `check` is False.
         """
         environment = None if env is None else {**self.host.environ, **env}
         result = self.host.runner(list(argv), input=input, cwd=cwd, env=environment)
         where = f" (in {cwd})" if cwd is not None else ""
         status = f"exit status {result.returncode}"
-        self.log_setup(f"$ {shlex.join(argv)}{where}\n{result.stdout}{result.stderr}[{status}]")
+        stdout = result.stdout if log_stdout else ""
+        self.log_setup(f"$ {shlex.join(argv)}{where}\n{stdout}{result.stderr}[{status}]")
         if check and result.returncode != 0:
             lines = [line for line in result.stderr.splitlines() if line.strip()]
             why = f": {lines[-1].strip()}" if lines else ""
@@ -244,6 +248,13 @@ class Context:
     def delete_host(self, path: Path | str) -> None:
         """Delete `path` on the host, only strictly inside the checkout's `.demo`."""
         guarded_delete(str(path), str(self.host_state), self.host.remover, home=self.host.home)
+
+    def delete_host_if_present(self, path: Path | str) -> None:
+        """`delete_host(path)` when something is there; a path outside `.demo` is refused even
+        when nothing is."""
+        checked = check_delete_path(str(path), str(self.host_state), home=self.host.home)
+        if os.path.lexists(checked):
+            self.delete_host(checked)
 
     def delete_board(self, path: str) -> None:
         """Delete `path` on the board, only strictly inside the layout's root."""
@@ -274,8 +285,7 @@ class Context:
         partial = staged.with_name(f"{NFS_BASE}.partial")
         old = staged.with_name(f"{NFS_BASE}.old")
         for leftover in (partial, old):
-            if os.path.lexists(leftover):
-                self.delete_host(leftover)
+            self.delete_host_if_present(leftover)
         shutil.copytree(
             BASE_PACKAGE,
             partial / BASE_PACKAGE.name,
@@ -284,7 +294,6 @@ class Context:
         if os.path.lexists(staged):
             os.rename(staged, old)
         os.rename(partial, staged)
-        if os.path.lexists(old):
-            self.delete_host(old)
+        self.delete_host_if_present(old)
         if self.mode == "copy":
             self._transfer.push(staged, (), board_folder=self.layout.root, into=BOARD_BASE)

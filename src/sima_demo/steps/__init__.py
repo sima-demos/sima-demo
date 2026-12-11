@@ -64,6 +64,9 @@ class StatusPart(Protocol):
 
 @runtime_checkable
 class Detailed(Protocol):
+    """A step with a `detail` attribute counts as Detailed (the check looks for the name only),
+    so a step's `detail` must be this method, never data."""
+
     def detail(self, ctx: Context) -> str:
         """What `setup --check` adds to the step's ok line, in a few words (`copy to <folder>`).
         Called only after the step's check found it ready."""
