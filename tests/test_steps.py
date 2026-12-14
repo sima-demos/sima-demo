@@ -28,7 +28,7 @@ from sima_demo.boards import Board
 from sima_demo.remote import Completed
 from sima_demo.steps.board import checkout, neat, pairing
 from sima_demo.steps.insight import INSIGHT_URL, insight, insight_slot, slot_codec, source
-from sima_demo.steps.models import model_browser, release_models
+from sima_demo.steps.models import hf_models, model_browser, release_models
 from sima_demo.steps.page import node, page
 from sima_demo.testing import make_context, stub_executables
 
@@ -65,7 +65,8 @@ print(json.dumps({"path": "yolo26n/w8a8/yolo26n_w8a8_default.zip"}))
 """,
     "curl": r"""#!/usr/bin/env python3
 # Serves $STUB/nodejs/<file>, the release's API answer and assets (only with the token on stdin)
-# and its public downloads ($STUB/public/<file>); anything else is curl's 404 (exit 22).
+# and its public downloads ($STUB/public/<file>), and Hugging Face's downloads of the commit
+# $STUB/hf-commit ($STUB/hf/<file>); anything else is curl's 404 (exit 22).
 import os, shutil, sys
 stub = os.environ["STUB"]
 args = sys.argv[1:]
@@ -94,6 +95,9 @@ elif url.startswith("https://api.github.com/") and authorized:
     serve(f"{stub}/release.json" if "/releases/tags/" in url else f"{stub}/assets/{name}")
 elif url.startswith("https://github.com/"):
     serve(f"{stub}/public/{name}")
+elif url.startswith("https://huggingface.co/") and os.path.isfile(f"{stub}/hf-commit") and \
+        f"/resolve/{open(f'{stub}/hf-commit').read()}/" in url:
+    serve(f"{stub}/hf/{name}")
 else:
     serve("/nonexistent")
 """,
@@ -693,6 +697,77 @@ def test_a_token_with_a_line_break_is_refused(rig: Rig):
     with pytest.raises(StepFailed, match="GH_TOKEN"):
         release_models("models/manifest", REPO, TAG).fix(rig.ctx())
     assert rig.calls("curl") == []
+
+
+# --- models from Hugging Face ---------------------------------------------------------------------
+
+HF_REPO = "example-user/example-models"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def hugging_face(rig: Rig, packages: Mapping[str, bytes] = PACKAGES, *, served=None) -> None:
+    """A manifest pinning `packages`, and the model repository's commit COMMIT serving `served`
+    (default the same)."""
+    release(rig, packages)  # the manifest; the release's files are not used
+    rig.set("hf-commit", COMMIT)
+    for name, data in (served or packages).items():
+        rig.set(f"hf/{name}", data)
+
+
+def test_hf_models_download_the_pinned_commit(rig: Rig):
+    hugging_face(rig)
+    rig.environ["GH_TOKEN"] = TOKEN  # a GitHub token in the environment goes nowhere
+    step = hf_models("models/manifest", HF_REPO, COMMIT)
+    ctx = rig.ctx()
+    assert (step.name, step.readme, step.fixable) == ("models", "Models", True)
+    assert step.check(ctx).message == (
+        "missing or not as models/manifest pins it: palm_mpk.tar.gz LICENSE.palm"
+    )
+    step.fix(ctx)
+    assert step.check(ctx) is None
+    for name, data in PACKAGES.items():
+        assert (rig.checkout / "models" / name).read_bytes() == data
+    assert rig.calls("curl") == [
+        f"curl -fsSL --max-time 1800 -o {rig.checkout}/.demo/download/{name} "
+        f"https://huggingface.co/{HF_REPO}/resolve/{COMMIT}/{name}"
+        for name in PACKAGES
+    ]
+    assert not (rig.stub / "curl-stdin").exists()
+    assert not (rig.checkout / ".demo" / "download").exists()
+
+
+def test_hf_models_refuse_a_file_that_is_not_as_pinned(rig: Rig):
+    hugging_face(rig, served={**PACKAGES, "palm_mpk.tar.gz": b"another package"})
+    with pytest.raises(StepFailed, match="palm_mpk.tar.gz is not as models/manifest pins it"):
+        hf_models("models/manifest", HF_REPO, COMMIT).fix(rig.ctx())
+    assert not (rig.checkout / "models" / "palm_mpk.tar.gz").exists()
+    assert not (rig.checkout / ".demo" / "download").exists()
+
+
+def test_hf_models_say_when_the_commit_lacks_a_file(rig: Rig):
+    hugging_face(rig, served={"LICENSE.palm": PACKAGES["LICENSE.palm"]})
+    with pytest.raises(StepFailed) as failed:
+        hf_models("models/manifest", HF_REPO, COMMIT).fix(rig.ctx())
+    assert str(failed.value).startswith(f"palm_mpk.tar.gz from {HF_REPO} at {COMMIT[:12]}: ")
+    assert "curl failed with exit status 22" in str(failed.value)
+    assert "GH_TOKEN" not in str(failed.value)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("/models/manifest", HF_REPO, COMMIT),
+        ("models/manifest", "no-owner", COMMIT),
+        ("models/manifest", "owner/repo/extra", COMMIT),
+        ("models/manifest", HF_REPO, "main"),
+        ("models/manifest", HF_REPO, COMMIT[:12]),
+        ("models/manifest", HF_REPO, COMMIT.upper()),
+        ("models/manifest", HF_REPO, "../" + COMMIT[3:]),
+    ],
+)
+def test_hf_models_refuse_arguments_they_cannot_use(arguments):
+    with pytest.raises(ValueError):
+        hf_models(*arguments)
 
 
 @pytest.mark.parametrize(

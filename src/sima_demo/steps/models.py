@@ -1,5 +1,6 @@
 """Ready-made steps for the demo's models: one package from SiMa's Model Browser, or the packages
-a manifest pins (name, size, sha256) from a release of the demo's GitHub repository.
+a manifest pins (name, size, sha256) from a release of the demo's GitHub repository or from a
+commit of a Hugging Face model repository.
 
 Downloads go to the checkout's `.demo/download`, which is made fresh for each fix and deleted
 after it (through the guarded delete); a package moves into place only once it is complete.
@@ -12,11 +13,12 @@ import os
 import re
 import tarfile
 import zipfile
+from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from sima_demo.steps import Problem, StepFailed
 from sima_demo.steps._files import SHA256, checkout_file, sha256_of
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a model id, variant, tag or package name
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
+COMMIT = re.compile(r"[0-9a-f]{40}")  # a full git commit id
 DOWNLOAD = "download"  # in the checkout's .demo
 
 
@@ -33,6 +36,17 @@ def _name(value: str, what: str) -> str:
     if not isinstance(value, str) or not NAME.fullmatch(value):
         raise ValueError(f"{value!r} is not a {what}")
     return value
+
+
+def _repo(value: str, what: str) -> str:
+    if not isinstance(value, str) or not REPO.fullmatch(value):
+        raise ValueError(f"{value!r} is not a {what} (owner/name)")
+    return value
+
+
+def _public_download(ctx: Context, url: str, out: Path) -> None:
+    """Download `url` to `out` with curl, following redirects; no credentials."""
+    ctx.run_logged(["curl", "-fsSL", "--max-time", "1800", "-o", str(out), url])
 
 
 @contextmanager
@@ -177,23 +191,25 @@ def read_manifest(path: Path) -> list[Package]:
     return packages
 
 
-class _ReleaseModels:
+class _ManifestModels(ABC):
+    """The packages a manifest pins, beside it; a subclass says where they come from."""
+
     name = "models"
     readme = "Models"
     fixable = True
 
-    def __init__(self, manifest: str, repo: str, tag: str):
+    def __init__(self, manifest: str):
         self.manifest = checkout_file(manifest, "manifest")
-        if not isinstance(repo, str) or not REPO.fullmatch(repo):
-            raise ValueError(f"{repo!r} is not a GitHub repository (owner/name)")
-        self.repo = repo
-        self.tag = _name(tag, "release tag")
 
     def _packages(self, ctx: Context) -> list[Package]:
         return read_manifest(ctx.checkout / self.manifest)
 
     def _folder(self, ctx: Context) -> Path:
         return (ctx.checkout / self.manifest).parent
+
+    @abstractmethod
+    def _source(self, ctx: Context) -> _Source:
+        """Where the packages come from."""
 
     def check(self, ctx: Context) -> Problem | None:
         try:
@@ -217,30 +233,38 @@ class _ReleaseModels:
             packages = self._packages(ctx)
         except (OSError, UnicodeDecodeError, ValueError) as error:
             raise StepFailed(f"{self.manifest} cannot be read: {error}") from None
-        token = ctx.host.environ.get("GH_TOKEN") or None
-        if token is not None and not token.isprintable():
-            raise StepFailed("GH_TOKEN contains a line break or another control character")
+        source = self._source(ctx)
         folder = self._folder(ctx)
-        release = _Release(ctx, self.repo, self.tag, token)
         with download_folder(ctx) as download:
             for package in packages:
                 target = folder / package.name
                 if package.is_at(target):
                     continue
                 ctx.say(f"  downloading {package.name} ({package.size // 1_000_000} MB)")
-                try:
-                    release.download(package.name, download / package.name)
-                except StepFailed as error:
-                    if token is None:
-                        raise StepFailed(
-                            f"{error} (while {self.repo} is private, the download needs GH_TOKEN "
-                            f"in the environment: README.md, Requirements: {self.readme})"
-                        ) from None
-                    raise
+                source.download(package.name, download / package.name)
                 if not package.is_at(download / package.name):
                     raise StepFailed(f"{package.name} is not as {self.manifest} pins it")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(download / package.name, target)
+
+
+class _Source(Protocol):
+    def download(self, name: str, out: Path) -> None:
+        """Download the package `name` to `out`; raises StepFailed or CommandFailed."""
+        ...
+
+
+class _ReleaseModels(_ManifestModels):
+    def __init__(self, manifest: str, repo: str, tag: str):
+        super().__init__(manifest)
+        self.repo = _repo(repo, "GitHub repository")
+        self.tag = _name(tag, "release tag")
+
+    def _source(self, ctx: Context) -> _Source:
+        token = ctx.host.environ.get("GH_TOKEN") or None
+        if token is not None and not token.isprintable():
+            raise StepFailed("GH_TOKEN contains a line break or another control character")
+        return _Release(ctx, self.repo, self.tag, token, readme=self.readme)
 
 
 class _Release:
@@ -250,17 +274,29 @@ class _Release:
 
     API = "https://api.github.com"
 
-    def __init__(self, ctx: Context, repo: str, tag: str, token: str | None):
+    def __init__(self, ctx: Context, repo: str, tag: str, token: str | None, *, readme: str):
         self.ctx = ctx
         self.repo = repo
         self.tag = tag
+        self.readme = readme
         self.header = None if token is None else f"Authorization: Bearer {token}\n".encode()
         self._assets: dict[str, str] | None = None
 
     def download(self, name: str, out: Path) -> None:
+        try:
+            self._download(name, out)
+        except StepFailed as error:
+            if self.header is None:
+                raise StepFailed(
+                    f"{error} (while {self.repo} is private, the download needs GH_TOKEN in the "
+                    f"environment: README.md, Requirements: {self.readme})"
+                ) from None
+            raise
+
+    def _download(self, name: str, out: Path) -> None:
         if self.header is None:
             url = f"https://github.com/{self.repo}/releases/download/{self.tag}/{name}"
-            self.ctx.run_logged(["curl", "-fsSL", "--max-time", "1800", "-o", str(out), url])
+            _public_download(self.ctx, url, out)
             return
         url = self.assets().get(name)
         if url is None:
@@ -300,3 +336,38 @@ def release_models(manifest: str, repo: str, tag: str):
     from the release `tag` of the GitHub repository `repo` (`owner/name`). While the repository is
     private, the download needs GH_TOKEN in the environment."""
     return _ReleaseModels(manifest, repo, tag)
+
+
+class _HuggingFaceModels(_ManifestModels):
+    def __init__(self, manifest: str, repo: str, revision: str):
+        super().__init__(manifest)
+        self.repo = _repo(repo, "Hugging Face model repository")
+        if not isinstance(revision, str) or not COMMIT.fullmatch(revision):
+            raise ValueError(f"{revision!r} is not a full commit id (40 lowercase hex digits)")
+        self.revision = revision
+
+    def _source(self, ctx: Context) -> _Source:
+        return _HuggingFace(ctx, self.repo, self.revision)
+
+
+@dataclass(frozen=True)
+class _HuggingFace:
+    """Downloads from one commit of a public Hugging Face model repository."""
+
+    ctx: Context
+    repo: str
+    revision: str
+
+    def download(self, name: str, out: Path) -> None:
+        url = f"https://huggingface.co/{self.repo}/resolve/{self.revision}/{name}"
+        try:
+            _public_download(self.ctx, url, out)
+        except StepFailed as error:
+            raise StepFailed(f"{name} from {self.repo} at {self.revision[:12]}: {error}") from None
+
+
+def hf_models(manifest: str, repo: str, revision: str):
+    """The packages `manifest` (a path in the checkout, e.g. `models/manifest`) pins, beside it,
+    from the commit `revision` (its full id) of the public Hugging Face model repository `repo`
+    (`owner/name`)."""
+    return _HuggingFaceModels(manifest, repo, revision)

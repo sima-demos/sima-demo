@@ -248,6 +248,7 @@ Ready-made steps, in `sima_demo.steps`:
 | `insight.source(slot, codecs=None)` | Insight's source `src<slot>` has a stream, and with `codecs` (names as Insight gives them, `("h264", "h265")`) one in one of them. |
 | `models.model_browser(id, variant, file)` | A model package from the Model Browser (`sima-cli models download`). |
 | `models.release_models(manifest, repo, tag)` | The packages a manifest pins, from a GitHub release. |
+| `models.hf_models(manifest, repo, revision)` | The packages a manifest pins, from a commit (its full id) of a public Hugging Face model repository. |
 | `page.node(version, sha256)` | A Node for the page's build (the container's, or a checked download). |
 | `page.page(build_dir="ui")` | The page is built (`npm ci`, `npm run build`) when its inputs changed. |
 | `cmake.cmake_cross(source, target, build_dir="board/build", toolchain=None)` | A C++ program is built for the board with CMake when its inputs changed (see [A C++ program](#a-c-program)). |
