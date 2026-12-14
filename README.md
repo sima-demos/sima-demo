@@ -12,6 +12,8 @@ The library has two parts:
 - `sima_demo_board` runs on the board, standard library only (Python 3.13): the base of the demo's
   page server.
 
+The library is a prototype: its interface can still change between versions, so pin a tag.
+
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/). A demo's `demo.py` starts with a `uv run --script` shebang and
