@@ -12,8 +12,6 @@ The library has two parts:
 - `sima_demo_board` runs on the board, standard library only (Python 3.13): the base of the demo's
   page server.
 
-The library is private for now. See [Access](#access-while-the-repository-is-private).
-
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/). A demo's `demo.py` starts with a `uv run --script` shebang and
@@ -30,7 +28,7 @@ The library is private for now. See [Access](#access-while-the-repository-is-pri
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+ssh://git@github.com/sima-demos/sima-demo@v0.2.8"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.2.8"]
 # ///
 from sima_demo import Demo
 from sima_demo.steps.board import checkout, neat, pairing
@@ -453,13 +451,6 @@ checkout, and `ctx.host.remover.removed` lists them. The context's host does not
 so `give_to_board` changes nothing; after `ctx.host.euid = lambda: 0` (and
 `fake.on("id -u", stdout="1000\n1000\n")`) it records what it gives in `ctx.host.chown.given`,
 still without changing an owner.
-
-## Access while the repository is private
-
-The pin `git+ssh://git@github.com/sima-demos/sima-demo@v0.2.8` fetches over ssh with your GitHub
-key (an account that can read the repository). In the SDK container, the container user needs
-such a key too (the container sees no host agent unless you forward it). Without access, uv fails
-fetching the library with a `Permission denied (publickey)` error.
 
 ## Development
 
