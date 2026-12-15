@@ -3,8 +3,10 @@
 - `FakeBoard`: a `Runner` that records every command and serves canned results; nothing is run.
 - `stub_executables`: scripts under a folder, for the host tools a step runs (`sima-cli`, `curl`),
   on a PATH of their own.
-- `HostTools`: the host's runner for a test: ssh, rsync and bash go to the `FakeBoard`, every
-  other tool runs its stub.
+- `FakeDocker`: plays `docker` on the host: keeps containers and their labels, records its calls;
+  no test talks to a real daemon.
+- `HostTools`: the host's runner for a test: ssh, rsync and bash go to the `FakeBoard`, docker to
+  the `FakeDocker`, every other tool runs its stub.
 - `Clock`: host time that moves only when the code sleeps.
 - `CheckoutRemover`: the host's remover for a test, which deletes only inside the checkout.
 - `OwnerRecorder`: the host's chown for a test, which records what `give_to_board` gives and
@@ -22,6 +24,8 @@ def test_cats_fix(tmp_path):
 from __future__ import annotations
 
 import io
+import itertools
+import json
 import os
 import shlex
 import shutil
@@ -43,6 +47,8 @@ __all__ = [
     "CheckoutRemover",
     "Clock",
     "FakeBoard",
+    "FakeContainer",
+    "FakeDocker",
     "HostTools",
     "OwnerRecorder",
     "make_context",
@@ -52,6 +58,8 @@ __all__ = [
 BOARD_ADDRESS = "192.0.2.10"  # a documentation address (RFC 5737)
 
 TEST_EUID = 1000  # make_context's host user: no root, so give_to_board changes nothing
+TEST_EGID = 1001
+NO_SUCH_CONTAINER = "Error response from daemon: No such container: "
 
 UNREACHABLE = Completed(255, "", "ssh: connect to host board port 22: No route to host\n")
 
@@ -146,14 +154,147 @@ def _reaches_board(call: Call) -> bool:
 
 
 @dataclass
+class FakeContainer:
+    """A container of the `FakeDocker`: what `docker run` was given (`arguments`, from `run`
+    on) and what Docker would say of it."""
+
+    name: str
+    id: str
+    labels: dict[str, str]
+    arguments: list[str]
+    running: bool = True
+    restarts: int = 0
+    image: str = "sha256:" + "0" * 64
+    output: list[tuple[str, str, str]] = field(default_factory=list)  # (stream, stamp, line)
+    env: dict[str, str] = field(default_factory=dict)  # `-e NAME` read from the client's env
+
+
+@dataclass
+class FakeDocker:
+    """Plays `docker` on the host for `HostTools`: `run -d`, `inspect`, `stop`, `rm -f`, `logs`
+    and `info`, with the containers it was told to run. `calls` has every argv (without
+    `docker`). `missing` plays a host without docker (exit 127); `daemon_error` one whose daemon
+    does not answer; a test changes a container's `running` and `restarts` directly and gives it
+    output with `say`. Its answers and error texts are those of Docker 29."""
+
+    missing: bool = False
+    daemon_error: str | None = None
+    calls: list[list[str]] = field(default_factory=list)
+    envs: list[Mapping[str, str] | None] = field(default_factory=list)  # each call's client env
+    containers: dict[str, FakeContainer] = field(default_factory=dict)
+    _ids: itertools.count = field(default_factory=itertools.count)
+
+    def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        input: bytes | None = None,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Completed:
+        arguments = list(argv[1:])
+        self.calls.append(arguments)
+        self.envs.append(env)
+        if self.missing:
+            return Completed(127, "", "docker: command not found\n")
+        if self.daemon_error is not None:
+            return Completed(1, "", f"{self.daemon_error}\n")
+        match arguments:
+            case ["info", *_]:
+                return Completed(0, "27.0.0\n", "")
+            case ["run", "-d", "--name", name, *rest]:
+                return self._run(name, rest, env or {})
+            case ["inspect", "--type", "container", name]:
+                return self._inspect(name)
+            case ["stop", "-t", seconds, name] if seconds.isdigit():
+                return self._stop(name)
+            case ["rm", "-f", name]:
+                return self._remove(name)
+            case ["logs", "--timestamps", "--tail", count, name] if count.isdigit():
+                return self._logs(name, int(count))
+        return Completed(125, "", f"unknown docker command: {shlex.join(arguments)}\n")
+
+    def _run(self, name: str, rest: list[str], env: Mapping[str, str]) -> Completed:
+        if name in self.containers:
+            return Completed(
+                125,
+                "",
+                f'docker: Error response from daemon: Conflict. The container name "/{name}" is '
+                f'already in use by container "{self.containers[name].id}". You have to remove '
+                "(or rename) that container to be able to reuse that name.\n\n"
+                "Run 'docker run --help' for more information\n",
+            )
+        labels = {}
+        for flag, value in zip(rest, rest[1:], strict=False):
+            if flag == "--label":
+                key, _, label = value.partition("=")
+                labels[key] = label
+        names = [value for flag, value in zip(rest, rest[1:], strict=False) if flag == "-e"]
+        forwarded = {key: env[key] for key in names if key in env}  # as the docker CLI does
+        self.containers[name] = FakeContainer(
+            name,
+            f"{next(self._ids):064x}",
+            labels,
+            ["run", "-d", "--name", name, *rest],
+            env=forwarded,
+        )
+        return Completed(0, self.containers[name].id + "\n", "")
+
+    def _stop(self, name: str) -> Completed:
+        if name not in self.containers:
+            return Completed(1, "", f"{NO_SUCH_CONTAINER}{name}\n")
+        self.containers[name].running = False
+        return Completed(0, name + "\n", "")
+
+    def _remove(self, name: str) -> Completed:
+        if name not in self.containers:  # `rm -f` says so, and succeeds
+            return Completed(0, "", f"{NO_SUCH_CONTAINER}{name}\n")
+        del self.containers[name]
+        return Completed(0, name + "\n", "")
+
+    def say(self, name: str, line: str, *, stream: str = "out", stamp: str | None = None) -> None:
+        """The container `name` wrote `line` to `stream` (`out` or `err`); `stamp` is the
+        timestamp Docker gives it (default: one second after the line before)."""
+        container = self.containers[name]
+        stamp = stamp or f"2026-01-01T00:00:{len(container.output):02d}.000000000Z"
+        container.output.append((stream, stamp, line))
+
+    def _inspect(self, name: str) -> Completed:
+        if name not in self.containers:
+            return Completed(1, "[]\n", f"{NO_SUCH_CONTAINER}{name}\n")
+        container = self.containers[name]
+        info = {
+            "Id": container.id,
+            "Image": container.image,
+            "State": {"Running": container.running},
+            "RestartCount": container.restarts,
+            "Config": {"Labels": container.labels},
+        }
+        return Completed(0, json.dumps([info]), "")
+
+    def _logs(self, name: str, count: int) -> Completed:
+        """`docker logs --timestamps --tail`: the last lines of both streams, each stream on its
+        own file descriptor."""
+        if name not in self.containers:
+            return Completed(1, "", f"{NO_SUCH_CONTAINER}{name}\n")
+        shown = self.containers[name].output[-count:]
+        streams = {
+            stream: "".join(f"{stamp} {line}\n" for kind, stamp, line in shown if kind == stream)
+            for stream in ("out", "err")
+        }
+        return Completed(0, streams["out"], streams["err"])
+
+
+@dataclass
 class HostTools:
-    """The host's runner for a test: ssh, rsync and bash go to the fake board, every other tool
-    runs for real, which with `stub_executables`' PATH is its stub. Calls of the other tools are
-    recorded in `calls` with their stdin."""
+    """The host's runner for a test: ssh, rsync and bash go to the fake board, docker to the
+    fake docker, every other tool runs for real, which with `stub_executables`' PATH is its stub.
+    Calls of the other tools are recorded in `calls` with their stdin."""
 
     fake: FakeBoard
     environ: Mapping[str, str]
     calls: list[Call] = field(default_factory=list)
+    docker: FakeDocker = field(default_factory=FakeDocker)
 
     def __call__(
         self,
@@ -165,6 +306,8 @@ class HostTools:
     ) -> Completed:
         if argv[0] in ("ssh", "rsync", "bash"):
             return self.fake(argv, input=input, cwd=cwd, env=env)
+        if argv[0] == "docker":
+            return self.docker(argv, input=input, cwd=cwd, env=env)
         self.calls.append(Call(list(argv), input, cwd, env))
         return run_process(argv, input=input, cwd=cwd, env=self.environ if env is None else env)
 
@@ -250,6 +393,7 @@ def make_context(
     environ: Mapping[str, str] | None = None,
     settings: Mapping[str, str] | None = None,
     fetch: Fetch | None = None,
+    docker: FakeDocker | None = None,
 ) -> Context:
     """A `Context` for `demo`'s first role in the folder `checkout`, on `board` (by default one at
     BOARD_ADDRESS) played by `fake` (a new FakeBoard by default); no setup. The checkout and its
@@ -263,6 +407,7 @@ def make_context(
     goes to `ctx.host.stdout` and `.stderr` (StringIO); `ctx.host.runner.calls` lists the host
     tools run. The board's answers are `fake`'s rules (`fake.on(...)`). `fetch(url)` plays the
     page and Insight; for a demo with `page_cert` it is called as `fetch(url, cafile=<path>)`.
+    `docker` (a new FakeDocker by default) plays the host's docker: `ctx.host.runner.docker`.
     """
     checkout.mkdir(parents=True, exist_ok=True)
     for module in demo.board_apps:
@@ -279,12 +424,13 @@ def make_context(
 
     host = Host(
         environ=environ,
-        runner=HostTools(fake, environ),
+        runner=HostTools(fake, environ, docker=docker or FakeDocker()),
         fetch=fetch or no_fetch,
         clock=clock,
         sleep=clock.sleep,
         remover=CheckoutRemover(checkout),
         euid=lambda: TEST_EUID,
+        egid=lambda: TEST_EGID,
         chown=OwnerRecorder(),
         checkout=checkout,
         stdout=io.StringIO(),

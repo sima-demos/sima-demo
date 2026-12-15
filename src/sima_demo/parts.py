@@ -41,6 +41,9 @@ __all__ = [
     "ReadyCheck",
     "Shell",
     "Stop",
+    "check_command",
+    "check_image",
+    "check_mounts",
     "kill_targets",
     "marked_search_command",
     "parse_part_pids",
@@ -52,6 +55,14 @@ __all__ = [
 ]
 
 PART_NAME = re.compile(r"[a-z0-9_-]+")
+# What Docker takes as a network, an ipc mode, a user and an image, narrower than Docker's own:
+# no space, comma, colon (where the syntax has none) or leading '-', which Docker would read as
+# an option.
+DOCKER_NETWORK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+DOCKER_IPC = re.compile(r"[a-z]+(:[A-Za-z0-9][A-Za-z0-9_.-]*)?")
+DOCKER_USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?")
+DOCKER_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]*")
+HOST_USER = "host"  # Container.user: run as the host user's uid:gid
 LOGS_KEYWORD = "setup"  # `logs setup` shows the setup log, so no part has this name
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # What start_command sets itself; the demo's env and a part's cannot.
@@ -155,6 +166,67 @@ class Container:
             raise ValueError(
                 f"a Container's command is a list of arguments, not the text {self.command!r}"
             )
+        if isinstance(self.image, str):
+            check_image(self.image)
+        if not callable(self.command):
+            check_command(self.command)
+        if not callable(self.mounts):
+            check_mounts(self.mounts)
+        if not isinstance(self.network, str):
+            raise ValueError(
+                f"a Container's network is a Docker network name, not {self.network!r}"
+            )
+        for value, pattern, what in (
+            (self.network, DOCKER_NETWORK, "network"),
+            (self.ipc, DOCKER_IPC, "ipc mode"),
+            (None if self.user == HOST_USER else self.user, DOCKER_USER, "user"),
+        ):
+            if value is not None and not (isinstance(value, str) and pattern.fullmatch(value)):
+                raise ValueError(f"a Container's {what} is not a plain Docker name: {value!r}")
+
+
+def _argument(value: object, what: str) -> str:
+    """`value` as one argv element: text without a NUL, which no program's argument can hold."""
+    if not isinstance(value, str) or "\0" in value:
+        raise ValueError(f"{what} is text without a NUL character, not {value!r}")
+    return value
+
+
+def check_image(image: object) -> str:
+    """`image`, when Docker takes it as a name and no option."""
+    if not (isinstance(image, str) and DOCKER_IMAGE.fullmatch(image)):
+        raise ValueError(f"a Container's image is a plain image name, not {image!r}")
+    return image
+
+
+def check_command(command: object) -> tuple[str, ...]:
+    """The container's command as a tuple of arguments (a list, not a text)."""
+    if isinstance(command, str | bytes) or not isinstance(command, Sequence):
+        raise ValueError(f"a Container's command is a list of arguments, not {command!r}")
+    return tuple(_argument(argument, "a Container's command argument") for argument in command)
+
+
+def check_mounts(mounts: object) -> tuple[Mount, ...]:
+    """`mounts` as tuples (host path, container path, read-only): both paths absolute, without
+    control characters and without ':' (where `-v` splits)."""
+    if isinstance(mounts, str | bytes) or not isinstance(mounts, Sequence):
+        raise ValueError(f"a Container's mounts are a list, not {mounts!r}")
+    checked = []
+    for mount in mounts:
+        if not (isinstance(mount, tuple | list) and len(mount) == 3 and isinstance(mount[2], bool)):
+            raise ValueError(f"a mount is (host path, container path, read-only), not {mount!r}")
+        for path in mount[:2]:
+            if not (
+                isinstance(path, str)
+                and path.startswith("/")
+                and ":" not in path
+                and not any(ord(char) < 32 or ord(char) == 127 for char in path)
+            ):
+                raise ValueError(
+                    f"a mount's path is absolute, without ':' or control characters: {path!r}"
+                )
+        checked.append((mount[0], mount[1], mount[2]))
+    return tuple(checked)
 
 
 # --- when it is ready -----------------------------------------------------------------------------

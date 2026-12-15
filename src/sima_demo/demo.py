@@ -50,6 +50,7 @@ from sima_demo.context import (
     demo_code,
     refuse_a_given_demo_folder,
 )
+from sima_demo.errors import DockerUnavailable, Failed, NotUp, Unreachable
 from sima_demo.names import NAME
 from sima_demo.parts import (
     ENV_NAME,
@@ -120,22 +121,6 @@ PREPARE_ERRORS = (BoardError, BoardUnreachable, CommandFailed, OSError, StepFail
 class _NotChecked(Problem):
     """A step that needs the board, after pairing found it does not answer: not checked, so
     not fixed either."""
-
-
-class Failed(Exception):
-    """The verb failed; the message says why and what to do (exit 1)."""
-
-
-class Unreachable(Failed):
-    """A board the verb acts on does not answer (exit 4)."""
-
-
-class NotUp(Failed):
-    """A part of the demo did not come up (exit 5)."""
-
-
-class DockerUnavailable(Failed):
-    """Docker is not usable on this host (exit 6)."""
 
 
 def _failure(error: Exception) -> type[Failed]:

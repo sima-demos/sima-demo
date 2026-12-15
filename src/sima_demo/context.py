@@ -64,6 +64,7 @@ from sima_demo.steps import StepFailed
 
 if TYPE_CHECKING:
     from sima_demo.demo import Demo
+    from sima_demo.parts import Shell
     from sima_demo.setups import Setup
 
 HOST_STATE = ".demo"  # in the checkout: the lock, the up record, logs, downloads and tools
@@ -136,6 +137,7 @@ class Host:
     sleep: Callable[[float], None] = time.sleep
     remover: Callable[[str], None] = remove_path
     euid: Callable[[], int] = os.geteuid  # 0 (root) by default in the Neat SDK container
+    egid: Callable[[], int] = os.getegid
     chown: Callable[[str, int, int], None] = change_owner
     checkout: Path = field(default_factory=_script_folder)
     stdout: TextIO | None = None  # None: sys.stdout at the time of writing
@@ -300,6 +302,13 @@ class Context:
     @property
     def checkout(self) -> Path:
         return self.host.checkout
+
+    @cached_property
+    def host_shell(self) -> Shell:
+        """This host as the `Shell` of a part that runs on it (`HOST`)."""
+        from sima_demo.host_parts import HostShell  # host_parts needs parts, which needs this
+
+        return HostShell(self.host)
 
     @cached_property
     def layout(self) -> Layout:
