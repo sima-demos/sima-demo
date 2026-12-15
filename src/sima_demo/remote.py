@@ -24,6 +24,8 @@ from sima_demo.safety import (
     board_delete_command,
     check_delete_root,
     check_home,
+    real_folder_test,
+    swap_command,
 )
 
 # ServerAlive*: a board that goes silent mid-command ends the command after about 15 s instead
@@ -277,12 +279,6 @@ def shell_python(python: str) -> str:
     return shlex.quote(python)
 
 
-def _is_real_folder(folder: str) -> str:
-    """A shell test: `folder` resolves to exactly itself (no symlink in or above it)."""
-    q = shlex.quote(folder)
-    return f'[ "$(CDPATH= cd -P {q} 2>/dev/null && pwd -P)" = {q} ]'
-
-
 def _make_folder(root: str) -> str:
     """A board command that makes the board folder `root`, and fails when it is not a real
     folder (a symlink, or inside one)."""
@@ -291,7 +287,7 @@ def _make_folder(root: str) -> str:
         "this board's folder in the boards file"
     )
     return (
-        f"mkdir -p -- {shlex.quote(root)} && if {_is_real_folder(root)}; then true; "
+        f"mkdir -p -- {shlex.quote(root)} && if {real_folder_test(root)}; then true; "
         f"else printf '%s\\n' {symlinked} >&2; false; fi"
     )
 
@@ -304,7 +300,7 @@ def board_folder_state(remote: Remote, folder: str) -> FolderState:
     q = shlex.quote(root)
     answer = remote.run(
         f"if [ ! -e {q} ] && [ ! -L {q} ]; then echo missing; "
-        f"elif [ -d {q} ] && [ -w {q} ] && {_is_real_folder(root)}; then echo ready; "
+        f"elif [ -d {q} ] && [ -w {q} ] && {real_folder_test(root)}; then echo ready; "
         "else echo unusable; fi"
     ).stdout.strip()
     return answer if answer in ("ready", "missing") else "unusable"
@@ -381,13 +377,8 @@ def _staging(board_folder: str, home: str, into: str) -> _Staging:
     dest = f"{root}/{into}"
     partial, old = f"{dest}.partial", f"{dest}.old"
     delete_partial = board_delete_command(partial, root, home=home)
-    delete_old = board_delete_command(old, root, home=home)
-    q = shlex.quote
-    prepare = f"{_make_folder(root)} && {delete_partial} && mkdir -- {q(partial)}"
-    swap = (
-        f"{delete_old} && if [ -e {q(dest)} ] || [ -L {q(dest)} ]; then "
-        f"mv -- {q(dest)} {q(old)}; fi && mv -- {q(partial)} {q(dest)} && {delete_old}"
-    )
+    prepare = f"{_make_folder(root)} && {delete_partial} && mkdir -- {shlex.quote(partial)}"
+    swap = swap_command(partial, dest, old, root, home=home)
     return _Staging(dest=dest, partial=partial, prepare=prepare, swap=swap)
 
 

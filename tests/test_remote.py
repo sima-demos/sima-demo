@@ -325,11 +325,22 @@ def test_push_copies_into_a_fresh_partial_then_swaps(transfer_type):
     assert f'pwd -P)" = {ROOT} ]' in prepare
     # The copy goes into .partial only.
     assert fake.calls.index(copy_call(fake)) == 2
-    # After the copy: the old folder aside, .partial in place, the old folder deleted, every
-    # delete through the guarded board delete.
+    # After the copy, only while the root is its real path: the old folder aside, .partial in
+    # place, the old folder deleted, every delete through the guarded board delete.
+    refused = shlex.quote(
+        f"sima-demo: refusing to swap {PARTIAL} in for {DEST} on the board: a folder above them "
+        "is a symlink: nothing moved"
+    )
+    linked = shlex.quote(
+        f"sima-demo: refusing to swap {PARTIAL} in for {DEST} on the board: {DEST} is a "
+        "symlink: nothing moved"
+    )
     assert swap == (
-        f"{del_old} && if [ -e {DEST} ] || [ -L {DEST} ]; then mv -- {DEST} {OLD}; fi "
-        f"&& mv -- {PARTIAL} {DEST} && {del_old}"
+        f'if [ "$(CDPATH= cd -P {ROOT} 2>/dev/null && pwd -P)" = {ROOT} ]; then '
+        f"if [ -L {DEST} ]; then printf '%s\\n' {linked} >&2; false; "
+        f"else {del_old} && if [ -e {DEST} ]; then mv -- {DEST} {OLD}; fi "
+        f"&& mv -- {PARTIAL} {DEST} && {del_old}; fi; "
+        f"else printf '%s\\n' {refused} >&2; false; fi"
     )
     assert len(fake.calls) == 4
 

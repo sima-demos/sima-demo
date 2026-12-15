@@ -3,8 +3,9 @@
 A step gives the inputs of an output (files, trees, strings); `inputs_hash` turns them into one
 value, and a stamp keeps that value in a sidecar file on the host (`HostStamp`) or on the board
 (`BoardStamp`). The output is up to date when the stamp equals the inputs' hash. A fix builds the
-new output beside the old one (in `<out>.tmp`) and puts it in place with `swap_in`, so an
-interrupted build or swap leaves the old output (or `<out>.old`) usable.
+new output beside the old one (in `<out>.tmp`) and puts it in place with `swap_in` (on the
+board: `board_swap_command`), so an interrupted build or swap leaves the old output (or
+`<out>.old`) usable.
 
 Two ways to hash inputs, for different inputs. `tree_hash` is for a whole tree (paths, modes,
 contents, symlinks by target). `hash_files` is for a chosen set of files (paths relative to a
@@ -24,7 +25,13 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-from sima_demo.safety import UnsafeBoardPath, UnsafeDelete, check_board_path, choose_delete_root
+from sima_demo.safety import (
+    UnsafeBoardPath,
+    UnsafeDelete,
+    check_board_path,
+    choose_delete_root,
+    swap_command,
+)
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -121,6 +128,20 @@ class HostStamp:
         os.replace(partial, self.path)
 
 
+def board_path(ctx: Context, path: str) -> tuple[str, str]:
+    """`path` normalised and the root it lies in, when it lies strictly inside one of the
+    context's `board_roots` by `board_delete_command`'s checks on strings; else UnsafeBoardPath."""
+    home = ctx.remote.home()
+    roots = ctx.board_roots
+    try:
+        root = choose_delete_root(path, roots, home=home)
+        return check_board_path(path, root, home=home), root
+    except UnsafeDelete as error:
+        raise UnsafeBoardPath(
+            f"refusing to use {path!r}: not inside {', '.join(roots)} ({error})"
+        ) from error
+
+
 class BoardStamp:
     """The value an output on the board was built from, kept in the file `path` there. The path
     must lie strictly inside one of the context's `board_roots`, as for a delete."""
@@ -129,26 +150,15 @@ class BoardStamp:
         self.ctx = ctx
         self.path = path
 
-    def _checked(self) -> str:
-        home = self.ctx.remote.home()
-        roots = self.ctx.board_roots
-        try:
-            root = choose_delete_root(self.path, roots, home=home)
-            return check_board_path(self.path, root, home=home)
-        except UnsafeDelete as error:
-            raise UnsafeBoardPath(
-                f"refusing to use {self.path!r}: not inside {', '.join(roots)} ({error})"
-            ) from error
-
     def read(self) -> str | None:
         """The stamp, None when there is none."""
-        path = shlex.quote(self._checked())
+        path = shlex.quote(board_path(self.ctx, self.path)[0])
         result = self.ctx.remote.run(f"cat -- {path}", check=False)
         return result.stdout.strip() or None if result.returncode == 0 else None
 
     def write(self, value: str) -> None:
         """Replace the stamp (a partial file moved over it); the value goes on stdin."""
-        path = self._checked()
+        path, _ = board_path(self.ctx, self.path)
         target, partial = shlex.quote(path), shlex.quote(f"{path}.partial")
         folder = shlex.quote(str(PurePosixPath(path).parent))
         self.ctx.remote.run(
@@ -177,3 +187,24 @@ def swap_in(ctx: Context, built: Path, out: Path, *, rename: Rename = os.rename)
     rename(built, out)
     if os.path.lexists(old):
         ctx.delete_host(old)
+
+
+def board_swap_command(ctx: Context, new: str, out: str) -> str:
+    """`swap_command` for the context's board: the board command that puts the folder `new`,
+    complete, in place of `out`, by way of `<out>.old` (see `swap_command`).
+
+    `new`, `out` and `<out>.old` must lie strictly inside one and the same of the context's
+    `board_roots`, and neither `new` nor `out` inside the other; else UnsafeBoardPath, before
+    any text is made."""
+    new, new_root = board_path(ctx, new)
+    out, root = board_path(ctx, out)
+    old, old_root = board_path(ctx, f"{out}{OLD}")
+    if not new_root == root == old_root:
+        raise UnsafeBoardPath(
+            f"refusing to swap {new!r} in for {out!r}: they lie in different roots "
+            f"({new_root}, {root})"
+        )
+    try:
+        return swap_command(new, out, old, root, home=ctx.remote.home())
+    except UnsafeDelete as error:
+        raise UnsafeBoardPath(str(error)) from error

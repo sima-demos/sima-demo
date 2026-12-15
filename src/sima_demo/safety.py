@@ -251,6 +251,18 @@ def guarded_delete(path: str, root: str, remover: Callable[[str], None], *, home
     remover(checked)
 
 
+def real_folder_test(folder: str) -> str:
+    """A shell test: `folder` resolves to exactly itself (no symlink in or above it). `cd` runs
+    with an empty `CDPATH`, so it prints nothing a comparison could trip over."""
+    quoted = shlex.quote(folder)
+    return f'[ "$(CDPATH= cd -P {quoted} 2>/dev/null && pwd -P)" = {quoted} ]'
+
+
+def refusal(message: str) -> str:
+    """Shell text that writes `message` to stderr and fails."""
+    return f"printf '%s\\n' {shlex.quote(message)} >&2; false"
+
+
 def check_board_path(path: str, root: str, *, home: str) -> str:
     """`path` normalised, when it passes `board_delete_command`'s checks on strings."""
     parts, _ = _checked_parts(path, root, home)
@@ -319,12 +331,10 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
     parts, root_parts = _checked_parts(path, root, home)
     normalised, root = _join(parts), _join(root_parts)
     target = shlex.quote(normalised)
-    parent = shlex.quote(normalised.rsplit("/", 1)[0])
     quoted_root = shlex.quote(root)
 
     def refuse(reason: str) -> str:
-        message = shlex.quote(f"sima-demo: refusing to delete {normalised} on the board: {reason}")
-        return f"printf '%s\\n' {message} >&2; false"
+        return refusal(f"sima-demo: refusing to delete {normalised} on the board: {reason}")
 
     contains_home = refuse("it is or contains $HOME")
     same_as_home = refuse("it is or contains $HOME (the same folder under another path)")
@@ -378,7 +388,7 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
     return (
         f"if [ ! -e {target} ] && [ ! -L {target} ]; then true; "
         f"elif [ ! -L {target} ] "
-        f'&& [ "$(CDPATH= cd -P {parent} 2>/dev/null && pwd -P)" = {parent} ] '
+        f"&& {real_folder_test(normalised.rsplit('/', 1)[0])} "
         f'&& case "$HOME" in /*) true;; *) false;; esac; then '
         f'sima_demo_home="$(CDPATH= cd -P "$HOME" 2>/dev/null && pwd -P)"; '
         f'sima_demo_root="$(CDPATH= cd -P {quoted_root} 2>/dev/null && pwd -P)"; '
@@ -393,4 +403,49 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
         f"else {refuse('this shell cannot compare folders (test -ef): not deleting')}; fi;; "
         f"*) {refuse(f'its root {root} does not resolve to a folder below /')};; esac; "
         f"else {refuse('it or a folder above it is a symlink, or $HOME is not absolute')}; fi"
+    )
+
+
+def paths_meet(a: str, b: str) -> bool:
+    """`a` and `b` (normalised) are the same path, or one lies inside the other."""
+    return a == b or a.startswith(f"{b}/") or b.startswith(f"{a}/")
+
+
+def swap_command(new: str, out: str, old: str, root: str, *, home: str) -> str:
+    """A POSIX shell command that puts the folder `new`, complete, in place of `out` on the
+    board: a stale `old` (left by a stopped swap) is deleted first, `out` (when there) moves to
+    `old`, `new` moves to `out`, and `old` is deleted, both deletes `board_delete_command`'s.
+    Each step runs only after the one before it succeeded, so a swap stopped anywhere leaves
+    `out` or `old` whole.
+
+    `new`, `out` and `old` get the string checks of `check_board_path` against `root` (with
+    `home` the board user's home), and none of them may be or lie inside another; else
+    UnsafeDelete, before any text is made. On the board, nothing moves unless the folders that
+    hold them resolve to exactly themselves (no symlink in or above them, which a move would
+    follow out of the root), and nothing moves when `out` is a symlink: moved to `old`, it
+    would stay there, as the guarded delete refuses a symlink. Run it only once `new` is
+    complete: a `new` that is missing leaves `out` at `old`, which the next swap deletes."""
+    new, out, old = (check_board_path(path, root, home=home) for path in (new, out, old))
+    for first, second in ((new, out), (new, old), (out, old)):
+        if paths_meet(first, second):
+            raise UnsafeDelete(
+                f"refusing to swap {new!r} in for {out!r} (old: {old!r}): {first!r} is or lies "
+                f"in {second!r}, or holds it"
+            )
+    parents = dict.fromkeys(path.rsplit("/", 1)[0] for path in (new, out, old))
+    real = " && ".join(real_folder_test(parent) for parent in parents)
+    delete_old = board_delete_command(old, root, home=home)
+    above = refusal(
+        f"sima-demo: refusing to swap {new} in for {out} on the board: a folder above them is "
+        "a symlink: nothing moved"
+    )
+    linked = refusal(
+        f"sima-demo: refusing to swap {new} in for {out} on the board: {out} is a symlink: "
+        "nothing moved"
+    )
+    new, out, old = shlex.quote(new), shlex.quote(out), shlex.quote(old)
+    return (
+        f"if {real}; then if [ -L {out} ]; then {linked}; else {delete_old} && "
+        f"if [ -e {out} ]; then mv -- {out} {old}; fi && mv -- {new} {out} && {delete_old}; fi; "
+        f"else {above}; fi"
     )

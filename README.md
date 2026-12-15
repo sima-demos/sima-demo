@@ -496,6 +496,7 @@ Ready-made steps, in `sima_demo.steps`:
 | `page.node(version, sha256)` | A Node for the page's build (the container's, or a checked download). |
 | `page.page(build_dir="ui")` | The page is built (`npm ci`, `npm run build`) when its inputs changed. |
 | `cmake.cmake_cross(source, target, build_dir="board/build", toolchain=None)` | A C++ program is built for the board with CMake when its inputs changed (see [A C++ program](#a-c-program)). |
+| `trees.board_tree(name, sources, board_path, readme=, role=None, skip=("__pycache__",))` | A folder of the checkout (or `{subfolder: checkout or host folder}`) is on the board at `board_path` as it is now: stamped by a hash of paths, modes and contents, copied again as a tar stream when that changed, and swapped in. A relative `board_path` lies in the demo's board folder's `trees/`, an absolute one in one of the demo's `board_folders`. Needs the demo's folder on the board: not with a checkout the board sees over nfs (use `checkout=False` or a copy); that folder (made by `board.checkout()`) or the declared one must exist. Two board trees whose folders meet are refused. |
 
 ### Insight's source and its codec
 

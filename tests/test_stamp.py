@@ -1,6 +1,8 @@
 """Stamped outputs: tree and input hashes, host and board stamps, swaps.
 
-Swaps run only inside `tmp_path`, under the context's host root (`.demo`).
+Swaps run only inside `tmp_path`, under the context's host root (`.demo`). The board's swap is
+checked as text; it runs only in `tmp_path`, with every `rm` of its deletes replaced by one that
+records its arguments (`run_board_command`).
 """
 
 from __future__ import annotations
@@ -9,10 +11,19 @@ import os
 from pathlib import Path
 
 import pytest
+from test_safety import SHELLS, run_board_command
 
-from sima_demo import Demo
-from sima_demo.safety import UnsafeBoardPath
-from sima_demo.steps.stamp import BoardStamp, HostStamp, hash_files, inputs_hash, swap_in, tree_hash
+from sima_demo import Command, Demo, Part
+from sima_demo.safety import UnsafeBoardPath, swap_command
+from sima_demo.steps.stamp import (
+    BoardStamp,
+    HostStamp,
+    board_swap_command,
+    hash_files,
+    inputs_hash,
+    swap_in,
+    tree_hash,
+)
 from sima_demo.testing import FakeBoard, make_context
 
 
@@ -237,3 +248,173 @@ def test_a_page_converged_by_the_old_code_does_not_build_again(tmp_path: Path):
     assert page("ui").check(ctx) is None
     (ui / "src" / "main.ts").write_text("// changed")
     assert page("ui").check(ctx) is not None
+
+
+# --- the board's swap ------------------------------------------------------------------------
+
+BOARD_ROOT = "/home/sima/sima-demo/d"  # the demo's board folder without its checkout there
+
+
+def board_context(tmp_path: Path, fake: FakeBoard | None = None):
+    demo = Demo("d", parts=[Part("stack", "board", Command("run"))], steps=[], checkout=False)
+    return make_context(demo, tmp_path / "checkout", fake=fake)
+
+
+def test_board_swap_command_is_the_safety_swap_in_the_contexts_roots(tmp_path: Path):
+    ctx = board_context(tmp_path)
+    out, new, old = (
+        f"{BOARD_ROOT}/my maps",
+        f"{BOARD_ROOT}/my maps.new",
+        f"{BOARD_ROOT}/my maps.old",
+    )
+    assert board_swap_command(ctx, new, out) == swap_command(
+        new, out, old, BOARD_ROOT, home="/home/sima"
+    )
+
+
+def test_board_swap_command_keeps_the_three_in_one_root(tmp_path: Path):
+    demo = Demo(
+        "d",
+        parts=[Part("stack", "board", Command("run"))],
+        steps=[],
+        checkout=False,
+        board_folders=lambda ctx: ["/media/nvme/maps"],
+    )
+    fake = FakeBoard()
+    ctx = make_context(demo, tmp_path / "checkout", fake=fake)
+    with pytest.raises(UnsafeBoardPath, match="different roots"):
+        board_swap_command(ctx, "/media/nvme/maps/v1.new", f"{BOARD_ROOT}/v1")
+    assert "mv --" in board_swap_command(ctx, "/media/nvme/maps/v1.new", "/media/nvme/maps/v1")
+
+
+def test_board_swap_command_takes_the_old_beside_the_normalised_output(tmp_path: Path):
+    ctx = board_context(tmp_path)
+    command = board_swap_command(ctx, f"{BOARD_ROOT}//maps.new", f"{BOARD_ROOT}/maps/")
+    assert f"mv -- {BOARD_ROOT}/maps {BOARD_ROOT}/maps.old;" in command
+    assert f"mv -- {BOARD_ROOT}/maps.new {BOARD_ROOT}/maps &&" in command
+    assert "maps/.old" not in command
+
+
+@pytest.mark.parametrize(
+    ("new", "out"),
+    [
+        (f"{BOARD_ROOT}/maps.new", "/etc/maps"),  # outside every root
+        ("/home/sima/maps.new", f"{BOARD_ROOT}/maps"),  # in the home, not in a root
+        (f"{BOARD_ROOT}/maps.new", BOARD_ROOT),  # the root itself
+        (f"{BOARD_ROOT}/maps.new", f"{BOARD_ROOT}/../maps"),
+        ("", f"{BOARD_ROOT}/maps"),
+        (f"{BOARD_ROOT}/maps.new", "maps"),  # relative
+        (f"{BOARD_ROOT}/maps", f"{BOARD_ROOT}/maps"),  # the same folder
+        (f"{BOARD_ROOT}/maps/new", f"{BOARD_ROOT}/maps"),  # new inside out
+        (f"{BOARD_ROOT}/new", f"{BOARD_ROOT}/new/maps"),  # out inside new
+        (f"{BOARD_ROOT}/maps.old", f"{BOARD_ROOT}/maps"),  # new is the old
+    ],
+)
+def test_board_swap_command_refuses_paths_before_making_any_text(
+    tmp_path: Path, new: str, out: str
+):
+    fake = FakeBoard()
+    ctx = board_context(tmp_path, fake)
+    with pytest.raises(UnsafeBoardPath, match="refusing to"):
+        board_swap_command(ctx, new, out)
+    assert fake.remote_commands == ['printf %s "$HOME"']  # only the home was asked
+
+
+def test_board_swap_under_a_symlinked_folder_moves_nothing(tmp_path: Path):
+    """The probe: a folder in the root that is a symlink to a folder outside every root. The
+    paths pass on strings, and with no `maps.old` the first guarded delete has nothing to do;
+    on the board the swap refuses before any `mv`, which would rename `outside/maps`."""
+    top = Path(os.path.realpath(tmp_path))
+    home = top / "board" / "home" / "sima"
+    root = home / "sima-demo" / "d"
+    root.mkdir(parents=True)
+    outside = top / "outside"
+    for name in ("maps", "maps.new"):
+        (outside / name).mkdir(parents=True)
+        (outside / name / "v").write_text(name)
+    (root / "trees").symlink_to(outside)
+    ctx = board_context(tmp_path, FakeBoard(home=str(home)))
+    trees = root / "trees"
+    command = board_swap_command(ctx, f"{trees}/maps.new", f"{trees}/maps")
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=2, tools=("mv",)
+    )
+    assert status != 0 and calls == []
+    assert "refusing to swap" in stderr and "nothing moved" in stderr
+    assert sorted(os.listdir(outside)) == ["maps", "maps.new"]
+    for name in ("maps", "maps.new"):
+        assert (outside / name / "v").read_text() == name
+
+
+def test_board_swap_of_a_symlinked_output_moves_nothing(tmp_path: Path):
+    """`maps` a symlink to a folder outside every root: moved to `maps.old` it would stay there
+    for good, as the guarded delete refuses a symlink. The swap refuses before any `mv`."""
+    top = Path(os.path.realpath(tmp_path))
+    home = top / "board" / "home" / "sima"
+    root = home / "sima-demo" / "d"
+    (root / "maps.new").mkdir(parents=True)
+    outside = top / "outside"
+    outside.mkdir()
+    (outside / "v").write_text("outside")
+    (root / "maps").symlink_to(outside)
+    ctx = board_context(tmp_path, FakeBoard(home=str(home)))
+    command = board_swap_command(ctx, f"{root}/maps.new", f"{root}/maps")
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=2, tools=("mv",)
+    )
+    assert status != 0 and calls == []
+    assert f"{root}/maps is a symlink: nothing moved" in stderr
+    assert sorted(os.listdir(root)) == ["maps", "maps.new"] and (root / "maps").is_symlink()
+    assert sorted(os.listdir(outside)) == ["v"]
+
+
+def swap_board(tmp_path: Path, *, out: bool, stale_old: bool):
+    """A board's demo folder in `tmp_path` (its `$HOME` the real folder `board/home/sima`) with
+    a complete `maps.new`, an older `maps` when `out` and a stale `maps.old` when `stale_old`; the
+    context and the three paths."""
+    home = Path(os.path.realpath(tmp_path)) / "board" / "home" / "sima"
+    root = home / "sima-demo" / "d"
+    for name, there in (("maps", out), ("maps.old", stale_old), ("maps.new", True)):
+        if there:
+            (root / name).mkdir(parents=True)
+            (root / name / "v").write_text(name)
+    ctx = board_context(tmp_path, FakeBoard(home=str(home)))
+    return ctx, home, root / "maps.new", root / "maps", root / "maps.old"
+
+
+@pytest.mark.parametrize("shell", ["dash", "bash", "busybox"])
+def test_board_swap_puts_new_in_place_and_deletes_the_old_with_rm_stubbed(
+    tmp_path: Path, shell: str
+):
+    ctx, home, new, out, old = swap_board(tmp_path, out=True, stale_old=False)
+    command = board_swap_command(ctx, str(new), str(out))
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=2, tools=("mv",), shell=SHELLS[shell]
+    )
+    assert (status, stderr) == (0, "")
+    assert (out / "v").read_text() == "maps.new" and not new.exists()
+    assert calls == [str(old)]  # the stub only recorded it: the old output is still there
+    assert (old / "v").read_text() == "maps"
+
+
+def test_board_swap_without_an_output_deletes_nothing(tmp_path: Path):
+    ctx, home, new, out, old = swap_board(tmp_path, out=False, stale_old=False)
+    command = board_swap_command(ctx, str(new), str(out))
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=2, tools=("mv",)
+    )
+    assert (status, stderr, calls) == (0, "", [])
+    assert (out / "v").read_text() == "maps.new" and not old.exists()
+
+
+def test_board_swap_deletes_a_stale_old_first(tmp_path: Path):
+    ctx, home, new, out, old = swap_board(tmp_path, out=True, stale_old=True)
+    command = board_swap_command(ctx, str(new), str(out))
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=2, tools=("mv",)
+    )
+    # The stub deletes nothing, so `maps` then moved into the stale `maps.old`; on the board the
+    # first delete has emptied that place. What counts here: the guarded delete ran first.
+    assert (status, stderr) == (0, "")
+    assert calls == [str(old), str(old)]
+    assert (old / "v").read_text() == "maps.old"

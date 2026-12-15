@@ -134,6 +134,7 @@ from sima_demo.steps import (
     StepBuilder,
     StepFailed,
 )
+from sima_demo.steps.trees import check_board_trees
 
 DEFAULT_PYTHON = "~/pyneat/bin/python"
 # What makes a folder the checkout of a demo without a board app (one with the app has the app).
@@ -330,6 +331,7 @@ class Demo:
         self.steps: list[Step] = []
         for step in steps:
             self._add(step)
+        check_board_trees(self.steps, self.roles[0])
         self.setting_specs = {
             key: spec if isinstance(spec, Setting) else Setting(spec)
             for key, spec in (settings or {}).items()
