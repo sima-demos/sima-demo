@@ -7,6 +7,8 @@ demo's board folder when the board gets a copy of the checkout.
 from __future__ import annotations
 
 import re
+import shlex
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from sima_demo.boards import BoardError
@@ -22,6 +24,11 @@ if TYPE_CHECKING:
     from sima_demo.context import Context
 
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*")
+DEB_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+~:-]*")
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+DEB_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+BUILDINFO = "/etc/buildinfo"
+STRIP_QUOTES = shlex.quote("'\"")  # tr's set: both quote characters
 
 
 class _Pairing(ReportOnly):
@@ -91,27 +98,216 @@ def checkout():
     return _Checkout()
 
 
-class _Neat(ReportOnly):
+def _wanted(value: str, what: str, pattern: re.Pattern = VERSION) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ValueError(f"{value!r} is not {what}")
+    return value
+
+
+def _deb_name(name: str) -> str:
+    if not isinstance(name, str) or not DEB_NAME.fullmatch(name):
+        raise ValueError(f"{name!r} is not a Debian package name")
+    return name
+
+
+class _Baseline(ReportOnly):
+    name = "baseline"
+    readme = "Board"
+    buildinfo = BUILDINFO  # a seam for tests
+
+    def __init__(
+        self,
+        *,
+        release: str | None,
+        python: str | None,
+        neat: Sequence[str] | None,
+        neat_python: str | None,
+        debs: Mapping[str, str] | None,
+        present_debs: Sequence[str],
+        min_free_mb: int | None,
+        free_path: str,
+        clock_floor: str | None,
+        role: str | None,
+    ):
+        self.release = None if release is None else _wanted(release, "a firmware release")
+        self.python = None if python is None else _wanted(python, "a Python version")
+        if isinstance(neat, str):
+            raise ValueError("neat is a list of accepted versions, not a string")
+        self.neat = None if neat is None else tuple(_wanted(v, "a Neat version") for v in neat)
+        if self.neat == ():
+            raise ValueError("neat names no accepted version")
+        self.neat_python = None if neat_python is None else check_python(neat_python)
+        self.debs = {
+            _deb_name(name): _wanted(version, "a package version", DEB_VERSION)
+            for name, version in (debs or {}).items()
+        }
+        self.present_debs = tuple(_deb_name(name) for name in present_debs if name not in self.debs)
+        if min_free_mb is not None and (
+            isinstance(min_free_mb, bool) or not isinstance(min_free_mb, int) or min_free_mb < 0
+        ):
+            raise ValueError(f"{min_free_mb!r} is not a number of megabytes")
+        self.min_free_mb = min_free_mb
+        if not isinstance(free_path, str) or not free_path.startswith("/"):
+            raise ValueError(f"{free_path!r} is not an absolute path on the board")
+        self.free_path = free_path
+        if clock_floor is not None and not DATE.fullmatch(clock_floor):
+            raise ValueError(f"{clock_floor!r} is not a date (YYYY-MM-DD)")
+        self.clock_floor = clock_floor
+        self.role = role
+
+    def _command(self, ctx: Context) -> str:
+        """The one board command: it prints a `key=value` line for each fact asked for."""
+        parts = []
+        if self.release is not None:
+            parts.append(
+                "echo \"release=$(sed -n 's/^DISTRO_VERSION[[:space:]]*=[[:space:]]*//p' "
+                f'{shlex.quote(self.buildinfo)} 2>/dev/null | head -n 1 | tr -d {STRIP_QUOTES})"'
+            )
+        if self.python is not None or self.neat is not None:
+            python = shell_python(self.neat_python or ctx.python)
+        if self.python is not None:
+            parts.append(
+                f"{python} -c 'import sys; print(\"python=%d.%d\" % sys.version_info[:2])' "
+                "2>/dev/null"
+            )
+        if self.neat is not None:
+            parts.append(
+                f"{python} -c 'import pyneat; print(\"neat=\" + pyneat.__version__)' 2>/dev/null"
+            )
+        names = [*self.debs, *self.present_debs]
+        if names:
+            listed = " ".join(shlex.quote(name) for name in names)
+            parts.append(
+                f"for p in {listed}; do "
+                "v=$(dpkg-query -W -f='${db:Status-Abbrev} ${Version}\\n' \"$p\" 2>/dev/null "
+                "| awk 'substr($1, 2, 1) == \"i\" {print $2; exit}'); "
+                'if [ -n "$v" ]; then echo "deb:$p=$v"; fi; done'
+            )
+        if self.min_free_mb is not None:
+            path = shlex.quote(self.free_path)
+            parts.append(
+                f"echo \"free_mb=$(df -Pm {path} 2>/dev/null | awk 'NR==2 {{print $(NF-2)}}')\""
+            )
+        if self.clock_floor is not None:
+            parts.append('echo "clock=$(date +%F)"')
+        return "; ".join(parts)
+
+    def _mismatches(self, facts: dict[str, str]) -> list[str]:
+        found = []
+        if self.release is not None and facts.get("release") != self.release:
+            found.append(f"firmware {facts.get('release') or 'unknown'}, wanted {self.release}")
+        if self.python is not None and facts.get("python") != self.python:
+            found.append(f"python {facts.get('python') or 'unknown'}, wanted {self.python}")
+        if self.neat is not None and facts.get("neat") not in self.neat:
+            found.append(
+                f"pyneat {facts.get('neat') or 'not installed'}, "
+                f"wanted one of {', '.join(self.neat)}"
+            )
+        for name in self.present_debs:
+            if not facts.get(f"deb:{name}"):
+                found.append(f"{name} not installed")
+        for name, wanted in self.debs.items():
+            have = facts.get(f"deb:{name}")
+            if have != wanted:
+                found.append(f"{name} {have or 'not installed'}, wanted {wanted}")
+        if self.min_free_mb is not None:
+            free = facts.get("free_mb", "")
+            if not free.isdigit():
+                found.append(
+                    f"free space on {self.free_path} unknown, wanted {self.min_free_mb} MB"
+                )
+            elif int(free) < self.min_free_mb:
+                found.append(
+                    f"{free} MB free on {self.free_path}, wanted at least {self.min_free_mb}"
+                )
+        if self.clock_floor is not None:
+            clock = facts.get("clock", "")
+            if not DATE.fullmatch(clock):
+                found.append(f"clock unknown, wanted {self.clock_floor} or later")
+            elif clock < self.clock_floor:
+                found.append(f"clock {clock}, wanted {self.clock_floor} or later")
+        return found
+
+    def _facts(self, ctx: Context) -> dict[str, str]:
+        command = self._command(ctx)
+        if not command:
+            return {}
+        result = ctx.remote.run(command, check=False)
+        facts = {}
+        for line in result.stdout.splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                facts[key.strip()] = value.strip()
+        return facts
+
+    def check(self, ctx: Context) -> Problem | None:
+        found = self._mismatches(self._facts(ctx))
+        return Problem("; ".join(found), self.readme) if found else None
+
+
+def baseline(
+    *,
+    release: str | None = None,
+    python: str | None = None,
+    neat: Sequence[str] | None = None,
+    neat_python: str | None = None,
+    debs: Mapping[str, str] | None = None,
+    present_debs: Sequence[str] = (),
+    min_free_mb: int | None = None,
+    free_path: str = "/",
+    clock_floor: str | None = None,
+    role: str | None = None,
+):
+    """What the board has, in one ssh call; every mismatch goes into one problem. Nothing is
+    fixed. Each argument left out is not checked.
+
+    `release`: the firmware release (`DISTRO_VERSION` in /etc/buildinfo). `python`: `major.minor`
+    of the demo's Python (`neat_python`, else the context's). `neat`: the accepted `pyneat`
+    versions of that Python. `debs`: installed packages and their exact versions; `present_debs`:
+    packages that must be installed in any version. `min_free_mb`: free megabytes on `free_path`.
+    `clock_floor`: the board's date (`YYYY-MM-DD`) is not before it."""
+    return _Baseline(
+        release=release,
+        python=python,
+        neat=neat,
+        neat_python=neat_python,
+        debs=debs,
+        present_debs=present_debs,
+        min_free_mb=min_free_mb,
+        free_path=free_path,
+        clock_floor=clock_floor,
+        role=role,
+    )
+
+
+class _Neat(_Baseline):
+    """`baseline(neat=[version], neat_python=python)` with the message the published demos know."""
+
     name = "neat"
     readme = "Neat"
 
     def __init__(self, version: str, python: str | None):
-        if not isinstance(version, str) or not VERSION.fullmatch(version):
-            raise ValueError(f"{version!r} is not a Neat version")
+        super().__init__(
+            release=None,
+            python=None,
+            neat=[version],
+            neat_python=python,
+            debs=None,
+            present_debs=(),
+            min_free_mb=None,
+            free_path="/",
+            clock_floor=None,
+            role=None,
+        )
         self.version = version
-        self.python = None if python is None else check_python(python)
 
     def check(self, ctx: Context) -> Problem | None:
-        python = self.python or ctx.python
-        result = ctx.remote.run(
-            f"{shell_python(python)} -c 'import pyneat; print(pyneat.__version__)'", check=False
-        )
-        words = result.stdout.split()
-        found = words[-1] if result.returncode == 0 and words else "none"
+        found = self._facts(ctx).get("neat") or "none"
         if found == self.version:
             return None
         return Problem(
-            f"the board's pyneat ({python}) is {found}, the demo is made for {self.version}",
+            f"the board's pyneat ({self.neat_python or ctx.python}) is {found}, "
+            f"the demo is made for {self.version}",
             self.readme,
         )
 

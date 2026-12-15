@@ -15,6 +15,8 @@ import json
 import os
 import platform
 import shutil
+import subprocess
+import sys
 import tarfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -26,7 +28,7 @@ from fakes import Call, FakeBoard, HostTools
 from sima_demo import Command, Context, Demo, Host, Part, StepFailed
 from sima_demo.boards import Board
 from sima_demo.remote import Completed
-from sima_demo.steps.board import checkout, neat, pairing
+from sima_demo.steps.board import baseline, checkout, neat, pairing
 from sima_demo.steps.insight import INSIGHT_URL, insight, insight_slot, slot_codec, source
 from sima_demo.steps.models import hf_models, model_browser, release_models
 from sima_demo.steps.page import node, page
@@ -183,7 +185,7 @@ class Rig:
             environ=self.environ,
             fetch=self.fetch,
         )
-        self.fake.on("import pyneat", stdout="0.6.2\n")
+        self.fake.on("import pyneat", stdout="neat=0.6.2\n")
 
     @property
     def tools(self) -> HostTools:
@@ -394,15 +396,15 @@ def test_setup_reports_what_it_cannot_fix(rig: Rig):
 
 
 def test_wrong_neat_and_a_stopped_source(rig: Rig):
-    rig.fake.on("import pyneat", stdout="0.5.0\n")
+    rig.fake.on("import pyneat", stdout="neat=0.5.0\n")
     result = rig.run(make_demo(), "setup", "--check", "--board", f"sima@{BOARD_IP}")
     assert (
         "  missing   neat: the board's pyneat (~/pyneat/bin/python) is 0.5.0, the demo is made "
         "for 0.6.2 [README.md, Requirements: Neat]" in result.out
     )
-    assert (
-        "~/pyneat/bin/python -c 'import pyneat; print(pyneat.__version__)'"
-        in rig.fake.remote_commands
+    assert any(
+        command.startswith("~/pyneat/bin/python -c ") and "import pyneat" in command
+        for command in rig.fake.remote_commands
     )
     rig.slots = [{"n": 1, "state": "stopped"}]
     assert "  missing   source: Insight's source src1 is stopped" in (
@@ -1209,3 +1211,182 @@ def test_a_step_without_the_new_attributes_keeps_todays_defaults():
     assert Problem("m", "R").state == "missing"
     with pytest.raises(ValueError, match="in_up"):
         FunctionStep("cats", "Cats", True, in_up="never")
+
+
+FACTS = (
+    "release=3.0.1\npython=3.11\nneat=0.6.2\ndeb:sima-tools=1.2-3\ndeb:libfoo=2\n"
+    "free_mb=5000\nclock=2026-12-01\n"
+)
+
+
+def full_baseline(**changes):
+    arguments = {
+        "release": "3.0.1",
+        "python": "3.11",
+        "neat": ["0.6.2"],
+        "debs": {"sima-tools": "1.2-3"},
+        "present_debs": ["libfoo"],
+        "min_free_mb": 1000,
+        "clock_floor": "2026-01-01",
+    }
+    return baseline(**{**arguments, **changes})
+
+
+def test_baseline_all_ok(rig: Rig):
+    rig.fake.on("DISTRO_VERSION", stdout=FACTS)
+    step = full_baseline()
+    assert step.check(rig.ctx()) is None
+    assert (step.name, step.readme, step.fixable) == ("baseline", "Board", False)
+    commands = [c for c in rig.fake.remote_commands if "DISTRO_VERSION" in c]
+    assert len(commands) == 1
+    for part in ("/etc/buildinfo", "dpkg-query", "sima-tools libfoo", "df -Pm /", "date +%F"):
+        assert part in commands[0]
+
+
+def test_baseline_lists_every_mismatch(rig: Rig):
+    rig.fake.on(
+        "DISTRO_VERSION",
+        stdout="release=2.1.0\npython=3.10\nneat=0.6.1\ndeb:sima-tools=1.0\nfree_mb=5000\n",
+    )
+    problem = full_baseline().check(rig.ctx())
+    assert problem.readme == "Board"
+    assert problem.message == (
+        "firmware 2.1.0, wanted 3.0.1; python 3.10, wanted 3.11; "
+        "pyneat 0.6.1, wanted one of 0.6.2; libfoo not installed; "
+        "sima-tools 1.0, wanted 1.2-3; clock unknown, wanted 2026-01-01 or later"
+    )
+
+
+def test_baseline_missing_facts_are_mismatches_not_crashes(rig: Rig):
+    rig.fake.on("DISTRO_VERSION", returncode=1)
+    assert full_baseline().check(rig.ctx()).message == (
+        "firmware unknown, wanted 3.0.1; python unknown, wanted 3.11; "
+        "pyneat not installed, wanted one of 0.6.2; libfoo not installed; "
+        "sima-tools not installed, wanted 1.2-3; "
+        "free space on / unknown, wanted 1000 MB; clock unknown, wanted 2026-01-01 or later"
+    )
+
+
+def test_accepted_neat_versions_list(rig: Rig):
+    step = baseline(neat=["0.6.2", "0.7.0-dev1"])
+    rig.fake.on("import pyneat", stdout="neat=0.7.0-dev1\n")
+    assert step.check(rig.ctx()) is None
+    rig.fake.on("import pyneat", stdout="neat=0.6.1\n")
+    assert step.check(rig.ctx()).message == "pyneat 0.6.1, wanted one of 0.6.2, 0.7.0-dev1"
+    command = rig.fake.remote_commands[-1]
+    assert command.startswith("~/pyneat/bin/python -c ")
+    baseline(neat=["1"], neat_python="~/other/bin/python").check(rig.ctx())
+    assert rig.fake.remote_commands[-1].startswith("~/other/bin/python -c ")
+
+
+def test_clock_before_the_floor(rig: Rig):
+    step = baseline(clock_floor="2026-12-15")
+    rig.fake.on("date +%F", stdout="clock=1970-01-01\n")
+    assert step.check(rig.ctx()).message == "clock 1970-01-01, wanted 2026-12-15 or later"
+    rig.fake.on("date +%F", stdout="clock=2026-12-15\n")
+    assert step.check(rig.ctx()) is None
+
+
+def test_free_space_below_minimum(rig: Rig):
+    step = baseline(min_free_mb=2000, free_path="/media/nvme")
+    rig.fake.on("df -Pm", stdout="free_mb=1500\n")
+    assert step.check(rig.ctx()).message == "1500 MB free on /media/nvme, wanted at least 2000"
+    assert "df -Pm /media/nvme " in rig.fake.remote_commands[-1]
+    rig.fake.on("df -Pm", stdout="free_mb=2000\n")
+    assert step.check(rig.ctx()) is None
+
+
+def test_baseline_quotes_and_validates_what_reaches_the_board(rig: Rig):
+    baseline(min_free_mb=1, free_path="/a b").check(rig.ctx())
+    assert "df -Pm '/a b' " in rig.fake.remote_commands[-1]
+    for arguments in (
+        {"debs": {"Bad Name": "1"}},
+        {"debs": {"x; rm -r /": "1"}},
+        {"debs": {"libfoo": "1 2"}},
+        {"present_debs": ["a"]},
+        {"release": "3.0 .1"},
+        {"neat": "0.6.2"},
+        {"neat": []},
+        {"min_free_mb": "5"},
+        {"free_path": "relative"},
+        {"clock_floor": "yesterday"},
+        {"neat_python": "bin/python"},
+    ):
+        with pytest.raises(ValueError):
+            baseline(**arguments)
+
+
+def test_baseline_takes_a_role():
+    assert baseline().role is None
+    assert baseline(role="board").role == "board"
+
+
+def test_neat_shorthand_keeps_its_name_and_message(rig: Rig):
+    step = neat("0.6.2", python="~/other/bin/python")
+    assert (step.name, step.readme, step.fixable) == ("neat", "Neat", False)
+    assert isinstance(step, type(baseline()))
+    assert (step.neat, step.neat_python) == (("0.6.2",), "~/other/bin/python")
+    rig.fake.on("import pyneat", stdout="neat=0.5.0\n")
+    assert step.check(rig.ctx()).message == (
+        "the board's pyneat (~/other/bin/python) is 0.5.0, the demo is made for 0.6.2"
+    )
+
+
+def test_the_baseline_script_runs_for_real(tmp_path: Path):
+    """The command, run by bash against stubbed dpkg-query, df and date and a buildinfo copy."""
+    work = tmp_path / "cwd"
+    work.mkdir()
+    (work / "release=glob").touch()  # what an unquoted `*` would expand to
+    buildinfo = tmp_path / "buildinfo"
+    buildinfo.write_text("OTHER = 1\nDISTRO_VERSION = \"3.0.1 *  'x'\"\n")
+    env = stub_executables(
+        tmp_path / "stub",
+        {
+            "dpkg-query": (
+                "#!/bin/sh\n"
+                'case "$3" in\n'
+                "  sima-tools) printf 'ii  1.2-3\\n' ;;\n"
+                "  old-tools) printf 'rc  0.9\\n' ;;\n"
+                "  held-tools) printf 'hi  4.1\\n' ;;\n"
+                "  multi) printf 'ii  2.0\\nii  2.0\\n' ;;\n"
+                "  *) exit 1 ;;\n"
+                "esac\n"
+            ),
+            "df": "#!/bin/sh\necho 'Filesystem 1M-blocks Used Available Capacity Mounted on'\n"
+            "echo 'overlay 18240 11873 5593 68% /'\n",
+            "date": "#!/bin/sh\necho 2026-12-16\n",
+        },
+    )
+    step = baseline(
+        release="x",
+        python="3.13",
+        debs={"sima-tools": "1.2-3", "old-tools": "0.9", "held-tools": "4.1"},
+        present_debs=["multi", "absent"],
+        min_free_mb=1,
+        clock_floor="2026-01-01",
+    )
+    step.buildinfo = str(buildinfo)
+    ctx = type("Ctx", (), {"python": os.path.realpath(sys.executable)})()
+    done = subprocess.run(
+        ["bash", "-c", step._command(ctx)],
+        cwd=work,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    facts = dict(line.split("=", 1) for line in done.stdout.splitlines())
+    assert facts["release"] == "3.0.1 *  x"
+    assert facts["python"] == f"{sys.version_info[0]}.{sys.version_info[1]}"
+    assert facts["deb:sima-tools"] == "1.2-3"
+    assert facts["deb:multi"] == "2.0"
+    assert facts["deb:held-tools"] == "4.1"
+    assert "deb:old-tools" not in facts
+    assert "deb:absent" not in facts
+    assert (facts["free_mb"], facts["clock"]) == ("5593", "2026-12-16")
+    assert not any(key.startswith("release=") for key in facts)
+
+
+def test_an_empty_baseline_does_not_ask_the_board(rig: Rig):
+    assert baseline().check(rig.ctx()) is None
+    assert not [c for c in rig.fake.remote_commands if c != 'printf %s "$HOME"']
