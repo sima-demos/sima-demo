@@ -1,0 +1,433 @@
+"""Long board commands: run detached on the board, followed by setup, picked up by the next setup.
+
+A step whose command runs for hours (a build) cannot hang on one ssh connection: a dropped
+connection or a Ctrl-C would end it. `run_long` starts it in a session of its own
+(`parts.detached_command`), under a wrapper `bash` with the mark `DEMO_LONG=<demo>:<name>:<hash of
+the state folder>` in its environment. Beside its log `<state_dir>/logs/<name>.log` it keeps
+these files, each written to a partial file first and moved in place, so each is there only
+whole:
+
+- `<name>.script`: the sha256 of the script text, written before the command starts;
+- `<name>.pid`: the wrapper's process id, written by the wrapper before it runs the script;
+- `<name>.exit`: the command's exit status, written by the wrapper once the script ended;
+- `<name>.taken`: the exit file, renamed once a setup has taken its result.
+
+The command runs while its wrapper runs: the process of `<name>.pid`, with the mark. Processes
+the script left behind (a daemon it started) carry the mark too, but never count. A setup run
+again while it runs follows it instead of starting a second one; one run after it ended
+unfollowed (the connection dropped) collects its result when the script text is the same. A
+result is taken once: the next `run_long` starts afresh.
+
+The check whether it runs and the start happen together under `flock` on `<name>.lock`, held
+only for that moment, so two setups at once (two checkouts copying to the same board folder)
+start it once and both follow it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import posixpath
+import re
+import shlex
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from sima_demo.names import PART_NAME
+from sima_demo.parts import (
+    LONG_MARK,
+    detached_command,
+    environ_search_command,
+    parse_environ_search,
+)
+from sima_demo.readiness import SECTION
+from sima_demo.remote import BoardUnreachable
+from sima_demo.safety import board_remove_files_command
+from sima_demo.state import StateError
+from sima_demo.steps import StepFailed
+from sima_demo.steps.stamp import board_path
+
+if TYPE_CHECKING:
+    from sima_demo.context import Context
+
+__all__ = ["run_long"]
+
+EXIT = ".exit"  # beside the log: the command's exit status, once it ended
+TAKEN = ".taken"  # the exit file, once a setup has taken the result
+SCRIPT = ".script"  # the sha256 of the script text it runs
+PID = ".pid"  # the wrapper's process id
+LOCK = ".lock"  # what the check and the start lock
+PARTIAL = ".partial"  # beside a file: the file until it is moved in place
+WRITTEN = (EXIT, SCRIPT, PID)  # the files written through a partial file
+SHA256 = re.compile(r"[0-9a-f]{64}")
+MARK_HASH = 12  # hex digits of the state folder's sha256 in the mark
+COLLECT_BYTES = 64 * 1024  # how much of its log's end setup reads from a run that ended unfollowed
+LOCK_WAIT_S = 30  # how long a start waits for another setup's check and start
+START_TRIES, START_PAUSE_S = 100, 0.1  # how a start waits for the wrapper's process id
+LAST_LINES = 20  # of the log, when the wrapper did not start
+
+
+@dataclass(frozen=True)
+class _Long:
+    """One long command on the board: its name, mark, logs folder (checked), the board root that
+    lies in and the board user's home."""
+
+    name: str
+    mark: str
+    logs: str
+    root: str
+    home: str
+
+    def path(self, suffix: str) -> str:
+        return f"{self.logs}/{self.name}{suffix}"
+
+    @property
+    def log(self) -> str:
+        return self.path(".log")
+
+    @property
+    def header(self) -> str:
+        """The line a start appends to the log (a printf format: `%s` is the board's date)."""
+        return f"--- %s: ./demo.py setup starts {self.name}"
+
+    def is_header(self, line: str) -> bool:
+        before, _, after = self.header.partition("%s")
+        return line.startswith(before) and line.endswith(after) and len(line) > len(before + after)
+
+    def remove_files(self) -> str:
+        """The board command that removes the files of the run before, partial ones included
+        (guarded single files)."""
+        names = [self.name + suffix for suffix in (EXIT, TAKEN, SCRIPT, PID)]
+        names += [self.name + suffix + PARTIAL for suffix in WRITTEN]
+        return board_remove_files_command(self.logs, names, self.root, home=self.home)
+
+    def wrapper_search(self) -> str:
+        """Shell text that sets `found` to the mark of the wrapper's process, empty when it does
+        not run: the process of the pid file, when it carries the mark."""
+        q = shlex.quote
+        search = environ_search_command(f"{LONG_MARK}={_bre_literal(self.mark)}", pids='"$pid"')
+        return (
+            f"pid=$(cat -- {q(self.path(PID))} 2>/dev/null); "
+            "case \"$pid\" in ''|*[!0-9]*) pid=0;; esac; "
+            f"found=$({search})"
+        )
+
+
+@dataclass(frozen=True)
+class _Look:
+    """One look at a long command: whether its wrapper runs, its exit status (None: it has not
+    ended) and whether a setup took it, the script hash its start recorded (None: none), its
+    log's size in bytes and the log's bytes from the look's offset on."""
+
+    running: bool
+    status: int | None
+    taken: bool
+    script: str | None
+    size: int
+    text: str
+
+
+def _bre_literal(text: str) -> str:
+    """`text` as a grep basic regex that matches exactly it."""
+    return re.sub(r"([.\[\]*^$\\])", r"\\\1", text)
+
+
+def _write_whole(path: str, word: str) -> str:
+    """Shell text that writes the shell word `word` as a line to `path`, through a partial file
+    moved in place."""
+    q = shlex.quote
+    partial = q(path + PARTIAL)
+    return f"printf '%s\\n' {word} > {partial} && mv -f -- {partial} {q(path)}"
+
+
+def _look(ctx: Context, long: _Long, since: int | None) -> _Look:
+    """One ssh call: whether the wrapper runs, then the exit (or taken) file and the script hash,
+    then the log's size and (unless `since` is None) the log's bytes from byte `since` up to that
+    size. In this order, no exit file while the wrapper does not run means the command ended
+    without one."""
+    q = shlex.quote
+    section = f"printf '\\n%s\\n' {q(SECTION)}"
+    command = [
+        f"{long.wrapper_search()}; printf '%s\\n' \"$found\"",
+        section,
+        f"cat -- {q(long.path(EXIT))} 2>/dev/null",
+        section,
+        f"cat -- {q(long.path(TAKEN))} 2>/dev/null",
+        section,
+        f"cat -- {q(long.path(SCRIPT))} 2>/dev/null",
+        section,
+        f"size=$(stat -c %s -- {q(long.log)} 2>/dev/null) || size=0",
+        'printf %s "$size"',
+        section,
+    ]
+    if since is not None:
+        command.append(
+            f'if [ "$size" -gt {since} ]; then '
+            f'tail -c +{since + 1} -- {q(long.log)} | head -c "$((size - {since}))"; fi'
+        )
+    out = ctx.remote.run("; ".join(command)).stdout
+    sections = out.split(f"\n{SECTION}\n", 5)
+    garbled = StepFailed(
+        f"the look at {long.name} on the board answered with something else: {out.strip()[:200]!r}"
+    )
+    if len(sections) != 6:
+        raise garbled
+    found, exit, taken, script, size, text = (*(s.strip() for s in sections[:5]), sections[5])
+    if not all(value == "" or value.isdigit() for value in (exit, taken)) or not size.isdigit():
+        raise garbled
+    if not (script == "" or SHA256.fullmatch(script)):
+        raise garbled
+    try:
+        entries = parse_environ_search(found, (LONG_MARK,), f"the search for {long.name}")
+    except StateError as error:
+        raise StepFailed(str(error)) from None
+    status = exit or taken
+    return _Look(
+        running=any(value == long.mark for _, _, value in entries),
+        status=int(status) if status else None,
+        taken=not exit and bool(taken),
+        script=script or None,
+        size=int(size),
+        text=text,
+    )
+
+
+def _last(lines: list[str]) -> str | None:
+    """The last line of `lines` that is not blank, stripped."""
+    return next((line.strip() for line in reversed(lines) if line.strip()), None)
+
+
+def _start(ctx: Context, long: _Long, script: str, sha256: str) -> int | None:
+    """Start `script` detached on the board, unless its wrapper runs (another setup started it a
+    moment ago): None then. It is checked and started under the lock on `<name>.lock`, which
+    the wrapper does not inherit: the files of the run before removed, the script's hash
+    recorded, a header line appended to the log, and the start waits for the wrapper's pid
+    file. Returns the log's size before the command wrote to it, where setup follows it from. A
+    wrapper that did not start raises StepFailed with the log's last line."""
+    q = shlex.quote
+    pid = q(long.path(PID))
+    write_pid = _write_whole(long.path(PID), '"$$"')
+    write_status = _write_whole(long.path(EXIT), '"$status"')
+    # `script` is interpreted once, by its own bash: an `exit` in it ends only that bash, and
+    # the status is still written.
+    wrapper = f"{write_pid} || exit 1; bash -c {q(script)}; status=$?; {write_status}"
+    start = detached_command([f"{LONG_MARK}={q(long.mark)}"], wrapper, long.log)
+    command = "\n".join(
+        [
+            f"mkdir -p -- {q(long.logs)} || exit 1",
+            f"{{ flock -w {LOCK_WAIT_S} 9; locked=$?",
+            'if [ "$locked" -eq 1 ]; then echo busy',
+            'elif [ "$locked" -ne 0 ]; then echo "flock failed: $locked" >&2; exit 1',
+            f"else {long.wrapper_search()}",
+            'if [ -n "$found" ]; then echo running',
+            f"else {long.remove_files()} || exit 1",
+            f"{_write_whole(long.path(SCRIPT), sha256)} || exit 1",
+            f"cd {q(ctx.state_dir)} || exit 1",
+            f"printf '\\n{long.header}\\n' \"$(date '+%F %T')\" >> {q(long.log)} || exit 1",
+            f"size=$(stat -c %s -- {q(long.log)}) || exit 1",
+            f"{start} 9>&-",  # the wrapper does not hold the lock
+            f'i=0; while [ ! -e {pid} ] && [ "$i" -lt {START_TRIES} ]; do '
+            f"sleep {START_PAUSE_S}; i=$((i + 1)); done",
+            f'if [ -e {pid} ]; then echo "started $size"; '
+            f"else echo failed; tail -n {LAST_LINES} -- {q(long.log)}; fi",
+            f"fi; fi; }} 9>> {q(long.path(LOCK))}",
+        ]
+    )
+    out = ctx.remote.run(command).stdout
+    first, _, rest = out.partition("\n")
+    if first == "running":
+        return None
+    if first == "busy":
+        raise StepFailed(
+            f"another setup has been starting {long.name} on the board for {LOCK_WAIT_S} s: "
+            "run ./demo.py setup again"
+        )
+    if first == "failed":
+        last = _last(rest.splitlines()) or f"nothing in its log {long.log}"
+        raise StepFailed(f"{long.name} did not start on the board: {last}")
+    size = first.removeprefix("started ")
+    if not (first.startswith("started ") and size.isdigit()):
+        raise StepFailed(f"the start of {long.name} on the board answered {out.strip()[:200]!r}")
+    return int(size)
+
+
+def _ended(ctx: Context, long: _Long, status: int | None, last: str | None) -> None:
+    """This script's run ended with `status`: setup.log says so and the result is taken (the
+    exit file renamed, so the next `run_long` starts afresh, while a setup that follows the same
+    run still reads it); a status other than 0 raises StepFailed with `last`, the log's last
+    line. None: it ended without a status (killed), StepFailed too."""
+    q = shlex.quote
+    if status is None:
+        raise StepFailed(
+            f"{long.name} ended on the board without an exit status (killed, or the board "
+            "restarted): run ./demo.py setup again to start it again"
+        )
+    ctx.log_setup(f"{long.name}: exit status {status}")
+    # another setup that followed the same run may have taken it already
+    ctx.remote.run(f"mv -f -- {q(long.path(EXIT))} {q(long.path(TAKEN))} 2>/dev/null || true")
+    if status == 0:
+        return
+    if last is None:
+        raise StepFailed(
+            f"{long.name} failed with exit status {status}; its log is {long.log} on the board"
+        )
+    raise StepFailed(f"{long.name} failed with exit status {status}: {last}")
+
+
+def _collect(ctx: Context, long: _Long, look: _Look, progress: re.Pattern[str] | None) -> None:
+    """Take the result of the run that ended while no setup followed it (`look` has its exit
+    status): the end of its log (up to `COLLECT_BYTES`, after its start's header line) goes to
+    setup.log, its last line matching `progress` to the screen."""
+    since = max(0, look.size - COLLECT_BYTES)
+    lines = [line.rstrip("\r") for line in _look(ctx, long, since).text.split("\n")]
+    if since:
+        lines = lines[1:]  # the read began inside it
+    headers = [index for index, line in enumerate(lines) if long.is_header(line)]
+    if headers:
+        lines = lines[headers[-1] + 1 :]
+    ctx.say(f"{long.name} ended on the board while no setup followed it ({long.log})")
+    ctx.log_setup(f"{long.name}: ended on the board while no setup followed it; its log ends:")
+    if lines:
+        ctx.log_setup("\n".join(lines))
+    shown = [line for line in lines if progress is not None and progress.search(line)]
+    if shown:
+        ctx.say(f"{long.name}: {shown[-1]}")
+    _ended(ctx, long, look.status, _last(lines))
+
+
+def _follow(
+    ctx: Context,
+    long: _Long,
+    offset: int,
+    progress: re.Pattern[str] | None,
+    poll_s: float,
+    unreachable_s: float,
+) -> tuple[int | None, str | None]:
+    """Follow `long` from byte `offset` of its log until it ends: the log's new lines go to
+    setup.log, those matching `progress` to the screen. Returns its exit status (None: it is
+    gone without one) and its log's last line that is not blank. A board silent for longer than
+    `unreachable_s` raises StepFailed; Ctrl-C says that the command keeps running and that
+    setup follows it again, and raises KeyboardInterrupt."""
+    try:
+        return _follow_lines(ctx, long, offset, progress, poll_s, unreachable_s)
+    except KeyboardInterrupt:
+        ctx.say(f"{long.name} keeps running on the board: ./demo.py setup follows it again")
+        ctx.log_setup(f"{long.name}: interrupted; it keeps running on the board")
+        raise
+
+
+def _follow_lines(
+    ctx: Context,
+    long: _Long,
+    offset: int,
+    progress: re.Pattern[str] | None,
+    poll_s: float,
+    unreachable_s: float,
+) -> tuple[int | None, str | None]:
+    """`_follow` without its Ctrl-C."""
+    host, name = ctx.host, long.name
+    pending = ""  # the log's last line, until the board has written its end
+    last = None  # the last line that is not blank
+    answered = host.clock()
+    silent = False
+    while True:
+        try:
+            look = _look(ctx, long, offset)
+        except BoardUnreachable:
+            if host.clock() - answered > unreachable_s:
+                raise StepFailed(
+                    f"the board has not answered for {unreachable_s:g} s; {name} still runs on "
+                    "the board: run ./demo.py setup again to follow it"
+                ) from None
+            if not silent:
+                host.say(
+                    f"the board does not answer: waiting up to {unreachable_s:g} s for it, "
+                    f"{name} keeps running there"
+                )
+                silent = True
+            host.sleep(poll_s)
+            continue
+        answered, silent, offset = host.clock(), False, look.size
+        ended = look.status is not None or not look.running
+        *lines, pending = (pending + look.text).split("\n")
+        if ended and pending:
+            lines, pending = [*lines, pending], ""
+        if lines:
+            ctx.log_setup("\n".join(lines))
+        lines = [line.rstrip("\r") for line in lines]
+        last = _last(lines) or last
+        for line in lines:
+            if progress is not None and progress.search(line):
+                host.say(f"{name}: {line}")
+        if ended:
+            return look.status, last
+        host.sleep(poll_s)
+
+
+def run_long(
+    ctx: Context,
+    name: str,
+    script: str,
+    *,
+    progress: str | None = None,
+    poll_s: float = 10,
+    unreachable_s: float = 600,
+) -> None:
+    """`Context.run_long`: collect, follow or start the bash text `script` on `ctx`'s board,
+    until a run of this script text ended."""
+    if not (isinstance(name, str) and PART_NAME.fullmatch(name)):
+        raise ValueError(f"{name!r} is not a long command's name (a-z, 0-9, '_' and '-')")
+    if name in (part.name for part in ctx.demo.parts):
+        raise ValueError(
+            f"{name!r} names a part of the demo, whose log is {name}.log as well: give the long "
+            "command another name"
+        )
+    if not (isinstance(script, str) and script.strip()):
+        raise ValueError(f"the long command {name}'s script is a bash text, not {script!r}")
+    try:
+        pattern = None if progress is None else re.compile(progress)
+    except (re.error, TypeError) as error:
+        raise ValueError(f"the long command {name}'s progress {progress!r} is not a regex") from (
+            error
+        )
+    for value, what in ((poll_s, "poll_s"), (unreachable_s, "unreachable_s")):
+        if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+            raise ValueError(f"the long command {name}'s {what} is a number above 0: {value!r}")
+
+    sha256 = hashlib.sha256(script.encode()).hexdigest()
+    logs, root = board_path(ctx, f"{ctx.state_dir}/logs")
+    state = hashlib.sha256(posixpath.dirname(logs).encode()).hexdigest()[:MARK_HASH]
+    long = _Long(name, f"{ctx.demo.name}:{name}:{state}", logs, root, ctx.remote.home())
+    following = (pattern, poll_s, unreachable_s)
+    while True:
+        look = _look(ctx, long, None)
+        if look.status is not None and not look.taken and look.script == sha256:
+            _collect(ctx, long, look, pattern)
+            return
+        if look.running and look.script == sha256:
+            ctx.say(f"{name} already runs on the board: following it ({long.log})")
+            ctx.log_setup(
+                f"{name}: already runs on the board, followed from byte {look.size} of {long.log}"
+            )
+            _ended(ctx, long, *_follow(ctx, long, look.size, *following))
+            return
+        if look.running:
+            # Its result is not this script's: the caller would take it for the new inputs'. It
+            # ends first (whatever its status: that belongs to the old command), then this
+            # script starts.
+            ctx.say(
+                f"an earlier {name} with another command still runs: following it, then starting "
+                "this one"
+            )
+            ctx.log_setup(f"{name}: an earlier run with another command still runs: following it")
+            earlier, _ = _follow(ctx, long, look.size, *following)
+            ended = "without an exit status" if earlier is None else f"with exit status {earlier}"
+            ctx.log_setup(f"{name}: the earlier run ended {ended}")
+            continue
+        ctx.give_app_folder_to_board()  # nfs, run as root: the board writes the app's folder
+        offset = _start(ctx, long, script, sha256)
+        if offset is None:  # another setup started it a moment ago: look again
+            continue
+        ctx.say(f"started {name} on the board, where it runs on without this host ({long.log})")
+        ctx.log_setup(f"{name}: started on the board, its log is {long.log}")
+        _ended(ctx, long, *_follow(ctx, long, offset, *following))
+        return

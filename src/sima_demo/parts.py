@@ -49,9 +49,12 @@ __all__ = [
     "check_env",
     "check_image",
     "check_mounts",
+    "detached_command",
+    "environ_search_command",
     "kill_targets",
     "library_env",
     "marked_search_command",
+    "parse_environ_search",
     "parse_part_pids",
     "part_fingerprint",
     "part_log",
@@ -78,8 +81,10 @@ MARKS = ("DEMO_INSTANCE", "DEMO_PART", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPAT
 # What the library gives every part of a run (`library_env`): the setup and the addresses.
 LIBRARY_ENV = ("DEMO_SETUP", "DEMO_HOST_ADDRESS")
 LIBRARY_ENV_PREFIXES = ("DEMO_BOARD_", "DEMO_HOST_")  # DEMO_BOARD_<ROLE>_ADDRESS and kin
+# The mark of a long board command (`Context.run_long`): `DEMO_LONG=<demo>:<name>`.
+LONG_MARK = "DEMO_LONG"
 # What the demo's env and a part's cannot set.
-RESERVED_ENV = (*MARKS, *LIBRARY_ENV)
+RESERVED_ENV = (*MARKS, *LIBRARY_ENV, LONG_MARK)
 SIGNAL = re.compile(r"[A-Z][A-Z0-9]*")
 HOST_PART_STATE = "host"  # in the checkout's .demo: what the host's parts write, their logs
 POLL_S = 1  # how often stop_part looks whether the part is gone
@@ -527,32 +532,43 @@ def start_command(
     with `started` (the up's start) and the board; a Command runs in its state folder, its log
     lines carrying the epoch second they were written at.
 
-    `setsid -f` forks the part off; an `&` job would not do: a non-interactive shell starts it
-    with SIGINT and SIGQUIT ignored, which no exec undoes, so INT could not stop the part."""
+    The part starts with `detached_command`."""
     if isinstance(part.run, Container):
         raise ValueError(f"the part {part.name} is a container, which Docker starts")
     q = shlex.quote
     variables = part_variables(ctx, part, instance, env)
     state = variables["DEMO_STATE_DIR"]
     assignments = [f"{name}={q(value)}" for name, value in variables.items()]
-    log = q(part_log(ctx, part))
+    log = part_log(ctx, part)
     start = [f"mkdir -p -- {q(state + '/logs')} || exit 1"]
     if isinstance(part.run, PythonApp):
         board = ctx.for_role(part.where)
         header = f"--- {started}: ./demo.py up on {describe(board.board)}"
         start += [
             f"cd {q(board.board_dir + '/board')} || exit 1",
-            f"printf '\\n%s\\n' {q(header)} >> {log}",
+            f"printf '\\n%s\\n' {q(header)} >> {q(log)}",
         ]
         assignments.append(f'PYTHONPATH={q(board.base_dir)}"${{PYTHONPATH:+:$PYTHONPATH}}"')
         text = f"exec {shell_python(board.python)} -u -m {part.run.module}"
     else:
         start.append(f"cd {q(state)} || exit 1")
         text = f"bash -c {q(rendered_shell(ctx, part))} 2>&1 | {STAMP_LINES}"
-    start.append(
-        f"env {' '.join(assignments)} setsid -f nohup bash -c {q(text)} >> {log} 2>&1 < /dev/null"
-    )
+    start.append(detached_command(assignments, text, log))
     return "; ".join(start)
+
+
+def detached_command(assignments: Sequence[str], text: str, log: str) -> str:
+    """The shell text that runs the bash text `text` detached, in a session of its own, with the
+    variables `assignments` (shell words `NAME=value`, quoted already) in its environment, which
+    its children inherit; its output and errors are appended to `log`, its standard input is
+    /dev/null. It returns once the process runs.
+
+    `setsid -f` forks it off; an `&` job would not do: a non-interactive shell starts it with
+    SIGINT and SIGQUIT ignored, which no exec undoes, so INT could not stop it."""
+    return (
+        f"env {' '.join(assignments)} setsid -f nohup bash -c {shlex.quote(text)} "
+        f">> {shlex.quote(log)} 2>&1 < /dev/null"
+    )
 
 
 def _serves_page(ctx: Context, part: Part) -> bool:
@@ -597,16 +613,38 @@ def part_fingerprint(ctx: Context, part: Part, env: Mapping[str, str], pushed: s
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-# The search of a part's processes: each process's file and either variable, one a line.
-_FOUND = re.compile(r"/proc/(\d+)/environ:(DEMO_INSTANCE|DEMO_PART)=(.*)")
+# What `environ_search_command` prints: a process's environment file and one entry of it.
+_FOUND = re.compile(r"/proc/(\d+)/environ:([A-Z_]+)=(.*)")
+
+
+def environ_search_command(*entries: str, pids: str = "[0-9]*") -> str:
+    """The shell text that prints each environment entry of every process that is, whole, one of
+    `entries` (grep's basic regexes, `NAME=value`), as `/proc/<pid>/environ:<entry>`, one a
+    line (what `parse_environ_search` reads). `pids` is the shell text of the processes in
+    `/proc/<pids>/environ`: every process by default, or one (`"$pid"`, a number)."""
+    patterns = " ".join(f"-e {shlex.quote(entry)}" for entry in entries)
+    return f"grep -Hzx {patterns} /proc/{pids}/environ 2>/dev/null | tr '\\0' '\\n'"
+
+
+def parse_environ_search(found: str, names: Sequence[str], what: str) -> list[tuple[int, str, str]]:
+    """The (pid, name, value) of each line of `environ_search_command`'s output `found`, whose
+    names must be among `names`; else StateError naming `what` (the search)."""
+    entries = []
+    for line in found.splitlines():
+        if not ((match := _FOUND.fullmatch(line)) and match[2] in names):
+            raise StateError(
+                f"{what} answered with something else than process environments: "
+                f"{found.strip()[:200]!r}"
+            )
+        entries.append((int(match[1]), match[2], match[3]))
+    return entries
 
 
 def marked_search_command(instance: str) -> str:
     """The shell text that lists the environment marks of every process `up` marked with
     `instance` (what `parse_part_pids` reads)."""
-    return (
-        f"grep -Hzx -e DEMO_INSTANCE={check_instance(instance)} -e 'DEMO_PART=[a-z0-9_-]*' "
-        "/proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n'"
+    return environ_search_command(
+        f"DEMO_INSTANCE={check_instance(instance)}", "DEMO_PART=[a-z0-9_-]*"
     )
 
 
@@ -618,17 +656,12 @@ def parse_part_pids(found: str, part: str) -> list[int]:
         raise ValueError(f"{part!r} is not a part name")
     marked: set[int] = set()
     parts: dict[int, set[str]] = {}
-    for line in found.splitlines():
-        if not (match := _FOUND.fullmatch(line)):
-            raise StateError(
-                f"the search for the {part} part's processes answered with something else than "
-                f"process environments: {found.strip()[:200]!r}"
-            )
-        pid = int(match[1])
-        if match[2] == "DEMO_INSTANCE":
+    what = f"the search for the {part} part's processes"
+    for pid, name, value in parse_environ_search(found, ("DEMO_INSTANCE", "DEMO_PART"), what):
+        if name == "DEMO_INSTANCE":
             marked.add(pid)
         else:
-            parts.setdefault(pid, set()).add(match[3])
+            parts.setdefault(pid, set()).add(value)
     return sorted(
         pid
         for pid in marked

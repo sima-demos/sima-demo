@@ -487,6 +487,17 @@ folder, or in one of its `board_folders`), each verified, with a sidecar `<name>
 size). A board with internet downloads what is missing itself (with curl); for a board marked
 `offline` the host downloads it into `.demo/board-downloads` (kept for the next board) and copies
 it over, which needs GNU tar on the host (Linux hosts only, as the library's deletes already do).
+`ctx.run_long(name, script, progress=None, poll_s=10, unreachable_s=600)` runs a bash text on the
+board that takes hours (a build) so that it survives a dropped ssh connection and Ctrl-C: it runs
+detached, its output in `<state_dir>/logs/<name>.log` (copied to `setup.log` as it arrives), and
+setup follows it, printing the log lines that match `progress` (a regex), and fails with its last
+log line when it exits with another status than 0. The script text identifies the run: run setup
+again while it runs, and setup follows it instead of starting it a second time (a run of another
+text is followed to its end, then this one starts); when it ended while no setup followed it, the
+next setup takes its result instead of running it again. So a step whose inputs can change
+without the text changing puts a stamp of its inputs into the text. Two setups at once start it
+once (the board needs `flock`). A board that does not answer for longer than `unreachable_s`
+seconds fails the step, the command running on.
 
 Ready-made steps, in `sima_demo.steps`:
 

@@ -29,7 +29,14 @@ from sima_demo import (
 )
 from sima_demo.boards import Board
 from sima_demo.context import Layout
-from sima_demo.parts import kill_targets, part_pids, start_command, stop_part
+from sima_demo.parts import (
+    environ_search_command,
+    kill_targets,
+    parse_environ_search,
+    part_pids,
+    start_command,
+    stop_part,
+)
 from sima_demo.remote import BoardUnreachable, Completed, Remote
 from sima_demo.state import StateError
 from sima_demo.steps import StepFailed
@@ -355,6 +362,24 @@ def test_start_refuses_an_env_name_it_cannot_give(tmp_path, name):
 def environs(*entries: tuple[int, str]) -> str:
     """What the board answers the search of a part's processes: one `file:variable` a line."""
     return "".join(f"/proc/{pid}/environ:{variable}\n" for pid, variable in entries)
+
+
+def test_the_environ_search_finds_whole_entries_of_the_processes_it_is_given(tmp_path):
+    marked = subprocess.Popen(
+        ["sleep", "30"], env={"PATH": os.environ["PATH"], "DEMO_X": f"a.b-{tmp_path.name}"}
+    )
+    try:
+        entry = f"DEMO_X=a\\.b-{tmp_path.name}"  # a basic regex: the dot is escaped
+        search = environ_search_command(entry, pids='"$pid"')
+        one = LocalShell().run(f"pid={marked.pid}; {search}")
+        every = LocalShell().run(environ_search_command(entry)).stdout
+        found = parse_environ_search(one.stdout, ("DEMO_X",), "the search")
+        assert found == [(marked.pid, "DEMO_X", f"a.b-{tmp_path.name}")]
+        assert parse_environ_search(every, ("DEMO_X",), "the search") == found
+        assert LocalShell().run(environ_search_command("DEMO_X=a\\.b")).stdout == ""  # whole
+    finally:
+        marked.kill()
+        marked.wait()
 
 
 def test_part_pids_needs_instance_and_part():

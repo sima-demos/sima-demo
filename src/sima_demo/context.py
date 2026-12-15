@@ -722,6 +722,52 @@ class Context:
 
         return fetch_to_board(self, files, folder)
 
+    def run_long(
+        self,
+        name: str,
+        script: str,
+        *,
+        progress: str | None = None,
+        poll_s: float = 10,
+        unreachable_s: float = 600,
+    ) -> None:
+        """Run the bash text `script` on this role's board for as long as it takes (a build of
+        hours), so that it survives a dropped ssh connection and a Ctrl-C, and wait until a run
+        of this script text ended.
+
+        The script text identifies the run: a run of the same text counts as this one, so a
+        caller whose inputs can change without the text changing must put a stamp of its inputs
+        into the text (a comment will do), or it gets the result of a run of the old inputs.
+        Depending on what it finds on the board, it:
+
+        - collects the result of a run of this text that ended while no setup followed it (the
+          ssh connection dropped): the end of its log goes to setup.log, its last line matching
+          `progress` is printed; it does not run it again;
+        - follows a run of this text that still runs (setup run again, or another setup at the
+          same time), from the log's end;
+        - follows a run of another text that still runs to its end, whatever its status, and
+          then starts this one;
+        - else starts it: detached (`setsid nohup bash -c`), in the state folder, under a
+          wrapper with `DEMO_LONG=<demo>:<name>:<hash of the state folder>` in its environment.
+          The check whether a run runs and the start happen together under a lock on the board
+          (`<state_dir>/logs/<name>.lock`, held only for that moment), so two setups at once
+          start it once. A run runs while its wrapper does; processes it left behind do not
+          count.
+
+        Its output goes to `<state_dir>/logs/<name>.log`; beside it are its script text's hash,
+        its wrapper's pid and, once it ended, its exit status. Every `poll_s` seconds one ssh
+        call looks at it: the log's new lines go to setup.log, and those matching `progress` (a
+        regex) are printed. A status other than 0 raises StepFailed with the log's last line,
+        as do a run gone without a status and a start that failed. A result is taken once: the
+        next call starts the script again. A board that does not answer for longer than
+        `unreachable_s` raises StepFailed saying that the command still runs there and that
+        `./demo.py setup` follows it again; Ctrl-C says so too and raises KeyboardInterrupt.
+        `name` is a-z, 0-9, `_` and `-`, and not one of the demo's parts (whose logs are
+        there too). The board needs `flock`."""
+        from sima_demo.long_commands import run_long  # it needs parts, which needs this module
+
+        run_long(self, name, script, progress=progress, poll_s=poll_s, unreachable_s=unreachable_s)
+
     @cached_property
     def _transfer(self) -> Transfer:
         return choose_transfer(self.remote, self.host.runner, self.log_setup)
