@@ -479,7 +479,14 @@ the host's address as the board reaches it (`ctx.host_address`, see
 (`ctx.page_url`), `ctx.run_logged(argv)` for host tools (output goes to `setup.log`), the
 guarded deletes `ctx.delete_host(path)` and `ctx.delete_board(path)`, and
 `ctx.give_to_board(path, ...)` for files the app reads from the checkout (see
-[Running as root in the SDK container](#running-as-root-in-the-sdk-container)).
+[Running as root in the SDK container](#running-as-root-in-the-sdk-container)), and
+`ctx.fetch_to_board(files, folder="downloads")` for files pinned by their sha256
+(`steps.downloads.Pinned(url, sha256, size=None, name=None)`, or `read_pins(path)` for lines
+`url sha256 [size]`): it returns their paths on the board, in `folder` (relative to the demo's board
+folder, or in one of its `board_folders`), each verified, with a sidecar `<name>.sha256` (its sum and
+size). A board with internet downloads what is missing itself (with curl); for a board marked
+`offline` the host downloads it into `.demo/board-downloads` (kept for the next board) and copies
+it over, which needs GNU tar on the host (Linux hosts only, as the library's deletes already do).
 
 Ready-made steps, in `sima_demo.steps`:
 

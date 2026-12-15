@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from sima_demo.demo import Demo
     from sima_demo.parts import Shell
     from sima_demo.setups import Setup
+    from sima_demo.steps.downloads import Pinned
 
 HOST_STATE = ".demo"  # in the checkout: the lock, the up record, logs, downloads and tools
 # In the checkout's .demo: the app's own folder in nfs mode (DEMO_STATE_DIR, with its logs), the
@@ -704,6 +705,22 @@ class Context:
         home = self.remote.home()
         root = choose_delete_root(path, self.board_roots, home=home)
         self.remote.run(board_delete_command(path, root, home=home))
+
+    def fetch_to_board(self, files: Sequence[Pinned], folder: str = "downloads") -> dict[str, str]:
+        """Have the pinned `files` (`sima_demo.steps.downloads.Pinned`) in `folder` on this
+        role's board, each verified; returns each file's name with its path on the board.
+
+        `folder` is relative to the demo's board folder (not one of its own folders, and not
+        with a checkout the board sees over nfs), or absolute, strictly inside one of
+        `board_roots`; it is made below its root, which must exist. A file counts as there when
+        it has a sidecar `<name>.sha256` holding its pinned sum and its size; any other is
+        replaced: a board with internet downloads it, for an offline board the host downloads
+        it into `.demo/board-downloads` (kept for the next board) and sends it. A file with
+        another sum or size, or a download or copy that broke off, fails the fetch with
+        StepFailed in one line that names it and says what to do."""
+        from sima_demo.steps.downloads import fetch_to_board  # downloads needs this module
+
+        return fetch_to_board(self, files, folder)
 
     @cached_property
     def _transfer(self) -> Transfer:

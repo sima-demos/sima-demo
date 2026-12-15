@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from sima_demo.steps import Problem, StepFailed
-from sima_demo.steps._files import SHA256, checkout_file, sha256_of
+from sima_demo.steps._files import SHA256, checkout_file, public_download, sha256_of
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -42,11 +42,6 @@ def _repo(value: str, what: str) -> str:
     if not isinstance(value, str) or not REPO.fullmatch(value):
         raise ValueError(f"{value!r} is not a {what} (owner/name)")
     return value
-
-
-def _public_download(ctx: Context, url: str, out: Path) -> None:
-    """Download `url` to `out` with curl, following redirects; no credentials."""
-    ctx.run_logged(["curl", "-fsSL", "--max-time", "1800", "-o", str(out), url])
 
 
 @contextmanager
@@ -296,7 +291,7 @@ class _Release:
     def _download(self, name: str, out: Path) -> None:
         if self.header is None:
             url = f"https://github.com/{self.repo}/releases/download/{self.tag}/{name}"
-            _public_download(self.ctx, url, out)
+            public_download(self.ctx, url, out)
             return
         url = self.assets().get(name)
         if url is None:
@@ -361,7 +356,7 @@ class _HuggingFace:
     def download(self, name: str, out: Path) -> None:
         url = f"https://huggingface.co/{self.repo}/resolve/{self.revision}/{name}"
         try:
-            _public_download(self.ctx, url, out)
+            public_download(self.ctx, url, out)
         except StepFailed as error:
             raise StepFailed(f"{name} from {self.repo} at {self.revision[:12]}: {error}") from None
 

@@ -594,7 +594,10 @@ def test_a_demo_folder_under_a_symlink_gets_nothing_made_outside(tmp_path: Path)
     fake = FakeBoard(home=str(home))
     step.fix(context(tmp_path, step, fake))
     status, stderr = run_folder_line(tmp_path, home, fake)
-    assert status != 0 and "is a symlink or inside one: not copying into it" in stderr
+    assert (
+        status != 0
+        and "is a symlink or inside one: not copying into it; make it a real folder" in stderr
+    )
     assert os.listdir(outside / "d") == []
 
 

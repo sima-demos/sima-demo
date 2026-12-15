@@ -8,7 +8,9 @@ on the host), the tree at it (`check_tree`: no folder on another device, no home
 another path) and the mount table (`check_mounts`: no mount point at the path or below it) and
 hands it to the remover, `shutil.rmtree`. On the board, the command from `board_delete_command`
 is run over ssh: the same path checks, then the symlink, home, mount-table and bind-mount checks
-again on the board itself, and `rm --one-file-system`. No other module deletes a path it computed.
+again on the board itself, and `rm --one-file-system`. Single files in a board folder (a download's
+`.part`, a stale sidecar) go with `board_remove_files_command`: `rm -f` of named files, once the
+folder is its own resolved path. No other module deletes a path it computed.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from __future__ import annotations
 import os
 import shlex
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 MIN_ROOT_DEPTH = 2  # a root has at least this many folders below `/`: /home/x, never /home
 # The mount table of the process that reads it, on the host and on the board.
@@ -404,6 +406,41 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
         f"*) {refuse(f'its root {root} does not resolve to a folder below /')};; esac; "
         f"else {refuse('it or a folder above it is a symlink, or $HOME is not absolute')}; fi"
     )
+
+
+def board_remove_files_command(folder: str, names: Iterable[str], root: str, *, home: str) -> str:
+    """A POSIX shell command that removes the single files `<folder>/<name>` on the board, each
+    of `names`, with `rm -f` (which removes no folder, and nothing a symlink points to), only
+    once `folder` resolves to exactly itself (no symlink in or above it); else a refusal that
+    fails. A file that is not there is no failure.
+
+    `folder` gets the string checks of `check_board_path` against `root` (strictly inside it,
+    with `home` the board user's home), and each name must be one file name: not empty, `.` or
+    `..`, without `/` or a NUL byte, not starting with `-`; at least one is given. Else
+    UnsafeDelete, before any text is made."""
+    checked = check_board_path(folder, root, home=home)
+    if isinstance(names, str):
+        raise UnsafeDelete(f"refusing to remove files in {checked!r}: no list of names ({names!r})")
+    names = list(names)  # a generator is read once, here: what is checked is what is removed
+    if not names:
+        raise UnsafeDelete(f"refusing to remove files in {checked!r}: no list of names ({names!r})")
+    for name in names:
+        if (
+            not isinstance(name, str)
+            or name in ("", ".", "..")
+            or "/" in name
+            or "\0" in name
+            or name.startswith("-")
+        ):
+            raise UnsafeDelete(
+                f"refusing to remove files in {checked!r}: {name!r} is not one file name"
+            )
+    files = " ".join(shlex.quote(f"{checked}/{name}") for name in names)
+    refused = refusal(
+        f"sima-demo: refusing to remove files in {checked} on the board: it is a symlink or "
+        "inside one"
+    )
+    return f"if {real_folder_test(checked)}; then rm -f -- {files}; else {refused}; fi"
 
 
 def paths_meet(a: str, b: str) -> bool:

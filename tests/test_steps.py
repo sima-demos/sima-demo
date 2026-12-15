@@ -657,7 +657,7 @@ def test_release_models_without_a_token_use_the_public_download(rig: Rig):
     step.fix(ctx)
     assert step.check(ctx) is None
     assert rig.calls("curl") == [
-        f"curl -fsSL --max-time 1800 -o {rig.checkout}/.demo/download/{name} "
+        f"curl -fsSL -g --max-time 1800 -o {rig.checkout}/.demo/download/{name} "
         f"https://github.com/{REPO}/releases/download/{TAG}/{name}"
         for name in PACKAGES
     ]
@@ -749,7 +749,7 @@ def test_hf_models_download_the_pinned_commit(rig: Rig):
     for name, data in PACKAGES.items():
         assert (rig.checkout / "models" / name).read_bytes() == data
     assert rig.calls("curl") == [
-        f"curl -fsSL --max-time 1800 -o {rig.checkout}/.demo/download/{name} "
+        f"curl -fsSL -g --max-time 1800 -o {rig.checkout}/.demo/download/{name} "
         f"https://huggingface.co/{HF_REPO}/resolve/{COMMIT}/{name}"
         for name in PACKAGES
     ]

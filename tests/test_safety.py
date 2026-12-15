@@ -17,6 +17,7 @@ from sima_demo.safety import (
     MOUNTINFO,
     UnsafeDelete,
     board_delete_command,
+    board_remove_files_command,
     check_board_path,
     check_delete_path,
     check_delete_root,
@@ -1214,3 +1215,76 @@ def test_check_mounts_reads_this_machines_table(host_tree):
     check_mounts(str(tree))  # nothing is mounted in tmp_path
     with pytest.raises(UnsafeDelete, match=MOUNT_INSIDE):
         check_mounts("/proc")  # a mount point itself (read only: nothing is deleted)
+
+
+# --- single files on the board ----------------------------------------------------------------
+
+BOARD_FOLDER = f"{BOARD_ROOT}/downloads"
+
+
+def test_board_remove_files_command_removes_named_files_once_the_folder_is_real():
+    command = board_remove_files_command(
+        BOARD_FOLDER, ["a.deb.sha256", "a b.part"], BOARD_ROOT, home=BOARD_HOME
+    )
+    real = f'[ "$(CDPATH= cd -P {BOARD_FOLDER} 2>/dev/null && pwd -P)" = {BOARD_FOLDER} ]'
+    assert command.startswith(f"if {real}; then ")
+    assert f"then rm -f -- {BOARD_FOLDER}/a.deb.sha256 '{BOARD_FOLDER}/a b.part'; else " in command
+    assert command.endswith(" is a symlink or inside one' >&2; false; fi")
+    assert command.count("rm ") == 1 and "rm -r" not in command
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        BOARD_ROOT,  # the root itself
+        "/home/sima/sima-demo",  # above it
+        "/home/sima/other/downloads",  # beside it
+        "sima-demo/hand-pose/downloads",  # relative
+        f"{BOARD_ROOT}/x/../downloads",
+        f"{BOARD_ROOT}/down\0loads",
+    ],
+)
+def test_board_remove_files_command_refuses_a_folder_not_strictly_inside_the_root(folder: str):
+    with pytest.raises(UnsafeDelete):
+        board_remove_files_command(folder, ["a.part"], BOARD_ROOT, home=BOARD_HOME)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [[], "a.part", [""], ["."], [".."], ["a/b"], ["../a"], ["-rf"], ["a\0b"], ["a.part", 3]],
+)
+def test_board_remove_files_command_refuses_anything_but_file_names(names):
+    with pytest.raises(UnsafeDelete):
+        board_remove_files_command(BOARD_FOLDER, names, BOARD_ROOT, home=BOARD_HOME)
+
+
+def test_board_remove_files_command_reads_names_once():
+    """A generator is read once: an empty one is refused, a full one gives all its names."""
+    with pytest.raises(UnsafeDelete):
+        board_remove_files_command(BOARD_FOLDER, iter([]), BOARD_ROOT, home=BOARD_HOME)
+    with pytest.raises(UnsafeDelete):
+        board_remove_files_command(BOARD_FOLDER, iter(["a", ".."]), BOARD_ROOT, home=BOARD_HOME)
+    names = (name for name in ["a.sha256", "a.part"])
+    command = board_remove_files_command(BOARD_FOLDER, names, BOARD_ROOT, home=BOARD_HOME)
+    assert f"rm -f -- {BOARD_FOLDER}/a.sha256 {BOARD_FOLDER}/a.part;" in command
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_board_remove_files_command_run_in_tmp_path(tmp_path: Path, linked: bool):
+    """Run with `rm` recorded, not run: a folder that is its own resolved path gets the `rm`,
+    one under a symlink a refusal and no `rm`."""
+    top = Path(os.path.realpath(tmp_path)) / "board"
+    home, folder = top / "home" / "sima", top / "home" / "sima" / "sima-demo" / "d" / "downloads"
+    folder.mkdir(parents=True)
+    given = folder
+    if linked:
+        (top / "link").symlink_to(folder.parent)
+        given = top / "link" / "downloads"
+    root = given.parent
+    command = board_remove_files_command(str(given), ["a.part"], str(root), home=str(home))
+    status, calls, stderr = run_board_command(tmp_path, command, str(home), tmp_path, deletes=0)
+    if linked:
+        assert (status, calls) == (1, [])
+        assert f"refusing to remove files in {given} on the board: it is a symlink" in stderr
+    else:
+        assert (status, calls, stderr) == (0, [f"PATH rm -f -- {folder}/a.part"], "")

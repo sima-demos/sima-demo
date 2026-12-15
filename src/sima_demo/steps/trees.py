@@ -30,6 +30,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from sima_demo.context import demo_code
+from sima_demo.remote import Completed
 from sima_demo.safety import (
     UnsafeBoardPath,
     UnsafeDelete,
@@ -98,12 +99,50 @@ def _board_path(path: str) -> str:
     return path
 
 
-def _real(folder: str) -> str:
+def real_folder(folder: str) -> str:
     """A board command: `folder` resolves to exactly itself, else a refusal that fails."""
     refused = refusal(
-        f"sima-demo: {folder} on the board is a symlink or inside one: not copying into it"
+        f"sima-demo: {folder} on the board is a symlink or inside one: not copying into it; "
+        "make it a real folder on the board"
     )
     return f"{{ {real_folder_test(folder)} || {{ {refused}; }}; }}"
+
+
+def root_missing(ctx: Context, root: str) -> str:
+    """What to do when the board root `root` does not exist: the demo's own folder is made by
+    setup, a declared one by its owner."""
+    return "run ./demo.py setup" if root == ctx.layout.root else "create it, or mount the drive"
+
+
+def root_present(root: str, missing: str) -> list[str]:
+    """Board commands: `root` exists (else a refusal saying `missing`: what to do) and resolves
+    to exactly itself. Nothing is made at or above it."""
+    absent = refusal(f"sima-demo: {root} does not exist on the board: {missing}")
+    q = shlex.quote(root)
+    return [f"{{ [ -e {q} ] || [ -L {q} ] || {{ {absent}; }}; }}", real_folder(root)]
+
+
+def folders_below(root: str, folder: str) -> list[str]:
+    """Board commands that make each folder below `root` down to `folder` (when `folder` lies
+    below it), each checked to resolve to exactly itself before anything is made in it."""
+    made, path = [], root
+    for part in PurePosixPath(folder).relative_to(root).parts:
+        path = f"{path}/{part}"
+        made += [f"{{ [ -d {shlex.quote(path)} ] || mkdir -- {shlex.quote(path)}; }}"]
+        made += [real_folder(path)]
+    return made
+
+
+def stream_to_board(
+    ctx: Context, create: Sequence[str], board: str, what: str, *, check: bool = True
+) -> Completed:
+    """Run the host's `create` (a tar that writes its stream to stdout) piped over ssh into the
+    board command `board`. A board that does not answer raises BoardUnreachable; with `check`,
+    a failure of either side raises CommandFailed naming `what`."""
+    extract = [*ctx.remote.ssh_argv, board]
+    pipeline = f"{shlex.join(create)} | {shlex.join(extract)}"
+    copied = ctx.run_logged(["bash", "-o", "pipefail", "-c", pipeline], check=False)
+    return ctx.remote.checked(copied, f"{what} to {ctx.board.ssh_target}", check=check)
 
 
 def _skip(skip: Sequence[str]) -> tuple[str, ...]:
@@ -233,14 +272,12 @@ class _BoardTree:
         ctx.delete_board(stamp.path)  # a fix stopped from here on copies again
         ctx.delete_board(new)  # what a stopped fix left
         into = {key: new if key == WHOLE else f"{new}/{key}" for key in sources}
-        missing = (
-            "run ./demo.py setup" if root == ctx.layout.root else "create it, or mount the drive"
-        )
+        missing = root_missing(ctx, root)
         ctx.remote.run(self._make_folders(root, missing, out, [new, *into.values()]))
         for subfolder, (given, path) in sources.items():
             self._stream(ctx, given, path, into[subfolder])
-        q = shlex.quote(new)
-        ctx.remote.run(f"{_real(new)} && find {q} -type d ! -perm -u+w -exec chmod u+w {{}} +")
+        writable = f"find {shlex.quote(new)} -type d ! -perm -u+w -exec chmod u+w {{}} +"
+        ctx.remote.run(f"{real_folder(new)} && {writable}")
         ctx.remote.run(swap)
         stamp.write(built)
 
@@ -252,22 +289,16 @@ class _BoardTree:
         root down to `out`'s parent, each checked to resolve to exactly itself before anything
         is made in it, and the `fresh` folders (`.new` and its subfolders), which must not
         exist yet."""
-        q = shlex.quote
-        absent = refusal(f"sima-demo: {root} does not exist on the board: {missing}")
         linked = refusal(
             f"sima-demo: {out} on the board is a symlink, which board_tree does not replace: "
             "remove it"
         )
         made = [
-            f"{{ [ -e {q(root)} ] || [ -L {q(root)} ] || {{ {absent}; }}; }}",
-            _real(root),
-            f"{{ [ ! -L {q(out)} ] || {{ {linked}; }}; }}",
+            *root_present(root, missing),
+            f"{{ [ ! -L {shlex.quote(out)} ] || {{ {linked}; }}; }}",
+            *folders_below(root, posixpath.dirname(out)),
         ]
-        folder = root
-        for part in PurePosixPath(posixpath.dirname(out)).relative_to(root).parts:
-            folder = f"{folder}/{part}"
-            made += [f"{{ [ -d {q(folder)} ] || mkdir -- {q(folder)}; }}", _real(folder)]
-        made += [f"mkdir -- {q(path)}" for path in dict.fromkeys(fresh)]
+        made += [f"mkdir -- {shlex.quote(path)}" for path in dict.fromkeys(fresh)]
         return " && ".join(made)
 
     def _stream(self, ctx: Context, given: str, source: Path, into: str) -> None:
@@ -277,10 +308,8 @@ class _BoardTree:
         create = ["tar", "-c", "-f", "-", "-C", str(source), "--no-wildcards"]
         create += [f"--exclude={name}" for name in self.skip]  # unanchored: at any depth
         create += ["--", "."]
-        extract = [*ctx.remote.ssh_argv, f"{_real(into)} && tar -x -f - -C {shlex.quote(into)}"]
-        pipeline = f"{shlex.join(create)} | {shlex.join(extract)}"
-        copied = ctx.run_logged(["bash", "-o", "pipefail", "-c", pipeline], check=False)
-        ctx.remote.checked(copied, f"the copy of {given} to {ctx.board.ssh_target}")
+        extract = f"{real_folder(into)} && tar -x -f - -C {shlex.quote(into)}"
+        stream_to_board(ctx, create, extract, f"the copy of {given}")
 
     def detail(self, ctx: Context) -> str:
         return f"{self._out(ctx)[0]} at {(self._stamp(ctx).read() or '')[:SHORT]}"

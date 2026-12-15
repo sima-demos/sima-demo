@@ -1,11 +1,16 @@
-"""Files the ready-made steps check: paths inside the checkout and sha256 hashes."""
+"""Files the ready-made steps check and fetch: paths inside the checkout, sha256 hashes and
+public downloads."""
 
 from __future__ import annotations
 
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from sima_demo.steps.stamp import hash_files, sha256_of  # noqa: F401  (their old home)
+
+if TYPE_CHECKING:
+    from sima_demo.context import Context
 
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -16,3 +21,11 @@ def checkout_file(path: str, what: str) -> str:
     if not parts or path.startswith("/") or ".." in parts or "\\" in path:
         raise ValueError(f"the {what} {path!r} is not a path inside the checkout")
     return path
+
+
+def public_download(ctx: Context, url: str, out: Path, *, max_size: int | None = None) -> None:
+    """Download `url` to `out` on the host with curl, following redirects, the URL taken as it
+    is (no globbing); no credentials. With `max_size`, curl stops at a file bigger than that
+    many bytes."""
+    limit = ["--max-filesize", str(max_size)] if max_size is not None else []
+    ctx.run_logged(["curl", "-fsSL", "-g", "--max-time", "1800", *limit, "-o", str(out), url])
