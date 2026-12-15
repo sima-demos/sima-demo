@@ -1,4 +1,4 @@
-"""What `up` leaves behind on the host (the record, the lock) and how it finds the app again.
+"""What `up` leaves behind on the host (the record, the lock) and how the page's health reads.
 
 The record is `.demo/up.json`: the setup `up` used, each role's board and where the demo lives
 there, the parts it started and the mark (`DEMO_INSTANCE`) it gave them, so `status` and `down`
@@ -26,8 +26,7 @@ from pathlib import Path
 from typing import Literal, Protocol, TextIO
 
 from sima_demo.boards import Board, BoardError, check_address, check_board
-from sima_demo.names import NAME
-from sima_demo.remote import Remote
+from sima_demo.names import NAME, PART_NAME
 from sima_demo.safety import UnsafeDelete, check_delete_root
 from sima_demo.setups import Setup
 
@@ -58,6 +57,11 @@ class StateError(Exception):
 class PageCertificateError(StateError):
     """A page that must show a certificate of its own does not, or its certificate file is not
     there: not a page that is still starting."""
+
+
+class PageCertificateMismatch(PageCertificateError):
+    """The page answers with another certificate than the demo's: another app may answer there,
+    or the page runs with another one."""
 
 
 RECORD_VERSION = 2
@@ -273,6 +277,8 @@ def _part(data: object, roles: dict[str, BoardRecord]) -> PartRecord:
     if not isinstance(data, dict):
         raise ValueError("a part is not a table")
     name, where = _text(data, "name"), _text(data, "where")
+    if not PART_NAME.fullmatch(name):
+        raise ValueError(f"{name!r} is not a part name")
     if where != HOST and where not in roles:
         raise ValueError(f"part {name} runs on {where!r}, which is neither the host nor a role")
     return PartRecord(
@@ -387,23 +393,6 @@ def checkout_lock(state_dir: Path) -> Iterator[None]:
         yield  # closing the file releases the lock
 
 
-def app_pids(remote: Remote, instance: str) -> list[int]:
-    """The ids of the board processes whose environment carries `instance` as DEMO_INSTANCE, so a
-    reused process id never counts. Raises BoardUnreachable when the board does not answer."""
-    mark = check_instance(instance)
-    found = remote.run(
-        f"grep -lzx DEMO_INSTANCE={mark} /proc/[0-9]*/environ 2>/dev/null"
-        " | cut -d/ -f3 | paste -sd ' '"
-    ).stdout
-    words = found.split()
-    if not all(word.isascii() and word.isdigit() for word in words):
-        raise StateError(
-            f"the board {remote.board.ssh_target} answered the search for the app's processes "
-            f"with something else than process ids: {found.strip()[:200]!r}"
-        )
-    return [int(word) for word in words]
-
-
 def _pinned_context(url: str, cafile: str) -> ssl.SSLContext:
     """A TLS context that trusts `cafile` and nothing else, for its host name only."""
     if urllib.parse.urlsplit(url).scheme != "https":
@@ -490,11 +479,24 @@ def urlopen_fetch(url: str, *, cafile: str | None = None) -> str:
         if failed is None:
             raise
         host = urllib.parse.urlsplit(url).netloc
-        raise PageCertificateError(
+        raise PageCertificateMismatch(
             f"the page at {host} does not show the certificate {cafile} "
-            f"({failed.verify_message or failed}): another app may answer there, or the "
-            "certificate changed since up started the demo (./demo.py down, then ./demo.py up)"
+            f"({failed.verify_message or failed}): another app may answer there, or the page "
+            "runs with another certificate"
         ) from None
+
+
+def http_status(url: str) -> int | None:
+    """The HTTP status a GET of `url` answers with (redirects to the same host followed), None
+    when nothing answers."""
+    try:
+        with _open(url, None) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code
+    except (OSError, http.client.HTTPException):
+        return None
 
 
 def health(page_url: str, instance: str, fetch: Fetch = urlopen_fetch) -> Health | Failing:

@@ -51,7 +51,7 @@ def test_host_command_runs_through_bash_with_the_marks(tmp_path):
     ctx = make_context(demo, tmp_path / "checkout")
     part = demo.parts[0]
 
-    text = start_command(ctx, part, INSTANCE, {})
+    text = start_command(ctx, part, INSTANCE, {}, started="2026-12-15T10:00:00+01:00")
     ctx.host_shell.run(text)
 
     [call] = ctx.host.runner.fake.host_commands
@@ -226,14 +226,36 @@ def test_stop_container_stops_then_removes(tmp_path):
     start_container(ctx, part, INSTANCE, "fp", {})
     docker.calls.clear()
 
+    checked = docker.containers["cats-web"].id
+
     stop_container(ctx, "web", 7.5)
 
     assert docker.calls == [
         ["inspect", "--type", "container", "cats-web"],
-        ["stop", "-t", "8", "cats-web"],
-        ["rm", "-f", "cats-web"],
+        ["stop", "-t", "8", checked],
+        ["rm", "-f", checked],
     ]
     assert container_state(ctx, "web") is None
+
+
+def test_stop_container_never_touches_a_container_made_under_the_name_after_its_check(
+    tmp_path, monkeypatch
+):
+    ctx, part, docker = container_context(tmp_path, Container("img", ["x"]))
+    start_container(ctx, part, INSTANCE, "fp", {})
+    inspect = docker._inspect
+
+    def inspect_then_another_up_replaces_it(name: str):
+        answer = inspect(name)
+        del docker.containers[name]
+        start_container(ctx, part, "another-up", "fp", {})
+        return answer
+
+    monkeypatch.setattr(docker, "_inspect", inspect_then_another_up_replaces_it)
+    stop_container(ctx, "web", 5)
+
+    [made] = docker.containers.values()
+    assert made.labels["sima-demo.instance"] == "another-up" and made.running
 
 
 def test_stop_container_of_a_missing_container_is_fine(tmp_path):

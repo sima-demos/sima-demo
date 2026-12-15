@@ -32,7 +32,7 @@ from sima_demo.remote import (
     copy_fingerprint,
 )
 from sima_demo.safety import UnsafeDelete, board_delete_command
-from sima_demo.state import PageCertificateError, load_up
+from sima_demo.state import PageCertificateError, PageCertificateMismatch, load_up
 from sima_demo.steps import ReportOnly
 from sima_demo.testing import Clock
 
@@ -82,6 +82,7 @@ class World:
     page: str = PAGE  # where the app's page answers
     fetch_options: list[dict] = field(default_factory=list)  # what each fetch got beside its URL
     certificate_fails: bool = False  # the page shows another certificate than the demo's
+    certificate_missing: bool = False  # the demo's certificate file is not there
     euid: int = 1000  # the host's user: root is 0
     given: list[tuple[str, int, int, int]] = field(default_factory=list)  # chown: path, ids, starts
     # As root (`as_root`): the owners os.lstat reports in the test's folder, which a test cannot
@@ -98,8 +99,9 @@ class World:
         self.pairing = self.home / ".devkit-sync.rc"
         self.pairing.write_text(PAIRING)
         self.environ["HOME"] = str(self.home)
-        self.fake.on("setsid nohup", respond=self._start)
-        self.fake.on("grep -lzx DEMO_INSTANCE=", respond=self._pids)
+        self.fake.on("setsid -f nohup", respond=self._start)
+        self.fake.on("grep -Hzx -e DEMO_INSTANCE=", respond=self._pids)
+        self.fake.on("cat /proc/$pid/stat", stdout=f"{PID} S 1 {PID} {PID} 0\n")  # its own group
         self.fake.on("kill -TERM", respond=self._term)
         self.fake.on("kill -KILL", respond=self._kill)
 
@@ -113,7 +115,10 @@ class World:
 
     def _pids(self, call: Call) -> Completed:
         asked = call.remote.split("DEMO_INSTANCE=", 1)[1].split()[0]
-        return Completed(0, f"{PID}\n" if self.app == asked else "", "")
+        if self.app != asked:
+            return Completed(0, "", "")
+        found = f"/proc/{PID}/environ:DEMO_INSTANCE={asked}\n/proc/{PID}/environ:DEMO_PART=app\n"
+        return Completed(0, found, "")
 
     def _term(self, call: Call) -> Completed:
         if not self.stubborn:
@@ -128,8 +133,10 @@ class World:
         self.fetch_options.append(options)
         if url != f"{self.page}/api/health":
             raise OSError("nothing answers")
+        if self.certificate_missing:
+            raise PageCertificateError(f"no certificate {options['cafile']} to check the page with")
         if self.certificate_fails:
-            raise PageCertificateError("the page does not show the certificate")
+            raise PageCertificateMismatch("the page does not show the certificate")
         calls, self.health_calls = self.health_calls, self.health_calls + 1
         state = "starting" if calls < self.health_after else self.health_state
         answers = {
@@ -201,7 +208,7 @@ class World:
         self.monkeypatch.setattr(os, "lstat", lstat)
 
     def started(self) -> list[str]:
-        return [command for command in self.fake.remote_commands if "setsid nohup" in command]
+        return [command for command in self.fake.remote_commands if "setsid -f nohup" in command]
 
     def kills(self) -> list[str]:
         return [command for command in self.fake.remote_commands if command.startswith("kill ")]
@@ -616,12 +623,14 @@ def test_up_starts_the_app_and_waits_for_its_first_results(world: World):
         "DEMO_PORT=8090 ",
         f"DEMO_STATE_DIR={state} ",
         f'PYTHONPATH={world.checkout}/.demo/board-lib"${{PYTHONPATH:+:$PYTHONPATH}}" ',
-        "setsid nohup ~/pyneat/bin/python -u -m tracker_demo ",
-        f">> {state}/logs/app.log 2>&1 < /dev/null &",
+        "setsid -f nohup bash -c 'exec ~/pyneat/bin/python -u -m tracker_demo' ",
+        f">> {state}/logs/app.log 2>&1 < /dev/null",
     ):
         assert part in started, part
     record = load_up(world.up_file)
     assert record.instance == world.app
+    header = shlex.quote(f"--- {record.started}: ./demo.py up on {TARGET}:22")
+    assert f"printf '\\n%s\\n' {header} >> {state}/logs/app.log;" in started
     board = record.boards["board"]
     assert board.board.host == BOARD_IP
     assert (board.mode, board.board_dir, board.state_dir) == ("nfs", str(world.checkout), state)
@@ -695,15 +704,15 @@ def test_an_app_that_dies_while_starting(world: World):
     assert world.run(demo, "logs").out.endswith("Traceback: no model\n")
 
 
-def test_up_gives_up_after_its_timeout(world: World):
+def test_up_gives_up_after_its_timeout_and_stops_the_app_again(world: World):
     demo, _ = make_demo(world, up_timeout_s=3)
     ready(world, demo)
     world.health_state = "starting"
     result = world.run(demo, "up")
     assert result.code == 5 and "gave no result in 3 s" in result.err
-    assert world.clock.slept == 3
-    assert world.up_file.exists()  # still starting: down stops it
-    assert world.run(demo, "down").code == 0 and world.app is None
+    assert world.clock.slept == 3 + 1  # the wait, then 1 s for TERM to end it
+    assert world.app is None and not world.up_file.exists()
+    assert world.run(demo, "down").lines == ["nothing is up"]
 
 
 def test_up_stops_waiting_on_ctrl_c_and_keeps_its_record(world: World):
@@ -718,9 +727,10 @@ def test_up_stops_waiting_on_ctrl_c_and_keeps_its_record(world: World):
     host.sleep = interrupt
     with pytest.raises(SystemExit) as exit:
         demo.main(["up"], host=host)
-    assert exit.value.code == 1
-    assert "up stopped waiting; the demo keeps starting" in host.stderr.getvalue()
+    assert exit.value.code == 130
+    assert "up stopped waiting; the demo keeps starting (app)" in host.stderr.getvalue()
     assert world.up_file.exists() and world.app is not None
+    assert world.run(demo, "down").code == 0 and world.app is None
 
 
 def test_up_on_another_board_is_refused(world: World):
@@ -739,26 +749,52 @@ def test_up_does_not_take_another_apps_answer_for_its_own(world: World):
     ready(world, demo)
     world.health_state = "other"
     result = world.run(demo, "up")
-    assert result.code == 1 and f"another app answers on {PAGE}" in result.err
-    assert world.up_file.exists()  # what up started can still be stopped
-    assert world.run(demo, "down").code == 0 and world.app is None
+    assert result.code == 5 and f"another app answers on {PAGE}" in result.err
+    assert world.app is None and not world.up_file.exists()  # up stopped its own again
 
 
-def test_down_stops_an_app_whose_start_lost_its_connection(world: World):
+def test_up_stops_an_app_whose_start_lost_its_connection(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)
     world.launch_drops = True
     result = world.run(demo, "up")
     assert result.code == 4 and "could not start the app" in result.err
-    assert world.app is not None
-    assert world.run(demo, "down").code == 0 and world.app is None
+    assert world.app is None and not world.up_file.exists()  # stopped again: the board answers
+
+
+def test_an_up_of_a_demo_that_needs_no_host_address_comes_up_without_one(world: World):
+    world.pairing.write_text(PAIRING.replace(f"export CONTAINER_HOST_IP={HOST_IP}\n", ""))
+    world.fake.on("SSH_CLIENT", stdout="fe80::1")  # an address commands cannot carry
+    demo, _ = make_demo(world, env=lambda ctx: {"DEMO_CHANNEL": ctx.settings["channel"]})
+    ready(world, demo)
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    [started] = world.started()
+    assert "DEMO_HOST_ADDRESS='' " in started
+
+
+def test_a_look_the_board_does_not_answer_while_up_waits_is_no_failure(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.health_after = 3
+    searches = []
+
+    def drops_the_first_search(call: Call) -> Completed:
+        searches.append(call)
+        return UNREACHABLE if len(searches) == 1 else world._pids(call)
+
+    world.fake.on("grep -Hzx -e DEMO_INSTANCE=", respond=drops_the_first_search)
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert result.lines[-1] == f"the demo is up: {PAGE}"
+    assert len(searches) > 1 and world.app is not None
 
 
 def test_up_keeps_its_record_while_the_recorded_board_does_not_answer(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)
     world.run(demo, "up")
-    world.fake.on("grep -lzx", respond=lambda call: UNREACHABLE)  # silent since setup's checks
+    world.fake.on("grep -Hzx", respond=lambda call: UNREACHABLE)  # silent since setup's checks
     world.clear_calls()
     result = world.run(demo, "up")
     assert result.code == 4
@@ -793,7 +829,7 @@ def test_up_starts_the_app_again_when_the_settings_changed(world: World):
     result = world.run(demo, "up", "--set", "channel=3")
     assert result.code == 0, result.out + result.err
     assert "the settings changed since up started the demo: stopping it" in result.lines
-    assert world.kills() == [f"kill -TERM {PID}"]
+    assert world.kills() == [f"kill -TERM -{PID}"]
     [started] = world.started()
     assert "DEMO_CHANNEL=3 " in started and world.app not in (None, first)
     assert load_up(world.up_file).settings == {"channel": "3"}
@@ -947,10 +983,33 @@ def test_a_page_that_does_not_show_the_demos_certificate_fails_up_and_status(wor
     ready(world, demo)
     world.certificate_fails = True
     up = world.run(demo, "up")
-    assert up.code == 1 and "does not show the certificate" in up.err
-    assert load_up(world.up_file).instance == world.app  # down still finds the app
+    assert up.code == 5 and "does not show the certificate" in up.err
+    assert "stop what answers there, then ./demo.py up" in up.err
+    assert world.app is None and not world.up_file.exists()  # up stopped its own again
+    world.certificate_fails = False
+    assert world.run(demo, "up").code == 0
+    world.certificate_fails = True
     status = world.run(demo, "status")
     assert status.code == 1 and "does not show the certificate" in status.err
+    assert "./demo.py down, then ./demo.py up" in status.err
+
+
+def test_a_missing_certificate_file_fails_up_and_status_without_the_mismatchs_advice(
+    world: World,
+):
+    world.page = f"https://{BOARD_IP}:8090"
+    demo, _ = make_demo(world, page_cert="tls/cert.pem")
+    ready(world, demo)
+    world.certificate_missing = True
+    up = world.run(demo, "up")
+    assert up.code == 5 and "no certificate " in up.err
+    assert "stop what answers there" not in up.err
+    world.certificate_missing = False
+    assert world.run(demo, "up").code == 0
+    world.certificate_missing = True
+    status = world.run(demo, "status")
+    assert status.code == 1 and "no certificate " in status.err
+    assert "./demo.py down, then ./demo.py up" not in status.err
 
 
 @pytest.mark.parametrize("cert", ["../cert.pem", "/etc/ssl/cert.pem", "", "a/../../b"])
@@ -969,7 +1028,7 @@ def test_down_stops_what_up_started(world: World):
     result = world.run(demo, "down")
     assert result.code == 0 and result.lines == ["down"]
     assert world.app is None and not world.up_file.exists()
-    assert world.kills() == [f"kill -TERM {PID}"]
+    assert world.kills() == [f"kill -TERM -{PID}"]
     again = world.run(demo, "down")
     assert again.code == 0 and again.lines == ["nothing is up"]
 
@@ -982,7 +1041,7 @@ def test_down_kills_an_app_that_ignores_term(world: World):
     world.clock.slept = 0
     result = world.run(demo, "down")
     assert result.code == 0 and "the app did not stop in 30 s: killing it" in result.lines
-    assert world.kills() == [f"kill -TERM {PID}", f"kill -KILL {PID}"]
+    assert world.kills() == [f"kill -TERM -{PID}", f"kill -KILL -{PID}"]
     assert world.clock.slept == 31  # 30 s for TERM, 1 s after KILL
 
 
@@ -1306,11 +1365,11 @@ def test_copy_mode_copies_the_checkout_before_it_starts_the_app(world: World):
     assert result.code == 0, result.out + result.err
     texts = [call.text for call in world.fake.calls]
     rsync = next(i for i, text in enumerate(texts) if text.startswith("rsync -a"))
-    start = next(i for i, text in enumerate(texts) if "setsid nohup" in text)
+    start = next(i for i, text in enumerate(texts) if "setsid -f nohup" in text)
     assert rsync < start
     assert f"{world.checkout}/ {TARGET}:{BOARD_FOLDER}/checkout.partial/" in texts[rsync]
     started = texts[start]
-    assert started.startswith(f"cd {BOARD_FOLDER}/checkout/board || exit 1;")
+    assert f"; cd {BOARD_FOLDER}/checkout/board || exit 1;" in started
     assert f"DEMO_STATE_DIR={BOARD_FOLDER}/state " in started
     assert f'PYTHONPATH={BOARD_FOLDER}/lib"${{PYTHONPATH:+:$PYTHONPATH}}" ' in started
     assert f">> {BOARD_FOLDER}/state/logs/app.log 2>&1" in started
@@ -1369,9 +1428,9 @@ def test_copy_mode_stops_the_app_before_it_copies_a_changed_checkout(world: Worl
     result = world.run(demo, "up")
     assert result.code == 0, result.out + result.err
     texts = [call.text for call in world.fake.calls]
-    term = next(i for i, text in enumerate(texts) if text == f"kill -TERM {PID}")
+    term = next(i for i, text in enumerate(texts) if text == f"kill -TERM -{PID}")
     rsync = next(i for i, text in enumerate(texts) if text.startswith("rsync -a"))
-    start = next(i for i, text in enumerate(texts) if "setsid nohup" in text)
+    start = next(i for i, text in enumerate(texts) if "setsid -f nohup" in text)
     assert term < rsync < start
     assert world.app not in (None, first)
 
@@ -1505,7 +1564,7 @@ def test_copy_mode_copies_the_board_side_base_after_the_checkout(world: World):
     assert world.run(demo, "up").code == 0
     texts = [call.text for call in world.fake.calls]
     copies = [i for i, text in enumerate(texts) if text.startswith("rsync -a")]
-    start = next(i for i, text in enumerate(texts) if "setsid nohup" in text)
+    start = next(i for i, text in enumerate(texts) if "setsid -f nohup" in text)
     assert len(copies) == 2 and copies[1] < start
     assert f"{world.checkout}/ {TARGET}:{BOARD_FOLDER}/checkout.partial/" in texts[copies[0]]
     assert (
@@ -1557,12 +1616,12 @@ def test_a_python_of_the_context_is_evaluated_per_board_for_the_app(world: World
     ready(world, demo)
     world.fake.on("/proc/self/mounts", returncode=0)
     assert world.run(demo, "up").code == 0
-    assert "setsid nohup /media/nvme/venv/bin/python -u -m tracker_demo " in world.started()[0]
+    assert "exec /media/nvme/venv/bin/python -u -m tracker_demo'" in world.started()[0]
     assert world.run(demo, "down").code == 0
     world.fake.on("/proc/self/mounts", returncode=1)
     world.fake.home = "/home/demo-user"
     assert world.run(demo, "up").code == 0
-    assert "setsid nohup /home/demo-user/venv/bin/python -u -m tracker_demo " in world.started()[-1]
+    assert "exec /home/demo-user/venv/bin/python -u -m tracker_demo'" in world.started()[-1]
 
 
 @pytest.mark.parametrize("python", ["venv/bin/python", "/opt/x; rm -r y", "~/../x/python", 3])
@@ -2116,8 +2175,8 @@ def test_up_that_times_out_exits_5(world: World):
     result = world.run(demo, "up")
     assert result.code == 5
     assert result.err.endswith(
-        "demo.py: the demo gave no result in 3 s: ./demo.py logs app, ./demo.py status, "
-        "./demo.py down\n"
+        "demo.py: the demo gave no result in 3 s (waiting for the first results): ./demo.py "
+        "logs app\n"
     )
 
 

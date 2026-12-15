@@ -10,11 +10,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
-from fakes import FakeBoard
 
 from sima_demo.boards import Board
 from sima_demo.context import Layout
-from sima_demo.remote import BoardUnreachable, Remote
 from sima_demo.setups import Setup
 from sima_demo.state import (
     BoardRecord,
@@ -23,7 +21,6 @@ from sima_demo.state import (
     PartRecord,
     StateError,
     UpRecord,
-    app_pids,
     checkout_lock,
     health,
     load_up,
@@ -381,37 +378,6 @@ def test_lock_is_released_when_the_block_fails(tmp_path: Path):
         pass
 
 
-def make_remote(board: FakeBoard) -> Remote:
-    return Remote(BOARD, board)
-
-
-def test_app_pids_greps_the_marked_environments():
-    fake = FakeBoard()
-    fake.on("grep -lzx", stdout="4242 17\n")
-    assert app_pids(make_remote(fake), "abc-123") == [4242, 17]
-    command = fake.remote_commands[-1]
-    assert "-lzx DEMO_INSTANCE=abc-123 /proc/[0-9]*/environ" in command
-
-
-def test_no_output_from_the_search_means_no_processes():
-    fake = FakeBoard()  # grep found no environment with this mark
-    assert app_pids(make_remote(fake), "abc-123") == []
-
-
-def test_app_pids_refuses_an_instance_that_could_inject_a_command():
-    fake = FakeBoard()
-    for bad in ("", "a b", "x; reboot", "a$(id)", "a\nb", "a_b"):
-        with pytest.raises(StateError):
-            app_pids(make_remote(fake), bad)
-    assert fake.remote_commands == []
-
-
-def test_app_pids_raises_when_the_board_does_not_answer():
-    fake = FakeBoard(unreachable=True)
-    with pytest.raises(BoardUnreachable):
-        app_pids(make_remote(fake), "abc-123")
-
-
 def fetching(body: str | BaseException):
     urls = []
 
@@ -469,14 +435,6 @@ def test_failed_write_leaves_the_old_record(tmp_path: Path, monkeypatch):
         save_up(path, record(instance="new-one"))
     monkeypatch.undo()
     assert load_up(path) == record()
-
-
-@pytest.mark.parametrize("output", ["12 abc\n", "Permission denied\n", "-5", "1.5"])
-def test_app_pids_refuses_output_that_is_not_process_ids(output: str):
-    fake = FakeBoard()
-    fake.on("grep -lzx", stdout=output)
-    with pytest.raises(StateError, match="sima@board.local"):
-        app_pids(make_remote(fake), "abc-123")
 
 
 class _Page(BaseHTTPRequestHandler):

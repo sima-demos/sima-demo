@@ -206,13 +206,15 @@ class Remote:
         return self._home
 
 
-def probe_checkout(remote: Remote, checkout: Path, app: str) -> CheckoutMode:
-    """`nfs` when the board sees the checkout's board app at the same path, else `copy`."""
-    if not (app.isascii() and app.isidentifier()):
+def probe_checkout(remote: Remote, checkout: Path, app: str | None) -> CheckoutMode:
+    """`nfs` when the board sees the checkout at the same path, else `copy`: its board app
+    `app`, or the demo's `demo.py` for a demo without one."""
+    if app is not None and not (isinstance(app, str) and app.isascii() and app.isidentifier()):
         raise ValueError(f"the app {app!r} is not a Python module name")
     if not checkout.is_absolute():
         raise ValueError(f"the checkout {checkout} is not an absolute path")
-    main = shlex.quote(str(checkout / "board" / app / "__main__.py"))
+    marker = checkout / "demo.py" if app is None else checkout / "board" / app / "__main__.py"
+    main = shlex.quote(str(marker))
     return "nfs" if remote.run(f"test -f {main}", check=False).returncode == 0 else "copy"
 
 

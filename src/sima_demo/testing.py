@@ -171,17 +171,19 @@ class FakeContainer:
 
 @dataclass
 class FakeDocker:
-    """Plays `docker` on the host for `HostTools`: `run -d`, `inspect`, `stop`, `rm -f`, `logs`
-    and `info`, with the containers it was told to run. `calls` has every argv (without
-    `docker`). `missing` plays a host without docker (exit 127); `daemon_error` one whose daemon
-    does not answer; a test changes a container's `running` and `restarts` directly and gives it
-    output with `say`. Its answers and error texts are those of Docker 29."""
+    """Plays `docker` on the host for `HostTools`: `run -d`, `inspect`, `image inspect`, `stop`,
+    `rm -f`, `logs` and `info`, with the containers it was told to run and the images it has
+    (`images`, name to id; a test adds them). `calls` has every argv (without `docker`).
+    `missing` plays a host without docker (exit 127); `daemon_error` one whose daemon does not
+    answer; a test changes a container's `running` and `restarts` directly and gives it output
+    with `say`. Its answers and error texts are those of Docker 29."""
 
     missing: bool = False
     daemon_error: str | None = None
     calls: list[list[str]] = field(default_factory=list)
     envs: list[Mapping[str, str] | None] = field(default_factory=list)  # each call's client env
     containers: dict[str, FakeContainer] = field(default_factory=dict)
+    images: dict[str, str] = field(default_factory=dict)
     _ids: itertools.count = field(default_factory=itertools.count)
 
     def __call__(
@@ -206,6 +208,10 @@ class FakeDocker:
                 return self._run(name, rest, env or {})
             case ["inspect", "--type", "container", name]:
                 return self._inspect(name)
+            case ["image", "inspect", "--format", "{{.Id}}", image]:
+                if image not in self.images:
+                    return Completed(1, "", f"Error response from daemon: No such image: {image}\n")
+                return Completed(0, self.images[image] + "\n", "")
             case ["stop", "-t", seconds, name] if seconds.isdigit():
                 return self._stop(name)
             case ["rm", "-f", name]:
@@ -231,26 +237,47 @@ class FakeDocker:
                 labels[key] = label
         names = [value for flag, value in zip(rest, rest[1:], strict=False) if flag == "-e"]
         forwarded = {key: env[key] for key in names if key in env}  # as the docker CLI does
+        image = self._image(rest)
         self.containers[name] = FakeContainer(
             name,
             f"{next(self._ids):064x}",
             labels,
             ["run", "-d", "--name", name, *rest],
             env=forwarded,
+            **({"image": self.images[image]} if image in self.images else {}),
         )
         return Completed(0, self.containers[name].id + "\n", "")
 
-    def _stop(self, name: str) -> Completed:
-        if name not in self.containers:
-            return Completed(1, "", f"{NO_SUCH_CONTAINER}{name}\n")
-        self.containers[name].running = False
-        return Completed(0, name + "\n", "")
+    @staticmethod
+    def _image(rest: list[str]) -> str | None:
+        """The image of `docker run`'s arguments after its name: the first that is neither an
+        option nor an option's value (every option it is given takes one)."""
+        arguments = iter(rest)
+        for argument in arguments:
+            if not argument.startswith("-"):
+                return argument
+            next(arguments, None)
+        return None
 
-    def _remove(self, name: str) -> Completed:
-        if name not in self.containers:  # `rm -f` says so, and succeeds
-            return Completed(0, "", f"{NO_SUCH_CONTAINER}{name}\n")
+    def _named(self, name_or_id: str) -> str | None:
+        """The name of the container `name_or_id` names, as Docker finds it by name or id."""
+        if name_or_id in self.containers:
+            return name_or_id
+        return next((c.name for c in self.containers.values() if c.id == name_or_id), None)
+
+    def _stop(self, name_or_id: str) -> Completed:
+        name = self._named(name_or_id)
+        if name is None:
+            return Completed(1, "", f"{NO_SUCH_CONTAINER}{name_or_id}\n")
+        self.containers[name].running = False
+        return Completed(0, name_or_id + "\n", "")
+
+    def _remove(self, name_or_id: str) -> Completed:
+        name = self._named(name_or_id)
+        if name is None:  # `rm -f` says so, and succeeds
+            return Completed(0, "", f"{NO_SUCH_CONTAINER}{name_or_id}\n")
         del self.containers[name]
-        return Completed(0, name + "\n", "")
+        return Completed(0, name_or_id + "\n", "")
 
     def say(self, name: str, line: str, *, stream: str = "out", stamp: str | None = None) -> None:
         """The container `name` wrote `line` to `stream` (`out` or `err`); `stamp` is the

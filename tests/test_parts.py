@@ -30,11 +30,13 @@ from sima_demo import (
 from sima_demo.boards import Board
 from sima_demo.context import Layout
 from sima_demo.parts import kill_targets, part_pids, start_command, stop_part
-from sima_demo.remote import Completed, Remote
+from sima_demo.remote import BoardUnreachable, Completed, Remote
 from sima_demo.state import StateError
+from sima_demo.steps import StepFailed
 from sima_demo.testing import BOARD_ADDRESS, Clock, FakeBoard, make_context
 
 INSTANCE = "1700000000-42-7"
+STARTED = "2026-12-15T10:00:00+01:00"  # the up's start, as its record has it
 WAIT_FOR_LOG_S = 10
 _RUNS = itertools.count()
 
@@ -248,7 +250,7 @@ def test_command_start_quotes_env_with_shell_text(tmp_path):
     )
 
     instance = local_instance()
-    text = start_command(ctx, part, instance, {"MOTTO": ctx.settings["motto"]})
+    text = start_command(ctx, part, instance, {"MOTTO": ctx.settings["motto"]}, started=STARTED)
 
     assert f"MOTTO={shlex.quote(value)}" in text
     assert text.count("touch x") == 1  # only inside the quoted value
@@ -266,7 +268,7 @@ def test_command_log_lines_carry_the_epoch(tmp_path):
     part = Part("web", "board", Command("echo one; printf two >&2"))
     before, instance = int(time.time()), local_instance()
 
-    run_detached(start_command(ctx, part, instance, {}), tmp_path)
+    run_detached(start_command(ctx, part, instance, {}, started=STARTED), tmp_path)
 
     lines = wait_for(tmp_path / "board" / "state" / "logs" / "web.log", 2)
     wait_gone(instance, "web")
@@ -281,7 +283,7 @@ def test_a_part_starts_with_sigint_not_ignored(tmp_path):
     part = Part("web", "board", Command("grep SigIgn /proc/self/status"))
     instance = local_instance()
 
-    run_detached(start_command(ctx, part, instance, {}), tmp_path)
+    run_detached(start_command(ctx, part, instance, {}, started=STARTED), tmp_path)
 
     [line] = wait_for(tmp_path / "board" / "state" / "logs" / "web.log", 1)
     wait_gone(instance, "web")
@@ -295,7 +297,7 @@ def test_command_start_marks_the_part_and_runs_it_detached_in_the_state_folder(t
     ctx = copy_context(demo, tmp_path)
     state = str(tmp_path / "board" / "state")
 
-    text = start_command(ctx, demo.parts[0], INSTANCE, {"CATS": "3"})
+    text = start_command(ctx, demo.parts[0], INSTANCE, {"CATS": "3"}, started=STARTED)
 
     assert text.startswith(f"mkdir -p -- {state}/logs || exit 1; cd {state} || exit 1; ")
     assert (
@@ -310,7 +312,7 @@ def test_python_app_start_is_todays_app(tmp_path):
     ctx = copy_context(demo, tmp_path)
     state, board = tmp_path / "board" / "state", tmp_path / "board"
 
-    text = start_command(ctx, demo.parts[0], INSTANCE, {"CATS": "3"})
+    text = start_command(ctx, demo.parts[0], INSTANCE, {"CATS": "3"}, started=STARTED)
 
     assert f"cd {board}/checkout/board || exit 1; " in text
     assert text.endswith(
@@ -327,17 +329,24 @@ def test_a_host_command_logs_in_the_checkouts_host_folder(tmp_path):
     ctx = copy_context(demo, tmp_path)
     folder = tmp_path / "checkout" / ".demo" / "host"
 
-    text = start_command(ctx, demo.parts[0], INSTANCE, {})
+    text = start_command(ctx, demo.parts[0], INSTANCE, {}, started=STARTED)
 
     assert f"cd {folder} || exit 1; " in text
     assert f">> {folder}/logs/bag.log 2>&1" in text
+
+
+def test_a_shell_function_that_gives_no_text_is_a_step_failure_naming_the_part(tmp_path):
+    ctx = copy_context(Demo("cats", parts=[web_part()], steps=[]), tmp_path)
+    part = Part("web", "board", Command(lambda ctx: ["serve"]))
+    with pytest.raises(StepFailed, match="part web's shell gave a list, not a bash text"):
+        start_command(ctx, part, INSTANCE, {}, started=STARTED)
 
 
 @pytest.mark.parametrize("name", ["DEMO_PART", "PYTHONPATH", "A B", "X=Y"])
 def test_start_refuses_an_env_name_it_cannot_give(tmp_path, name):
     ctx = copy_context(Demo("cats", parts=[web_part()], steps=[]), tmp_path)
     with pytest.raises(ValueError, match="cannot set"):
-        start_command(ctx, web_part(), INSTANCE, {name: "1"})
+        start_command(ctx, web_part(), INSTANCE, {name: "1"}, started=STARTED)
 
 
 # --- finding --------------------------------------------------------------------------------------
@@ -380,6 +389,23 @@ def test_part_pids_of_a_v1_app_by_instance_alone():
     )
     assert part_pids(board_shell(fake), INSTANCE, "app") == [101, 102]
     assert part_pids(board_shell(fake), INSTANCE, "bag") == [103]
+
+
+def test_no_output_from_the_search_means_no_processes():
+    assert part_pids(board_shell(FakeBoard()), INSTANCE, "app") == []
+
+
+def test_part_pids_refuses_an_instance_that_could_inject_a_command():
+    fake = FakeBoard()
+    for bad in ("", "a b", "x; reboot", "a$(id)", "a\nb", "a_b"):
+        with pytest.raises(StateError):
+            part_pids(board_shell(fake), bad, "app")
+    assert fake.remote_commands == []
+
+
+def test_part_pids_raises_when_the_board_does_not_answer():
+    with pytest.raises(BoardUnreachable):
+        part_pids(board_shell(FakeBoard(unreachable=True)), INSTANCE, "app")
 
 
 def test_part_pids_refuses_an_answer_that_is_no_process_list():

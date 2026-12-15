@@ -9,17 +9,21 @@ inherit: that, not a pid file, is how `part_pids` finds it and `stop_part` stops
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
+from sima_demo.boards import BoardError, describe
 from sima_demo.context import HOST_STATE, demo_code
+from sima_demo.names import PART_NAME
 from sima_demo.remote import Completed, shell_python
 from sima_demo.state import APP_PART, HOST, StateError, check_instance
+from sima_demo.steps import StepFailed
 from sima_demo.steps._files import checkout_file
 
 if TYPE_CHECKING:
@@ -42,19 +46,23 @@ __all__ = [
     "Shell",
     "Stop",
     "check_command",
+    "check_env",
     "check_image",
     "check_mounts",
     "kill_targets",
+    "library_env",
     "marked_search_command",
     "parse_part_pids",
+    "part_fingerprint",
     "part_log",
     "part_pids",
     "part_state_dir",
+    "part_variables",
+    "rendered_shell",
     "start_command",
     "stop_part",
 ]
 
-PART_NAME = re.compile(r"[a-z0-9_-]+")
 # What Docker takes as a network, an ipc mode, a user and an image, narrower than Docker's own:
 # no space, comma, colon (where the syntax has none) or leading '-', which Docker would read as
 # an option.
@@ -65,8 +73,13 @@ DOCKER_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]*")
 HOST_USER = "host"  # Container.user: run as the host user's uid:gid
 LOGS_KEYWORD = "setup"  # `logs setup` shows the setup log, so no part has this name
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-# What start_command sets itself; the demo's env and a part's cannot.
-RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_PART", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")
+# What `part_variables` gives every start itself: its mark, where it writes, the page's port.
+MARKS = ("DEMO_INSTANCE", "DEMO_PART", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")
+# What the library gives every part of a run (`library_env`): the setup and the addresses.
+LIBRARY_ENV = ("DEMO_SETUP", "DEMO_HOST_ADDRESS")
+LIBRARY_ENV_PREFIXES = ("DEMO_BOARD_", "DEMO_HOST_")  # DEMO_BOARD_<ROLE>_ADDRESS and kin
+# What the demo's env and a part's cannot set.
+RESERVED_ENV = (*MARKS, *LIBRARY_ENV)
 SIGNAL = re.compile(r"[A-Z][A-Z0-9]*")
 HOST_PART_STATE = "host"  # in the checkout's .demo: what the host's parts write, their logs
 POLL_S = 1  # how often stop_part looks whether the part is gone
@@ -429,51 +442,113 @@ def part_log(ctx: Context, part: Part) -> str:
     return f"{part_state_dir(ctx, part)}/logs/{part.name}.log"
 
 
-def start_command(ctx: Context, part: Part, instance: str, env: Mapping[str, str]) -> str:
+def check_env(
+    env: Mapping[str, str],
+    owner: str,
+    *,
+    reserved: Sequence[str] = RESERVED_ENV,
+    prefixes: tuple[str, ...] = LIBRARY_ENV_PREFIXES,
+) -> dict[str, str]:
+    """`env` as text to text, when each name is a variable name that is not `reserved` and
+    starts with none of `prefixes` (by default what the library gives: the demo's env and a
+    part's cannot set them); else ValueError naming `owner` ("the demo's env") and the name,
+    never a value."""
+    checked = {}
+    for name, value in env.items():
+        if (
+            not (isinstance(name, str) and ENV_NAME.fullmatch(name))
+            or name in reserved
+            or name.startswith(prefixes)
+        ):
+            raise ValueError(f"{owner} cannot set {name!r}")
+        checked[name] = str(value)
+    return checked
+
+
+def library_env(ctx: Context) -> dict[str, str]:
+    """What the library gives every part beyond the demo's env, from `ctx` (the part's role's
+    context; a host part's is the demo's first role's): the setup's name (empty without one),
+    this host's address as that board reaches it and each role's board address for data
+    (`DEMO_BOARD_<ROLE>_ADDRESS`). The host's address may ask the board; one it cannot tell is
+    empty here, since few parts need it (`ctx.host_address` itself raises for a step or `env`
+    that does)."""
+    try:
+        host_address = ctx.host_address
+    except BoardError:
+        host_address = ""
+    return {
+        "DEMO_SETUP": "" if ctx.setup is None else ctx.setup.name,
+        "DEMO_HOST_ADDRESS": host_address,
+        **{
+            f"DEMO_BOARD_{role.upper()}_ADDRESS": board.data_address
+            for role, board in ctx.boards.items()
+        },
+    }
+
+
+def part_variables(
+    ctx: Context, part: Part, instance: str, env: Mapping[str, str]
+) -> dict[str, str]:
+    """Every variable a start of `part` gets: its mark (`instance`) and name, `env` (the demo's,
+    the part's own and `library_env`), the page's port on the page's part and its state folder.
+    A name in `env` that the start sets itself raises ValueError."""
+    env = check_env(env, f"the part {part.name}'s env", reserved=MARKS, prefixes=())
+    return {
+        "DEMO_INSTANCE": check_instance(instance),
+        "DEMO_PART": part.name,
+        **env,
+        **({"DEMO_PORT": str(ctx.demo.page.port)} if _serves_page(ctx, part) else {}),
+        "DEMO_STATE_DIR": part_state_dir(ctx, part),
+    }
+
+
+def rendered_shell(ctx: Context, part: Part) -> str:
+    """The bash text of the Command part `part`, its function called with `ctx` when it is one."""
+    if not isinstance(part.run, Command):
+        raise ValueError(f"the part {part.name} is no Command")
+    shell = part.run.shell
+    if callable(shell):
+        with demo_code(f"part {part.name}'s shell"):
+            shell = shell(ctx)
+        if not isinstance(shell, str):
+            raise StepFailed(
+                f"the demo's part {part.name}'s shell gave a {type(shell).__name__}, not a bash "
+                "text"
+            )
+    return shell
+
+
+def start_command(
+    ctx: Context, part: Part, instance: str, env: Mapping[str, str], *, started: str
+) -> str:
     """The shell text (for the board's login shell, or the host's) that starts `part` detached
-    in a session of its own, marked with `instance` and its name, with `env` (the demo's and the
-    part's own variables) besides the library's. A PythonApp runs in the checkout's `board`
-    folder, a Command in its state folder; a Command's log lines carry the epoch second they were
-    written at.
+    in a session of its own, with `part_variables` (`env` is the demo's, the part's own and the
+    library's). A PythonApp runs in the checkout's `board` folder, its log getting a header line
+    with `started` (the up's start) and the board; a Command runs in its state folder, its log
+    lines carrying the epoch second they were written at.
 
     `setsid -f` forks the part off; an `&` job would not do: a non-interactive shell starts it
     with SIGINT and SIGQUIT ignored, which no exec undoes, so INT could not stop the part."""
     if isinstance(part.run, Container):
         raise ValueError(f"the part {part.name} is a container, which Docker starts")
     q = shlex.quote
-    for name in env:
-        if not (isinstance(name, str) and ENV_NAME.fullmatch(name)) or name in RESERVED_ENV:
-            raise ValueError(f"the part {part.name}'s env cannot set {name!r}")
-    state = part_state_dir(ctx, part)
-    variables = {
-        "DEMO_INSTANCE": check_instance(instance),
-        "DEMO_PART": part.name,
-        **env,
-        **({"DEMO_PORT": str(ctx.demo.page.port)} if _serves_page(ctx, part) else {}),
-        "DEMO_STATE_DIR": state,
-    }
-    assignments = [f"{name}={q(str(value))}" for name, value in variables.items()]
+    variables = part_variables(ctx, part, instance, env)
+    state = variables["DEMO_STATE_DIR"]
+    assignments = [f"{name}={q(value)}" for name, value in variables.items()]
     log = q(part_log(ctx, part))
     start = [f"mkdir -p -- {q(state + '/logs')} || exit 1"]
     if isinstance(part.run, PythonApp):
         board = ctx.for_role(part.where)
-        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        header = f"--- {started}: ./demo.py up on {describe(board.board)}"
         start += [
             f"cd {q(board.board_dir + '/board')} || exit 1",
-            f"printf '\\n%s\\n' {q(f'--- {now}: ./demo.py up on {board.board.ssh_target}')} "
-            f">> {log}",
+            f"printf '\\n%s\\n' {q(header)} >> {log}",
         ]
         assignments.append(f'PYTHONPATH={q(board.base_dir)}"${{PYTHONPATH:+:$PYTHONPATH}}"')
         text = f"exec {shell_python(board.python)} -u -m {part.run.module}"
     else:
         start.append(f"cd {q(state)} || exit 1")
-        shell = part.run.shell
-        if callable(shell):
-            with demo_code(f"part {part.name}'s shell"):
-                shell = shell(ctx)
-            if not isinstance(shell, str):
-                raise ValueError(f"the part {part.name}'s shell gave {shell!r}, not a bash text")
-        text = f"bash -c {q(shell)} 2>&1 | {STAMP_LINES}"
+        text = f"bash -c {q(rendered_shell(ctx, part))} 2>&1 | {STAMP_LINES}"
     start.append(
         f"env {' '.join(assignments)} setsid -f nohup bash -c {q(text)} >> {log} 2>&1 < /dev/null"
     )
@@ -482,6 +557,44 @@ def start_command(ctx: Context, part: Part, instance: str, env: Mapping[str, str
 
 def _serves_page(ctx: Context, part: Part) -> bool:
     return ctx.demo.page is not None and ctx.demo.page.part == part.name
+
+
+def part_fingerprint(ctx: Context, part: Part, env: Mapping[str, str], pushed: str | None) -> str:
+    """What `up` compares to keep `part` running: a sha256 of where it runs, what it runs as
+    rendered for `ctx` (the part's role's context; a host part's is the first role's), `env`
+    (the demo's, the part's own and `library_env`), the settings, `pushed` (the copied
+    checkout's fingerprint on its board, None when nothing was copied) and, for a container,
+    the id of the image it runs (a tag can move)."""
+    run = part.run
+    if isinstance(run, PythonApp):
+        what = {"module": run.module, "python": ctx.for_role(part.where).python}
+    elif isinstance(run, Command):
+        what = {"shell": rendered_shell(ctx, part)}
+    else:
+        from sima_demo.host_parts import image_id, rendered_container  # it imports this module
+
+        image, command, mounts = rendered_container(ctx, part)
+        what = {
+            "image": image,
+            "image_id": image_id(ctx, part, image),
+            "command": list(command),
+            "mounts": [list(mount) for mount in mounts],
+            "network": run.network,
+            "ipc": run.ipc,
+            "user": run.user,
+        }
+    text = json.dumps(
+        {
+            "kind": type(run).__name__,
+            "where": part.where,
+            **what,
+            "env": dict(env),
+            "settings": dict(ctx.settings),
+            "pushed": pushed,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 # The search of a part's processes: each process's file and either variable, one a line.
@@ -574,13 +687,20 @@ def stop_part(
     *,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
+    escalating: Callable[[str, float], None] | None = None,
 ) -> list[int]:
     """Stop `part`'s processes: each signal of `part.stop` to their process groups, then up to
-    its wait for them to end, then KILL. Returns the processes left (none when it stopped)."""
+    its wait for them to end, then KILL. Returns the processes left (none when it stopped).
+    `escalating(signal, waited_s)` is told before each signal after the first, while processes
+    are left."""
     pids = part_pids(shell, instance, part.name)
-    for signal, wait in [*part.stop.signals, ("KILL", KILL_WAIT_S)]:
+    waited = 0.0
+    for index, (signal, wait) in enumerate([*part.stop.signals, ("KILL", KILL_WAIT_S)]):
         if not pids:
             return []
+        if index and escalating is not None:
+            escalating(signal, waited)
+        waited += wait
         _signal(shell, signal, pids)
         deadline = clock() + wait
         while True:

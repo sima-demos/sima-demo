@@ -10,9 +10,11 @@ import pytest
 from sima_demo import Demo, StepFailed
 from sima_demo.boards import Board
 from sima_demo.demo import DockerUnavailable
+from sima_demo.remote import Completed
 from sima_demo.safety import UnsafeDelete
 from sima_demo.testing import (
     BOARD_ADDRESS,
+    Call,
     CheckoutRemover,
     FakeBoard,
     make_context,
@@ -114,8 +116,14 @@ def test_the_test_remover_refuses_a_path_through_a_symlink_out_of_the_checkout(t
 
 
 def test_up_and_down_of_an_app_that_never_answers_end_after_their_timeouts(tmp_path):
+    def app_runs(call: Call) -> Completed:  # whatever up marked it with, and ignores TERM
+        mark = call.text.split("DEMO_INSTANCE=")[1].split()[0]
+        found = f"/proc/4242/environ:DEMO_INSTANCE={mark}\n/proc/4242/environ:DEMO_PART=app\n"
+        return Completed(0, found, "")
+
     fake = FakeBoard()
-    fake.on("grep -lzx DEMO_INSTANCE=", stdout="4242\n")  # the app runs and ignores TERM
+    fake.on("SSH_CLIENT", stdout="192.0.2.2")  # where the board sees this host's ssh come from
+    fake.on("grep -Hzx -e DEMO_INSTANCE=", respond=app_runs)
     ctx = make(tmp_path, fake)
     board = ["--board", f"sima@{BOARD_ADDRESS}"]
 

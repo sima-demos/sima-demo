@@ -1,24 +1,22 @@
 """A demo and its verbs: setup, up, down, status and logs, as today's demo.sh has them.
 
-A demo's `demo.py` builds one `Demo` (its name, board app, roles, steps and settings) and calls
-`demo.main()`. `up` records the setup, each role's board, the checkout's layout there and the mark
-(`DEMO_INSTANCE`) it gives the app in `.demo/up.json` before it starts anything, so `down`,
-`status` and `logs` act on what `up` used, never on what the boards look like now. The app runs
-on the demo's first role; a demo of `parts` (sima_demo.parts) says where each part runs.
+A demo's `demo.py` builds one `Demo` (its name, board app or parts, roles, steps and settings)
+and calls `demo.main()`. `up` records the setup, each role's board, the checkout's layout there,
+the mark (`DEMO_INSTANCE`) it gives the parts and each part before it starts it in
+`.demo/up.json`, so `down`, `status` and `logs` act on what `up` used, never on what the boards
+look like now. The app of `Demo(name, app)` is one part on the demo's first role; a demo of
+`parts` (sima_demo.parts) says where each part runs. sima_demo.lifecycle has what a verb does
+with one part.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 import secrets
-import shlex
-import stat
 import sys
 import time
-from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
@@ -28,6 +26,7 @@ from sima_demo.boards import (
     Board,
     BoardError,
     boards_files,
+    describe,
     resolve_board,
 )
 from sima_demo.cli import (
@@ -51,16 +50,36 @@ from sima_demo.context import (
     refuse_a_given_demo_folder,
 )
 from sima_demo.errors import DockerUnavailable, Failed, NotUp, Unreachable
+from sima_demo.host_parts import (
+    container_name,
+    container_state,
+    docker_available,
+    refuse_foreign,
+)
+from sima_demo.lifecycle import (
+    DOWN_UNREACHABLE,
+    Placed,
+    Watch,
+    called,
+    not_stopped,
+    tail,
+    wait_ready,
+    with_restarts,
+)
 from sima_demo.names import NAME
 from sima_demo.parts import (
-    ENV_NAME,
-    RESERVED_ENV,
+    HOST_PART_STATE,
+    LOGS_KEYWORD,
+    Command,
     Container,
     Page,
     PageHealth,
     Part,
     PythonApp,
     Stop,
+    check_env,
+    library_env,
+    part_fingerprint,
 )
 from sima_demo.remote import (
     COPY_EXCLUDES,
@@ -70,7 +89,6 @@ from sima_demo.remote import (
     CommandFailed,
     check_python,
     copy_fingerprint,
-    shell_python,
 )
 from sima_demo.safety import UnsafeDelete
 from sima_demo.settings import (
@@ -86,11 +104,10 @@ from sima_demo.state import (
     HOST,
     V1_VERSION,
     BoardRecord,
-    Failing,
+    PageCertificateMismatch,
     PartRecord,
     StateError,
     UpRecord,
-    app_pids,
     checkout_lock,
     forget_up,
     load_up,
@@ -109,13 +126,14 @@ from sima_demo.steps import (
 DEFAULT_PYTHON = "~/pyneat/bin/python"
 # What `Demo(name, app)` gives its app part and page when the demo does not say.
 APP_DEFAULTS = {"page_port": 8090, "page_cert": None, "up_timeout_s": 120, "stop_timeout_s": 30}
-PROGRESS_EVERY_S = 15
-APP_LOG_TAIL = 20  # lines of the app's log shown when it ends while starting
 DEFAULT_LOG_LINES = 50
-APP_LOG = "logs/app.log"  # in the app's state folder
-DOWN_UNREACHABLE = "DOWN (the board does not answer)"
 # What preparing the board side in up (the .demo's owner, the base) can fail with.
 PREPARE_ERRORS = (BoardError, BoardUnreachable, CommandFailed, OSError, StepFailed, UnsafeDelete)
+# What starting a part or waiting for it can fail with: up stops what it started, then fails.
+UP_ERRORS = (Failed, StateError, BoardError, BoardUnreachable, CommandFailed, OSError, StepFailed)
+# What a record says of a part the demo no longer declares: never started, only stopped.
+GONE_IMAGE = "gone"
+GONE_COMMAND = ":"
 
 
 class _NotChecked(Problem):
@@ -128,11 +146,6 @@ def _failure(error: Exception) -> type[Failed]:
     return Unreachable if isinstance(error, BoardUnreachable) else Failed
 
 
-def describe(board: Board) -> str:
-    target = f"{board.ssh_target}:{board.port}"
-    return f"{board.name} ({target})" if board.name else target
-
-
 def describe_boards(boards: Mapping[str, Board]) -> str:
     """The boards of a demo's roles: one role's as `describe` has it, several with their role."""
     if len(boards) == 1:
@@ -141,20 +154,17 @@ def describe_boards(boards: Mapping[str, Board]) -> str:
     return ", ".join(f"{role} {describe(board)}" for role, board in boards.items())
 
 
+DOWN_AGAIN = "run ./demo.py down again"
+
+
+def _silent(boards: Iterable[Board], then: str) -> str:
+    """What to say of boards that do not answer while the demo may run there, and what to do."""
+    named = ", ".join(describe(board) for board in boards)
+    return f"the board does not answer at {named}: the demo may still run there; {then}"
+
+
 def _with_setup(name: str | None) -> str:
     return "without a setup" if name is None else f"with the setup {name}"
-
-
-def app_fingerprint(pushed: str | None, settings: Mapping[str, str]) -> str:
-    """The app part's fingerprint: what an `up` compares to keep the app running (the copied
-    checkout's fingerprint, the settings)."""
-    text = json.dumps({"pushed": pushed, "settings": dict(settings)}, sort_keys=True)
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def app_board(record: UpRecord) -> BoardRecord:
-    """The board record of the role the app runs on."""
-    return record.boards[record.part(APP_PART).where]
 
 
 def same_board(one: Board, other: Board) -> bool:
@@ -497,15 +507,17 @@ class _Session:
         )
 
     def _recorded(self, record: UpRecord) -> Context:
-        """The context up used for the app: its role's board, every role's layout, the setup and
-        the settings, as recorded (a later --set or setups.toml changes none)."""
+        """The context up used: the demo's first role's (the record's first role when the demo
+        has other roles now), every role's board and layout, the setup and the settings, as
+        recorded (a later --set or setups.toml changes none)."""
         settings = {**self.demo.settings, **record.settings}
+        first = self.demo.roles[0]
         return Context(
             self.demo,
             self.host,
             {role: board.board for role, board in record.boards.items()},
             settings,
-            role=record.part(APP_PART).where,
+            role=first if first in record.boards else next(iter(record.boards)),
             setup=record.setup,
             layouts={
                 role: Layout.of_record(board, boards=len(record.boards))
@@ -610,32 +622,9 @@ class _Session:
             ctx = self._context(resolved, self._settings_over(record))
             if self._run_setup(ctx, fix=True):
                 raise self._incomplete("fix what is listed above, then run ./demo.py up again")
-            self._python(ctx)  # a demo's mistake fails before anything changes
-            own_env = None
-            if record is not None:
-                recorded = self._recorded(record)
-                try:
-                    pids = app_pids(recorded.remote, record.instance)
-                except BoardUnreachable:
-                    raise Unreachable(
-                        f"the board does not answer at {describe(recorded.board)}: the demo may "
-                        "still run there; ./demo.py status, or ./demo.py down when it answers"
-                    ) from None
-                if pids:
-                    why = self._why_restart(record, ctx.settings)
-                    if why is None:
-                        self._wait_ready(recorded, record)
-                        return 0
-                    own_env = self._own_env(ctx)  # a demo's mistake keeps the running app
-                    self.host.say(why)
-                    self._stop(recorded, record, pids)
-                else:
-                    self.host.say(
-                        "the demo up started before is gone (./demo.py logs app): starting it again"
-                    )
-                self._forget()
-            record = self._start(ctx, self._own_env(ctx) if own_env is None else own_env)
-            self._wait_ready(ctx, record)
+            plan = self._plan(ctx, record)  # a demo's mistake fails before anything changes
+            self._stop_changed(ctx, plan)
+            self._bring_up(ctx, plan)
         return 0
 
     def _refuse_another(self, record: UpRecord, resolved: Resolved) -> None:
@@ -653,42 +642,223 @@ class _Session:
         if recorded != setup:
             raise Failed(f"the demo is up {_with_setup(recorded)}: ./demo.py down first")
 
-    def _why_restart(self, record: UpRecord, settings: Mapping[str, str]) -> str | None:
-        """Why the app `record` started cannot be kept running (what up says before it stops
-        it), None when it can: an older sima-demo started it (its record has no fingerprint of
-        the app), the checkout up copied changed since, or the settings (`settings`, what this
-        up runs with) did."""
-        if not record.part(APP_PART).fingerprint:
+    def _plan(self, ctx: Context, record: UpRecord | None) -> _Plan:
+        """What this up does, decided before anything changes: each part's env and
+        fingerprint, which recorded parts run, and how many parts, from the first, keep running
+        (those whose recorded fingerprint is unchanged and that run, while every one before them
+        keeps running too)."""
+        apps = [part for part in self.demo.parts if isinstance(part.run, PythonApp)]
+        for role in dict.fromkeys(part.where for part in apps):
+            self._python(ctx.for_role(role))
+        recorded = [] if record is None else record.parts
+        if any(isinstance(part.run, Container) for part in self.demo.parts) or any(
+            part.container for part in recorded
+        ):
+            docker_available(ctx)
+        for part in self.demo.parts:
+            if isinstance(part.run, Container):
+                try:  # another program's container under the part's name: nothing starts
+                    refuse_foreign(ctx, part.name, container_state(ctx, part.name))
+                except StepFailed as error:
+                    raise Failed(str(error)) from error
+        running = {}
+        for part in recorded:
+            running[part.name] = self._runs(self._placed(ctx, part, record.instance))
+        roles = dict.fromkeys(part.where for part in self.demo.parts if part.where != HOST)
+        copied = [role for role in roles if ctx.for_role(role).mode == "copy"]
+        checkout = copy_fingerprint(self.host.checkout, COPY_EXCLUDES) if copied else None
+        pushed = {role: checkout if role in copied else None for role in roles}
+        envs, fingerprints = {}, {}
+        for part in self.demo.parts:
+            where = self._context_of(ctx, part)
+            envs[part.name] = self._env(where, part)
+            try:
+                fingerprints[part.name] = part_fingerprint(
+                    where, part, envs[part.name], pushed.get(part.where)
+                )
+            except StepFailed as error:
+                raise Failed(str(error)) from error
+        by_name = {part.name: part for part in recorded}
+        kept = 0
+        for part in self.demo.parts:
+            found = by_name.get(part.name)
+            if not (
+                found is not None
+                and found.where == part.where
+                and running[part.name]
+                and found.fingerprint == fingerprints[part.name]
+            ):
+                break
+            kept += 1
+        return _Plan(record, dict(ctx.settings), envs, fingerprints, pushed, running, kept)
+
+    def _runs(self, placed: Placed) -> bool:
+        try:
+            return placed.running()
+        except BoardUnreachable:
+            raise Unreachable(
+                _silent([placed.ctx.board], "./demo.py status, or ./demo.py down when it answers")
+            ) from None
+        except StepFailed as error:
+            raise Failed(str(error)) from error
+
+    def _env(self, ctx: Context, part: Part) -> dict[str, str]:
+        """The variables `part` gets beyond its mark: the demo's `env`, the part's own and the
+        library's, each name checked."""
+        try:
+            with demo_code("env"):
+                own = dict(self.demo.env(ctx).items())
+            env = check_env(own, "the demo's env")
+            if isinstance(part.run, Command | Container) and part.run.env is not None:
+                with demo_code(f"part {part.name}'s env"):
+                    own = dict(part.run.env(ctx).items())
+                env.update(check_env(own, f"the part {part.name}'s env"))
+        except (StepFailed, ValueError) as error:
+            raise Failed(str(error)) from error
+        return {**env, **library_env(ctx)}
+
+    def _why(self, plan: _Plan, index: int) -> str | None:
+        """Why the part `index` (the first that does not keep running) and those after it start
+        again, as up says it before it stops them; None for a part up never started."""
+        part = self.demo.parts[index]
+        record = plan.record
+        found = next((p for p in record.parts if p.name == part.name), None) if record else None
+        if found is None:
+            return None
+        the = self._the(part.name)
+        if not plan.running[part.name]:
+            return (
+                f"{the} up started before is gone (./demo.py logs {part.name}): starting it again"
+            )
+        if not found.fingerprint:
             return "the demo was started by an older sima-demo: starting it again"
-        board = app_board(record)
-        checkout = board.mode == "copy" and board.pushed != copy_fingerprint(
-            self.host.checkout, COPY_EXCLUDES
+        board = record.boards.get(part.where)
+        checkout = (
+            board is not None
+            and board.mode == "copy"
+            and board.pushed != plan.pushed.get(part.where)
         )
-        changed = record.settings != dict(settings)
+        changed = record.settings != dict(plan.settings)
+        rest = "the demo" if index == 0 else f"the parts from {part.name} on"
         if checkout and changed:
             return (
                 "the checkout and the settings changed since up copied and started the demo: "
                 "stopping it to copy it again"
             )
         if checkout:
-            return "the checkout changed since up copied it: stopping the demo to copy it"
+            return f"the checkout changed since up copied it: stopping {rest} to copy it"
         if changed:
             return "the settings changed since up started the demo: stopping it"
-        return None
+        return f"{the} changed since up started it: stopping {rest}"
 
-    def _start(self, ctx: Context, own_env: Mapping[str, str]) -> UpRecord:
-        """Copy (copy mode), give the board user the app's folder (nfs, as root), place the
-        base, record and start the app with `own_env` (the demo's env, evaluated by the caller
-        before anything changes). The record has every role's board and where the demo lives
-        there, which is asked before anything changes."""
-        others = {
-            role: self._board_record(ctx.for_role(role), None, None)
-            for role in ctx.boards
-            if role != ctx.role
-        }
-        pushed = transport = None
+    def _the(self, name: str) -> str:
+        """How up's messages name the part `name`: a demo of one part is the demo."""
+        return "the demo" if len(self.demo.parts) == 1 else f"the part {name}"
+
+    def _stop_changed(self, ctx: Context, plan: _Plan) -> None:
+        """Stop the recorded parts that do not keep running, the last first; fails, keeping the
+        record, unless each stopped."""
+        if plan.record is None:
+            return
+        if plan.kept < len(self.demo.parts) and (why := self._why(plan, plan.kept)):
+            self.host.say(why)
+        kept = {part.name for part in self.demo.parts[: plan.kept]}
+        for recorded in reversed(plan.record.parts):
+            if recorded.name in kept or not plan.running[recorded.name]:
+                continue
+            placed = self._placed(ctx, recorded, plan.record.instance)
+            try:
+                left = placed.stop()
+            except BoardUnreachable:
+                raise Unreachable(_silent([placed.ctx.board], DOWN_AGAIN)) from None
+            except StepFailed as error:
+                raise Failed(str(error)) from error
+            if left:
+                raise Failed(not_stopped(placed, left))
+
+    def _bring_up(self, ctx: Context, plan: _Plan) -> None:
+        """Keep the parts that keep running, start the others in order, each only once the one
+        before is ready. The record has each part before it starts; when one fails, the parts
+        this up started are stopped again, the last first."""
+        record = plan.record
+        kept = self.demo.parts[: plan.kept]
+        if kept:
+            instance, started = record.instance, record.started
+            by_name = {part.name: part for part in record.parts}
+            kept_records = [by_name[part.name] for part in kept]
+        else:
+            if record is not None:
+                self._forget()
+            instance = f"{int(time.time())}-{os.getpid()}-{secrets.randbelow(1 << 16)}"
+            started = datetime.now().astimezone().isoformat(timespec="seconds")
+            kept_records = []
+        current = UpRecord(
+            instance=instance,
+            setup=ctx.setup,
+            boards=self._boards(ctx, plan),
+            parts=kept_records,
+            started=started,
+            settings=dict(ctx.settings),
+        )
+        if kept:
+            save_up(self.up_file, current)  # the setup as resolved now, also when all run on
+        begun: list[Placed] = []
+        try:
+            for part in self.demo.parts:
+                placed = self._placed(ctx, part, instance)
+                if part in kept:
+                    wait_ready(placed)
+                    continue
+                container = container_name(self.demo.name, part.name)
+                recorded = PartRecord(
+                    part.name,
+                    part.where,
+                    plan.fingerprints[part.name],
+                    container if placed.is_container else None,
+                )
+                try:
+                    adding = replace(current, parts=[*current.parts, recorded])
+                    save_up(self.up_file, adding)  # before it starts: down finds what did
+                    current = adding
+                    begun.append(placed)
+                    self._start(placed, plan, started)
+                    wait_ready(placed)
+                except UP_ERRORS as error:
+                    self._roll_back(current, begun, error)
+        except KeyboardInterrupt:
+            names = ", ".join(part.name for part in current.parts)
+            self.host.warn("")
+            self.host.warn(
+                f"up stopped waiting; the demo keeps starting ({names}): ./demo.py status, or "
+                "./demo.py down"
+            )
+            raise
+        page = ctx.page_url
+        self.host.say(f"the demo is up: {page}" if page else "the demo is up")
+
+    def _boards(self, ctx: Context, plan: _Plan) -> dict[str, BoardRecord]:
+        """Every role's board record of this up. A role with a part to start and none that keeps
+        running gets the checkout copied (copy mode), the app's folder given to its user (nfs,
+        as root) and the base placed; one with a part that keeps running keeps its record; any
+        other is recorded as it is."""
+        kept = {part.where for part in self.demo.parts[: plan.kept]}
+        starting = {part.where for part in self.demo.parts[plan.kept :]} - kept
+        boards = {}
+        for role in ctx.boards:
+            if role in kept:
+                boards[role] = plan.record.boards[role]
+            elif role not in starting:
+                boards[role] = self._board_record(ctx.for_role(role), None, None)
+        for role in ctx.boards:
+            if role in starting:
+                boards[role] = self._prepare(ctx.for_role(role), plan.pushed[role])
+        return {role: boards[role] for role in ctx.boards}
+
+    def _prepare(self, ctx: Context, pushed: str | None) -> BoardRecord:
+        """Copy the checkout (copy mode), give the board user the app's folder (nfs, as root)
+        and place the base on the role's board; its record."""
+        transport = None
         if ctx.mode == "copy":
-            pushed = copy_fingerprint(self.host.checkout, COPY_EXCLUDES)
             try:
                 transport = ctx.push()
             except BoardUnreachable as error:
@@ -707,28 +877,52 @@ class _Session:
             raise _failure(error)(
                 f"could not place the board-side base in {ctx.base_dir}: {error}"
             ) from error
-        own = self._board_record(ctx, transport, pushed)
-        record = UpRecord(
-            instance=f"{int(time.time())}-{os.getpid()}-{secrets.randbelow(1 << 16)}",
-            setup=ctx.setup,
-            boards={role: own if role == ctx.role else others[role] for role in ctx.boards},
-            parts=[PartRecord(APP_PART, ctx.role, app_fingerprint(pushed, ctx.settings))],
-            started=datetime.now().astimezone().isoformat(timespec="seconds"),
-            settings=dict(ctx.settings),
-        )
-        save_up(self.up_file, record)  # before anything starts: down finds what did
-        try:
-            ctx.remote.run(self._start_command(ctx, record, own_env))
-        except (BoardUnreachable, CommandFailed) as error:
-            raise _failure(error)(
-                f"could not start the app on the board ({error}): ./demo.py down cleans up "
-                "whatever did start"
-            ) from error
-        self.host.say(f"started the app on {ctx.board.host}")
-        return record
+        return self._board_record(ctx, transport, pushed)
 
     def _board_record(self, ctx: Context, transport: str | None, pushed: str | None) -> BoardRecord:
         return BoardRecord(ctx.board, ctx.mode, ctx.board_dir, ctx.state_dir, transport, pushed)
+
+    def _start(self, placed: Placed, plan: _Plan, started: str) -> None:
+        name = placed.name
+        try:
+            placed.start(plan.envs[name], plan.fingerprints[name], started=started)
+        except (BoardUnreachable, CommandFailed, StepFailed) as error:
+            raise _failure(error)(
+                f"could not start {called(name)} on {placed.where} ({error})"
+            ) from error
+        self.host.say(f"started {called(name)} on {placed.where}")
+
+    def _roll_back(self, record: UpRecord, begun: list[Placed], error: Exception) -> NoReturn:
+        """After `error`: stop the parts this up started (`begun`), the last first; the record
+        keeps the parts that run on and those that could not be stopped. Raises NotUp, or
+        Unreachable when a board did not answer; `error` itself when nothing started."""
+        if not begun:
+            raise error
+        names = [placed.name for placed in reversed(begun)]
+        self.host.warn(f"stopping what this up started: {', '.join(names)}")
+        silent = isinstance(error, Unreachable | BoardUnreachable)
+        left = []
+        for placed in reversed(begun):
+            try:
+                if placed.stop():
+                    left.append(placed.name)
+            except BoardUnreachable:
+                silent = True
+                left.append(placed.name)
+            except StepFailed:
+                left.append(placed.name)
+        stopped = set(names) - set(left)
+        keep = [part for part in record.parts if part.name not in stopped]
+        if keep:
+            save_up(self.up_file, replace(record, parts=keep))
+        else:
+            self._forget()
+        if isinstance(error, DockerUnavailable):
+            raise error  # exit 6: Docker, not a part, is what failed
+        message = str(error)
+        if left:
+            message += f" ({', '.join(left)} may still run: ./demo.py down)"
+        raise (Unreachable if silent else NotUp)(message) from error
 
     def _python(self, ctx: Context) -> str:
         try:
@@ -736,84 +930,28 @@ class _Session:
         except StepFailed as error:
             raise Failed(str(error)) from error
 
-    def _own_env(self, ctx: Context) -> dict[str, str]:
-        """The variables the demo's `env` gives the app, when it may set them."""
-        try:
-            with demo_code("env"):
-                own = {name: str(value) for name, value in self.demo.env(ctx).items()}
-        except StepFailed as error:
-            raise Failed(str(error)) from error
-        for name in own:
-            if not (isinstance(name, str) and ENV_NAME.fullmatch(name)) or name in RESERVED_ENV:
-                raise Failed(f"the demo's env cannot set {name!r}")
-        return own
+    def _placed(self, ctx: Context, part: Part | PartRecord, instance: str) -> Placed:
+        """`part` (the demo's, or a recorded one) as the up that marked it with `instance` put
+        it, in its context."""
+        if isinstance(part, PartRecord):
+            part = self._definition(part)
+        return Placed(part, self._context_of(ctx, part), instance)
 
-    def _start_command(self, ctx: Context, record: UpRecord, own_env: Mapping[str, str]) -> str:
-        """The board command that starts the app in the background, detached from ssh."""
-        q = shlex.quote
-        env = {
-            "DEMO_INSTANCE": record.instance,
-            **own_env,
-            "DEMO_PORT": str(self.demo.page_port),
-            "DEMO_STATE_DIR": ctx.state_dir,
-        }
-        assignments = " ".join(f"{name}={q(value)}" for name, value in env.items())
-        python_path = f'PYTHONPATH={q(ctx.base_dir)}"${{PYTHONPATH:+:$PYTHONPATH}}"'
-        logs = f"{ctx.state_dir}/logs"
-        log = q(f"{ctx.state_dir}/{APP_LOG}")
-        header = q(f"--- {record.started}: ./demo.py up on {describe(ctx.board)}")
-        return (
-            f"cd {q(ctx.board_dir + '/board')} || exit 1; "
-            f"mkdir -p -- {q(logs)} || exit 1; "
-            f"printf '\\n%s\\n' {header} >> {log}; "
-            f"env {assignments} {python_path} "
-            f"setsid nohup {shell_python(ctx.python)} -u -m {self.demo.app} "
-            f">> {log} 2>&1 < /dev/null &"
-        )
+    def _context_of(self, ctx: Context, part: Part) -> Context:
+        """The context of `part`: its role's, or `ctx` (the demo's first role's) on this host."""
+        return ctx if part.where == HOST else ctx.for_role(part.where)
 
-    def _wait_ready(self, ctx: Context, record: UpRecord) -> None:
-        """Wait until the page says the app `up` started is ready, with a line every 15 s."""
-        started, shown = self.host.clock(), 0
-        try:
-            while True:
-                try:
-                    alive = bool(app_pids(ctx.remote, record.instance))
-                except BoardUnreachable:
-                    alive = True  # not known: the page or the timeout decides
-                if not alive:
-                    self._forget()
-                    self.host.warn("the app ended while starting; its last lines:")
-                    try:
-                        self.host.err.write(self._app_log(record, APP_LOG_TAIL))
-                    except Failed as error:
-                        self.host.warn(f"  ({error})")
-                    raise NotUp("up failed (./demo.py logs app)")
-                state = ctx.page_health(record.instance)
-                if state == "ready":
-                    self.host.say(f"the demo is up: {ctx.page_url}")
-                    return
-                if state == "other":
-                    raise Failed(
-                        f"another app answers on {ctx.page_url}, not the one up started: stop "
-                        "it, then ./demo.py down and ./demo.py up"
-                    )
-                waited = int(self.host.clock() - started)
-                if waited >= self.demo.up_timeout_s:
-                    raise NotUp(
-                        f"the demo gave no result in {self.demo.up_timeout_s} s: ./demo.py logs "
-                        "app, ./demo.py status, ./demo.py down"
-                    )
-                mark = waited // PROGRESS_EVERY_S * PROGRESS_EVERY_S
-                if mark > shown:
-                    shown = mark
-                    says = f"; the app says: {state.reason}" if isinstance(state, Failing) else ""
-                    self.host.say(f"  waiting for the first results ({mark} s){says}")
-                self.host.sleep(1)
-        except KeyboardInterrupt:
-            self.host.warn("")
-            raise Failed(
-                "up stopped waiting; the demo keeps starting: ./demo.py status, or ./demo.py down"
-            ) from None
+    def _definition(self, recorded: PartRecord) -> Part:
+        """The demo's part that `recorded` is; for one the demo no longer has (or no longer of
+        the recorded kind: a container, or processes), what the record says of it, stopped as a
+        part is by default."""
+        for part in self.demo.parts:
+            if (part.name, part.where) == (recorded.name, recorded.where) and isinstance(
+                part.run, Container
+            ) == bool(recorded.container):
+                return part
+        run = Container(GONE_IMAGE, ()) if recorded.container else Command(GONE_COMMAND)
+        return Part(recorded.name, recorded.where, run)
 
     # --- down --------------------------------------------------------------------------------
 
@@ -823,93 +961,124 @@ class _Session:
             if record is None:
                 self.host.say("nothing is up")
                 return 0
-            ctx = self._recorded(record)
-            pids = self._pids_or_fail(ctx, record.instance)
-            if pids:
-                self._stop(ctx, record, pids)
+            left, problem = self._stop_all(self._recorded(record), record)
+            if left:
+                save_up(self.up_file, replace(record, parts=left))
+                raise problem
             self._forget()
         self.host.say("down")
         return 0
 
-    def _unreachable(self, board: Board) -> Unreachable:
-        return Unreachable(
-            f"the board does not answer at {describe(board)}: the demo may still run there; run "
-            "./demo.py down again"
-        )
-
-    def _pids_or_fail(self, ctx: Context, instance: str) -> list[int]:
-        try:
-            return app_pids(ctx.remote, instance)
-        except BoardUnreachable:
-            raise self._unreachable(ctx.board) from None
-
-    def _stop(self, ctx: Context, record: UpRecord, pids: list[int]) -> None:
-        """TERM, up to stop_timeout_s for the app to end, then KILL; fails unless it is gone."""
-        instance = record.instance
-        try:
-            ctx.remote.run(f"kill -TERM {' '.join(map(str, pids))}", check=False)
-            started = self.host.clock()
-            while pids and self.host.clock() - started < self.demo.stop_timeout_s:
-                self.host.sleep(1)
-                pids = app_pids(ctx.remote, instance)
+    def _stop_all(self, ctx: Context, record: UpRecord) -> tuple[list[PartRecord], Failed]:
+        """Stop every recorded part, the last first; a board that does not answer or Docker that
+        is not usable keeps its parts and the others are stopped. Returns the parts left (in
+        record order) and the error that says why."""
+        silent: dict[str, Board] = {}  # role: its board, which did not answer
+        docker: DockerUnavailable | None = None
+        docker_asked = False
+        failures: list[str] = []
+        left: set[str] = set()
+        for recorded in reversed(record.parts):
+            placed = self._placed(ctx, recorded, record.instance)
+            if recorded.where in silent:
+                left.add(recorded.name)
+                continue
+            if placed.is_container and not docker_asked:
+                docker_asked = True
+                try:
+                    docker_available(ctx)
+                except DockerUnavailable as error:
+                    docker = error
+            if placed.is_container and docker is not None:
+                left.add(recorded.name)
+                continue
+            try:
+                pids = placed.stop()
+            except BoardUnreachable:
+                silent[recorded.where] = placed.ctx.board
+                left.add(recorded.name)
+                continue
+            except StepFailed as error:
+                failures.append(str(error))
+                left.add(recorded.name)
+                continue
             if pids:
-                self.host.say(f"the app did not stop in {self.demo.stop_timeout_s} s: killing it")
-                ctx.remote.run(f"kill -KILL {' '.join(map(str, pids))}", check=False)
-                self.host.sleep(1)
-                pids = app_pids(ctx.remote, instance)
-        except BoardUnreachable:
-            raise self._unreachable(ctx.board) from None
-        if pids:
-            raise Failed(
-                f"could not make sure the app stopped (processes {' '.join(map(str, pids))} on "
-                f"{ctx.board.host}): run ./demo.py down again"
-            )
+                failures.append(not_stopped(placed, pids))
+                left.add(recorded.name)
+        messages = failures
+        error: type[Failed] = Failed
+        if docker is not None:
+            messages, error = [str(docker), *messages], DockerUnavailable
+        if silent:
+            messages, error = [_silent(silent.values(), DOWN_AGAIN), *messages], Unreachable
+        kept = [part for part in record.parts if part.name in left]
+        return kept, error("; ".join(messages))
 
     # --- status ------------------------------------------------------------------------------
 
     def status(self) -> int:
         record = load_up(self.up_file)
         if record is None:
-            self._line("app", "DOWN (not up)")
+            for part in self.demo.parts:
+                self._line(part.name, "DOWN (not up)")
             return 1
         ctx = self._recorded(record)
-        app = self._app_status(ctx, record)
+        looks = [(name, self._look(ctx, part, record)) for name, part in self._shown(record)]
         parts = [(part.name, self._part_status(ctx, part)) for part in self.demo.status_parts]
-        board = app_board(record)
-        checkout = f"{board.mode} ({board.transport})" if board.transport else board.mode
-        self._line("board", describe_boards(ctx.boards))
-        self._line("checkout", checkout)
-        self._line("app", app)
+        several = len(record.boards) > 1
+        for role, board in record.boards.items():
+            self._line(f"board {role}" if several else "board", describe(board.board))
+        for role, board in record.boards.items():
+            checkout = f"{board.mode} ({board.transport})" if board.transport else board.mode
+            self._line(f"checkout {role}" if several else "checkout", checkout)
+        if record.setup is not None:
+            self._line("setup", record.setup.name)
+        for name, (state, nodes, _) in looks:
+            self._line(name, state)
+            for node, node_state, restarts in nodes:
+                self._line(f"  {node}", node_state + with_restarts(restarts))
         for name, state in parts:
             self._line(name, state)
-        self._line("page", ctx.page_url)
-        if app.startswith(("DOWN", "FAILING")) and app != DOWN_UNREACHABLE:
-            self._line("hint", "./demo.py logs app shows why")
-        return 0 if app == "OK" and all(state == "OK" for _, state in parts) else 1
+        if ctx.page_url is not None:
+            self._line("page", ctx.page_url)
+        for name, (state, _, _) in looks:
+            if state.startswith(("DOWN", "FAILING")) and state != DOWN_UNREACHABLE:
+                self._line("hint", f"./demo.py logs {name} shows why")
+                break
+        ready = all(ok for _, (_, _, ok) in looks)
+        return 0 if ready and all(state == "OK" for _, state in parts) else 1
+
+    def _shown(self, record: UpRecord) -> list[tuple[str, PartRecord | None]]:
+        """The parts status shows: the demo's in order (None for one up did not start), then
+        any recorded one the demo no longer has."""
+        recorded = {part.name: part for part in record.parts}
+        shown = [(part.name, recorded.pop(part.name, None)) for part in self.demo.parts]
+        return shown + list(recorded.items())
+
+    def _look(
+        self, ctx: Context, recorded: PartRecord | None, record: UpRecord
+    ) -> tuple[str, list[tuple[str, str, int]], bool]:
+        """A part's state, its LogLines nodes and whether it is ready, at one look."""
+        if recorded is None:
+            return "DOWN", [], False
+        try:
+            look = Watch(self._placed(ctx, recorded, record.instance)).look(hold=False)
+        except BoardUnreachable:
+            return DOWN_UNREACHABLE, [], False
+        except StepFailed as error:
+            return f"DOWN ({error})", [], False
+        except PageCertificateMismatch as error:
+            raise PageCertificateMismatch(f"{error}: ./demo.py down, then ./demo.py up") from error
+        return look.state, look.nodes, look.ready
 
     def _line(self, part: str, state: str) -> None:
         self.host.say(f"{part:<10} {state}")
-
-    def _app_status(self, ctx: Context, record: UpRecord) -> str:
-        try:
-            if not app_pids(ctx.remote, record.instance):
-                return "DOWN"
-        except BoardUnreachable:
-            return DOWN_UNREACHABLE
-        state = ctx.page_health(record.instance)
-        if state == "ready":
-            return "OK"
-        if state == "other":
-            return "STARTING (another app answers on the page's port)"
-        if isinstance(state, Failing):
-            return f"FAILING ({state.reason}; trying again)"
-        return "STARTING"
 
     def _part_status(self, ctx: Context, part: StatusPart) -> str:
         try:
             return part.status(ctx)
         except BoardUnreachable:
-            return "DOWN (the board does not answer)"
+            return DOWN_UNREACHABLE
 
     # --- logs --------------------------------------------------------------------------------
 
@@ -918,52 +1087,43 @@ class _Session:
         if not (text.isascii() and text.isdigit() and int(text) > 0):
             raise UsageError(f"DEMO_LOG_LINES={text} is not a number of lines")
         lines = int(text)
-        if self.args.part == "setup":
-            self.host.out.write(_tail(self.state / "logs" / "setup.log", lines, "setup"))
+        if self.args.part == LOGS_KEYWORD:
+            self.host.out.write(tail(self.state / "logs" / "setup.log", lines, "setup"))
+            return 0
+        record = load_up(self.up_file) or load_up(self.last_up_file)
+        recorded = {} if record is None else {part.name: part for part in record.parts}
+        names = list(dict.fromkeys([*(part.name for part in self.demo.parts), *recorded]))
+        name = self.args.part or names[0]
+        if name not in names:
+            raise UsageError(f"no such log: {name} ({', '.join([*names, LOGS_KEYWORD])})")
+        if name in recorded:
+            placed = self._placed(self._recorded(record), recorded[name], record.instance)
+            self.host.out.write(placed.log(lines))
         else:
-            record = load_up(self.up_file) or load_up(self.last_up_file)
-            self.host.out.write(self._app_log(record, lines))
+            self.host.out.write(self._log_before_up(name, lines))
         return 0
 
-    def _app_log(self, record: UpRecord | None, lines: int) -> str:
-        """The app's last `lines` log lines: on the host unless up copied the checkout."""
-        if record is None:
-            return _tail(Path(Layout.nfs(str(self.host.checkout)).state_dir, APP_LOG), lines, "app")
-        board = app_board(record)
-        if board.mode == "nfs":
-            return _tail(Path(board.state_dir, APP_LOG), lines, "app")
-        path = f"{board.state_dir}/{APP_LOG}"
-        ctx = self._recorded(record)
-        try:
-            result = ctx.remote.run(f"tail -n {lines} -- {shlex.quote(path)}", check=False)
-        except BoardUnreachable:
-            raise Unreachable(
-                f"the board does not answer at {board.board.host}: the app's log is there, in "
-                f"{path}"
-            ) from None
-        if result.returncode != 0:
-            raise Failed(f"no app log yet on {board.board.ssh_target} ({path})")
-        return result.stdout
+    def _log_before_up(self, name: str, lines: int) -> str:
+        """The log of the part `name` that no up record has: on this host, where a host part
+        and a board part whose board sees the checkout write it."""
+        part = next(part for part in self.demo.parts if part.name == name)
+        if isinstance(part.run, Container):
+            raise Failed(f"no {name} log: the demo is not up")
+        if part.where == HOST:
+            folder = self.state / HOST_PART_STATE
+        else:
+            folder = Path(Layout.nfs(str(self.host.checkout)).state_dir)
+        return tail(folder / "logs" / f"{name}.log", lines, name)
 
 
-def _tail(path: Path, lines: int, part: str) -> str:
-    """The last `lines` lines of the log `path`, a plain file read without following a symlink
-    at it or its folder and without waiting on a pipe: the app's folder may belong to the board
-    user."""
-    try:
-        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            log = os.open(path.name, flags, dir_fd=folder)
-        finally:
-            os.close(folder)
-    except FileNotFoundError:
-        raise Failed(f"no {part} log yet") from None
-    except OSError as error:
-        raise Failed(
-            f"cannot read the {part} log {path}: {error.strerror} (a symlink is not followed)"
-        ) from None
-    with open(log, errors="replace") as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-            raise Failed(f"cannot read the {part} log {path}: it is no plain file")
-        return "".join(deque(file, maxlen=lines))
+@dataclass(frozen=True)
+class _Plan:
+    """What an up decided before it changed anything (`_Session._plan`)."""
+
+    record: UpRecord | None  # the record it found
+    settings: dict[str, str]  # what it runs with
+    envs: dict[str, dict[str, str]]  # by part: the demo's, the part's own and the library's
+    fingerprints: dict[str, str]  # by part
+    pushed: dict[str, str | None]  # by role with a board part: the checkout's copy fingerprint
+    running: dict[str, bool]  # by recorded part
+    kept: int  # how many parts, from the first, keep running

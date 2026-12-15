@@ -62,6 +62,12 @@ class Board:
         return self.link_address or self.address
 
 
+def describe(board: Board) -> str:
+    """The board as messages and logs name it: its name and ssh target, or the target alone."""
+    target = f"{board.ssh_target}:{board.port}"
+    return f"{board.name} ({target})" if board.name else target
+
+
 def default_boards_file(env: Mapping[str, str]) -> Path:
     config_home = env.get("XDG_CONFIG_HOME")
     base = Path(config_home) if config_home else Path.home() / ".config"

@@ -18,10 +18,10 @@ from typing import TYPE_CHECKING
 
 from sima_demo.context import demo_code
 from sima_demo.errors import DockerUnavailable
+from sima_demo.names import PART_NAME
 from sima_demo.parts import (
     ENV_NAME,
     HOST_USER,
-    PART_NAME,
     Container,
     Part,
     check_command,
@@ -45,6 +45,9 @@ __all__ = [
     "container_name",
     "container_state",
     "docker_available",
+    "image_id",
+    "refuse_foreign",
+    "rendered_container",
     "start_container",
     "stop_container",
 ]
@@ -59,6 +62,7 @@ FINGERPRINT_LABEL = "sima-demo.fingerprint"
 CLIENT_ENV = ("PATH", "HOME")
 CLIENT_ENV_PREFIXES = ("DOCKER_", "LD_")
 NO_SUCH = "No such container"  # what Docker says of a name it does not know
+CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 
 
 def _last_line(text: str) -> str:
@@ -126,26 +130,45 @@ def container_name(demo: str, part: str) -> str:
     return f"{demo}-{part}"
 
 
-def container_arguments(
-    ctx: Context, part: Part, instance: str, fingerprint: str, env: Mapping[str, str]
-) -> list[str]:
-    """The arguments of `docker run` for the container part `part`: its image, command and
-    mounts, rendered for this context and checked now that they are known. The environment
-    gets names only (`-e NAME`)."""
+def rendered_container(
+    ctx: Context, part: Part
+) -> tuple[str, tuple[str, ...], tuple[tuple[str, str, bool], ...]]:
+    """The container part `part`'s image, command and mounts, rendered for this context and
+    checked now that they are known."""
     run = part.run
     if not isinstance(run, Container):
         raise ValueError(f"the part {part.name} is not a container")
-    name = container_name(ctx.demo.name, part.name)
     with demo_code(f"part {part.name}'s image, command or mounts"):
         image = run.image(ctx) if callable(run.image) else run.image
         command = run.command(ctx) if callable(run.command) else run.command
         mounts = run.mounts(ctx) if callable(run.mounts) else run.mounts
     try:
-        image = check_image(image)
-        command = check_command(command)
-        mounts = check_mounts(mounts)
+        return check_image(image), check_command(command), check_mounts(mounts)
     except ValueError as error:
         raise StepFailed(f"the part {part.name}: {error}") from error
+
+
+def image_id(ctx: Context, part: Part, image: str) -> str:
+    """The id of the image `image` that `part` runs, as this host has it; StepFailed when the
+    host does not have it (a demo's setup builds or pulls its images)."""
+    result = _docker(ctx, "image", "inspect", "--format", "{{.Id}}", check_image(image))
+    found = result.stdout.strip()
+    if result.returncode != 0 or not found or not found.isprintable():
+        raise StepFailed(
+            f"the part {part.name}'s image {image} is not on this host "
+            f"({_last_line(result.stderr)}): ./demo.py setup builds or pulls it"
+        )
+    return found
+
+
+def container_arguments(
+    ctx: Context, part: Part, instance: str, fingerprint: str, env: Mapping[str, str]
+) -> list[str]:
+    """The arguments of `docker run` for the container part `part`: its image, command and
+    mounts as `rendered_container` has them. The environment gets names only (`-e NAME`)."""
+    run = part.run
+    image, command, mounts = rendered_container(ctx, part)
+    name = container_name(ctx.demo.name, part.name)
     for key, value in env.items():  # no message below shows a value
         if not (isinstance(key, str) and ENV_NAME.fullmatch(key)):
             raise StepFailed(f"the part {part.name}'s env has {key!r}, which is no variable name")
@@ -227,6 +250,8 @@ def container_state(ctx: Context, part: str) -> ContainerState | None:
     try:
         [info] = json.loads(result.stdout)
         labels = info["Config"].get("Labels") or {}
+        if not CONTAINER_ID.fullmatch(str(info["Id"])):
+            raise ValueError("the container's id is not 64 hex digits")
         return ContainerState(
             running=bool(info["State"]["Running"]),
             instance=labels.get(INSTANCE_LABEL),
@@ -243,21 +268,29 @@ def container_state(ctx: Context, part: str) -> ContainerState | None:
         ) from error
 
 
+def refuse_foreign(ctx: Context, part: str, state: ContainerState | None) -> None:
+    """StepFailed when `state`, the container of `part`'s name, is not this demo's (it has no
+    label of this demo): the library leaves it alone."""
+    if state is not None and state.demo != ctx.demo.name:
+        raise StepFailed(
+            f"a container named {container_name(ctx.demo.name, part)} exists that this demo did "
+            "not start: remove or rename it"
+        )
+
+
 def stop_container(ctx: Context, part: str, wait_s: float) -> None:
     """Stop `part`'s container (`docker stop -t <wait_s>`) and remove it (`docker rm -f`); one
     that is not there is fine. A container of that name that this demo did not start (it has no
-    label of this demo) is left alone: StepFailed. Any other failure raises StepFailed too."""
+    label of this demo) is left alone: StepFailed. Any other failure raises StepFailed too. Both
+    act on the id the check found, so a container made under the name since is never touched."""
     if isinstance(wait_s, bool) or not isinstance(wait_s, int | float) or not 0 <= wait_s < 1e6:
         raise ValueError(f"the wait is a number of seconds, not {wait_s!r}")
     name = container_name(ctx.demo.name, part)
     state = container_state(ctx, part)
     if state is None:
         return
-    if state.demo != ctx.demo.name:
-        raise StepFailed(
-            f"a container named {name} exists that this demo did not start: remove or rename it"
-        )
-    for arguments in (("stop", "-t", str(math.ceil(wait_s)), name), ("rm", "-f", name)):
+    refuse_foreign(ctx, part, state)
+    for arguments in (("stop", "-t", str(math.ceil(wait_s)), state.id), ("rm", "-f", state.id)):
         result = _docker(ctx, *arguments)
         if result.returncode != 0 and NO_SUCH not in result.stderr:
             raise StepFailed(f"docker {arguments[0]} {name} failed: {_last_line(result.stderr)}")

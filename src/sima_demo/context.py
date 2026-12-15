@@ -50,12 +50,14 @@ from sima_demo.safety import (
 )
 from sima_demo.settings import LocalConfig
 from sima_demo.state import (
+    HOST,
     BoardRecord,
     Failing,
     Fetch,
     Health,
     StateError,
     health,
+    http_status,
     open_own,
     stop_by_hand,
     urlopen_fetch,
@@ -133,6 +135,7 @@ class Host:
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ)
     runner: Runner = run_process
     fetch: Fetch = urlopen_fetch
+    http_status: Callable[[str], int | None] = http_status  # a GET's status, None: no answer
     clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     remover: Callable[[str], None] = remove_path
@@ -312,7 +315,8 @@ class Context:
 
     @cached_property
     def layout(self) -> Layout:
-        if probe_checkout(self.remote, self.checkout, self.demo.app) == "nfs":
+        apps = self.demo.board_apps
+        if probe_checkout(self.remote, self.checkout, apps[0] if apps else None) == "nfs":
             return Layout.nfs(str(self.checkout))
         return Layout.copy(board_folder(self.board, self.demo.name, home=self.remote.home()))
 
@@ -352,19 +356,32 @@ class Context:
         return self.checkout / HOST_STATE
 
     @property
-    def page_url(self) -> str:
-        """The app's page: `https://` when the demo has a certificate of its own for it."""
-        scheme = "https" if self.demo.page_cert is not None else "http"
-        return f"{scheme}://{self.board.address}:{self.demo.page_port}"
+    def _page_origin(self) -> str:
+        """The page's scheme, host and port: on the board of its part's role, or on this host
+        (`localhost`) for a host part; `https://` when the demo has a certificate of its own."""
+        page = self.demo.page
+        scheme = "https" if page.cert is not None else "http"
+        part = next(part for part in self.demo.parts if part.name == page.part)
+        where = "localhost" if part.where == HOST else self.for_role(part.where).board.address
+        return f"{scheme}://{where}:{page.port}"
+
+    @property
+    def page_url(self) -> str | None:
+        """The demo's page (its path when that is not `/`); None for a demo without one."""
+        if self.demo.page is None:
+            return None
+        path = self.demo.page.path
+        return self._page_origin + ("" if path == "/" else path)
 
     def page_health(self, instance: str) -> Health | Failing:
-        """What the page's health says (`state.health`) to the app `instance`; a page with a
-        certificate of its own is checked against exactly that certificate (the host's fetch
-        gets it as `cafile`), and one that does not show it raises PageCertificateError."""
+        """What the page's health (`<origin>/api/health`, `state.health`) says to the part
+        `instance` started; a page with a certificate of its own is checked against exactly that
+        certificate (the host's fetch gets it as `cafile`), and one that does not show it raises
+        PageCertificateError."""
         fetch = self.host.fetch
-        if self.demo.page_cert is not None:
-            fetch = partial(fetch, cafile=str(self.checkout / self.demo.page_cert))
-        return health(self.page_url, instance, fetch)
+        if self.demo.page.cert is not None:
+            fetch = partial(fetch, cafile=str(self.checkout / self.demo.page.cert))
+        return health(self._page_origin, instance, fetch)
 
     @cached_property
     def host_address(self) -> str:

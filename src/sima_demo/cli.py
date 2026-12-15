@@ -10,29 +10,30 @@ from dataclasses import dataclass
 
 from sima_demo.names import NAME
 
-LOG_PARTS = ("app", "setup")
-
 USAGE = """\
 Usage: ./demo.py setup [--check] [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
        ./demo.py up    [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
        ./demo.py down
        ./demo.py status
-       ./demo.py logs  [app|setup]
+       ./demo.py logs  [PART|setup]
 
   setup    The one-time work and the checks of what the demo needs (the board, its Neat, Insight,
            the video source, the model, the page). Running it again does only what is missing.
            --check changes nothing: it lists what is missing or wrong, with the README section
            that says more, and exits 0 when all is ready.
-  up       Runs setup when something is missing, starts the demo on the board, waits until its
-           first results arrive and prints the page's address. Up again changes nothing while the
-           demo runs as it was started (settings given with --set stay until down); a demo that
-           died, or whose copied checkout changed, or for which a setting was given another
-           value, is started again. Up on another board or setup than the running one is
-           refused: down first.
-  down     Stops what up started, also after a crash or a Ctrl-C of up. Nothing up is no error.
-  status   One line per part (OK, STARTING, FAILING or DOWN) and the page's address. Exit 0 when
-           all OK.
-  logs     The last lines of a part's log (default app; DEMO_LOG_LINES=200 for more).
+  up       Runs setup when something is missing, starts the demo's parts in order on the host
+           and the boards, each once the one before is ready, and prints the page's address. Up
+           again changes nothing while the demo runs as it was started (settings given with --set
+           stay until down); a part that died, or whose copied checkout, settings or
+           configuration changed, is started again, and so is every part after it. When a part
+           does not come up, up stops the parts it started. Up on another board or setup than
+           the running one is refused: down first.
+  down     Stops what up started, the last part first, also after a crash or a Ctrl-C of up.
+           Nothing up is no error.
+  status   One line per part (OK, STARTING, FAILING or DOWN, and its restarts) and per node it
+           watches, and the page's address. Exit 0 when all OK.
+  logs     The last lines of a part's log (default the first part; DEMO_LOG_LINES=200 for more),
+           or setup's.
 
   --setup SETUP    One of the setups in the demo's setups.toml: which board each of its roles
                    runs on (default: setup in demo.local.toml, else the file's default).
@@ -70,7 +71,7 @@ class Args:
     check: bool = False
     setup: str | None = None
     boards: tuple[tuple[str | None, str], ...] = ()  # each --board: (its role or None, the board)
-    part: str = "app"
+    part: str | None = None  # logs: the part (or setup) whose log; None: the first part's
     settings: tuple[tuple[str, str], ...] = ()
 
 
@@ -103,7 +104,7 @@ def parse(argv: list[str]) -> Args | None:
         return None
     if verb not in VERBS:
         raise UsageError(f"unknown command: {verb}")
-    check, setup, boards, part, settings = False, None, [], "app", []
+    check, setup, boards, part, settings = False, None, [], None, []
     while rest:
         arg = rest.pop(0)
         if arg == "--board" or arg.startswith("--board="):
@@ -125,10 +126,8 @@ def parse(argv: list[str]) -> Args | None:
             if verb != "setup":
                 raise UsageError("only setup takes --check")
             check = True
-        elif verb == "logs" and arg in LOG_PARTS:
-            part = arg
-        elif verb == "logs" and not arg.startswith("-"):
-            raise UsageError(f"no such log: {arg} ({', '.join(LOG_PARTS)})")
+        elif verb == "logs" and part is None and not arg.startswith("-"):
+            part = arg  # the demo knows its parts: it checks the name
         else:
             raise UsageError(f"unknown argument: {arg}")
     return Args(

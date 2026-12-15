@@ -82,17 +82,85 @@ step that needed it.
 | Command | What it does |
 |---|---|
 | `./demo.py setup [--check]` | Runs every step's check and fixes what is missing. `--check` changes nothing and takes no lock (so it also runs beside another command): it lists what is missing, with the README section that explains it, and exits 0 when all is ready. |
-| `./demo.py up` | Runs setup, starts the app on the board, waits for the app's first results and prints the page's address. Up again while the demo runs changes nothing; when the settings or a copied checkout changed since, it stops the app and starts it again. |
-| `./demo.py down` | Stops what `up` started. Nothing up is no error. When the board does not answer, `down` keeps its record and says the demo may still run. |
-| `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`) and the page's address; exit 0 when all are `OK`. |
-| `./demo.py logs [app\|setup]` | The last lines of a log (`DEMO_LOG_LINES=200` for more). |
+| `./demo.py up` | Runs setup, starts the demo's parts in order (the app, for `Demo(name, app)`), each once the one before is ready, and prints the page's address. Up again while the demo runs changes nothing; a part that is gone, or whose settings, copied checkout or configuration changed since, is stopped and started again, and so is every part after it. When a part does not come up, `up` stops the parts it started, the last first, and exits 5 (4 when a board stopped answering). |
+| `./demo.py down` | Stops what `up` started, the last part first. Nothing up is no error. When a board does not answer, `down` stops the other parts, keeps that board's parts in its record, says the demo may still run there and exits 4. |
+| `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`, and its restarts) and per node it watches, and the page's address; exit 0 when all are `OK`. |
+| `./demo.py logs [PART\|setup]` | The last lines of a part's log (default the first part; `DEMO_LOG_LINES=200` for more), or setup's. |
 
 Exit codes: 0 done, 1 failed or not ready (the message says why and what to do), 2 usage or
 configuration error, 4 a board does not answer, 5 the demo did not come up, 6 Docker is not usable.
 
+Ctrl-C while `up` waits for a part leaves what it started running and recorded (`./demo.py status`,
+`./demo.py down`) and exits 130.
+
 `setup` and `up` take `--set KEY=VALUE`, which overrides a setting for this run (see
 [Settings](#settings)). Only one `setup`, `up` or `down` runs in a checkout at a time; a second
 one is refused (`setup --check`, `status` and `logs` take no lock and run any time).
+
+## Parts
+
+`Demo(name, app)` is a demo of one part, `app`, running the board app on the demo's first role. A
+demo with more declares its `parts`, in start order, and the part that serves its `page`:
+
+```python
+from sima_demo import HOST, Command, Container, Demo, Http, LogLines, Node, Page, Part, Stop
+
+demo = Demo(
+    "my-stack",
+    parts=[
+        Part(
+            "gateway",
+            HOST,
+            Container("my-gateway:1", ["serve", "--port", "8090"]),
+            ready=(Http(8090, ok=(200, 503)),),
+        ),
+        Part(
+            "stack",
+            "board",
+            Command("source setup.bash && ros2 launch my_stack.launch"),
+            ready=(LogLines((Node("planner", r"planner_node", r"planner ready"),)),),
+            timeout_s=300,
+            stop=Stop((("INT", 10), ("TERM", 5))),
+        ),
+    ],
+    page=Page("gateway", 8090),
+    steps=[...],
+)
+```
+
+A part runs on the host (`HOST`) or on a role's board, and is a `PythonApp(module)` (a board app,
+as `Demo(name, app)` has it), a `Command` (any long-running bash text, on the host or a board; its
+log lines carry the epoch second they were written at) or a `Container` (a Docker container on the
+host, named `<demo>-<part>` and labelled with the demo, the up and its configuration; its image
+must be on the host, which the demo's setup sees to). Every process of a part carries `up`'s mark
+and the part's name in its environment, which is how `down` and `status` find it; no pid file is
+trusted.
+
+A part is ready when all of its `ready` checks are: `PageHealth()` (the page's `/api/health`, only
+on the page's part), `Http(port, path, ok)` (a GET on the board's address, or `localhost` for a
+host part), `LogLines(nodes)` (each node's ready line after its last start in the part's log,
+staying so for `hold_s`; more than `deaths` process deaths in `window_s` is a crash loop, which
+fails `up` at once) and `ReadyCheck(fn)` (`fn(ctx)` is None, else what is missing). `up` waits up
+to the part's `timeout_s` and says every 15 s what it still waits for. A part stops with the
+signals of its `stop`, each followed by its wait, then `KILL`; a container with `docker stop -t`
+of the waits' sum, then it is removed.
+
+`up` keeps a running part whose fingerprint is unchanged: what it runs (its command, image and the
+image's id, mounts), its env, every setting and the copied checkout. A changed part is started
+again, and so is every part after it. The record (`.demo/up.json`) has each part before it starts,
+so `down` finds whatever did.
+
+The page of a host part is `http://localhost:<port>`; of a board part, the board's address. `status`
+prints, for example:
+
+```text
+board      sima@192.0.2.68:22
+checkout   nfs
+gateway    OK, 1 restart
+stack      OK
+  planner  OK
+page       http://localhost:8090
+```
 
 ## Boards
 
@@ -169,8 +237,9 @@ sima-demo v0.2 has no setup: `up` on a setup with the same board starts it again
 
 `setup` probes how the board gets the demo:
 
-- `nfs`: the board sees the checkout at the same path (`<checkout>/board/<app>/__main__.py`). The
-  app runs straight from it and writes into the checkout's `.demo/app`.
+- `nfs`: the board sees the checkout at the same path (`<checkout>/board/<app>/__main__.py`, or
+  `<checkout>/demo.py` for a demo without a board app). The app runs straight from it and writes
+  into the checkout's `.demo/app`.
 - `copy`: the board does not see it. `up` copies the checkout to `<home>/sima-demo/<demo-name>` on
   the board (or `<folder>/<demo-name>` for a named board with `folder`), with rsync when both ends
   have it, else a tar stream over ssh. `status` names the mode and the transport. Never under
@@ -439,16 +508,23 @@ put their own folder under it, such as `f"{ctx.board_data_dir}/my-demo"`.
 
 ## The app's environment
 
-`up` starts the app as `<python> -u -m <app>` in the checkout's `board` folder on the board, in
-the background, with:
+`up` starts the app as `<python> -u -m <app>` in the checkout's `board` folder on the board,
+detached in a session of its own (every part starts so), with:
 
 | Variable | What it is |
 |---|---|
-| `DEMO_INSTANCE` | `up`'s mark for this start; the page's health answers with it, and `down` finds the app's processes by it. |
-| `DEMO_PORT` | The page's port (`page_port`). |
-| `DEMO_STATE_DIR` | The folder the app may write to on the board; its log is `logs/app.log` there. The checkout's `.demo/app` (nfs) or the board folder's `state` (copy). |
-| `PYTHONPATH` | The board-side base first, then what the board had. |
-| what `env` returns | The demo's own: a name of letters, digits and `_`, none of the four above. |
+| `DEMO_INSTANCE` | `up`'s mark for this start; the page's health answers with it, and `down` finds the part's processes by it. |
+| `DEMO_PART` | The part's name (`app`). |
+| `DEMO_PORT` | The page's port (`page_port`), on the page's part only. |
+| `DEMO_STATE_DIR` | The folder the part may write to; its log is `logs/<part>.log` there. On a board the checkout's `.demo/app` (nfs) or the board folder's `state` (copy); for a host part the checkout's `.demo/host`. |
+| `DEMO_SETUP` | The setup's name, empty without one. |
+| `DEMO_HOST_ADDRESS` | This host's address as the part's board reaches it (`ctx.host_address`, below). |
+| `DEMO_BOARD_<ROLE>_ADDRESS` | Each role's board address for data (`link_address`, else its address). |
+| `PYTHONPATH` | The board-side base first, then what the board had (a `PythonApp` only). |
+| what `env` returns | The demo's own, and a `Command`'s or `Container`'s own `env`: a name of letters, digits and `_`, none of the above and none starting with `DEMO_BOARD_` or `DEMO_HOST_`. |
+
+The values are in the start's command line (a container's in the docker client's environment), so
+`env` must not carry secrets.
 
 What the app needs from the host comes from its address as the board reaches it,
 `ctx.host_address`: Insight's offer URL `https://<host_address>:9900/api/channels/{channel}/offer`
