@@ -1,4 +1,4 @@
-"""A demo and its verbs: setup, up, down, status and logs, as today's demo.sh has them.
+"""A demo and its verbs: setup, up, down, status, logs and selftest.
 
 A demo's `demo.py` builds one `Demo` (its name, board app or parts, roles, steps and settings)
 and calls `demo.main()`. `up` records the setup, each role's board, the checkout's layout there,
@@ -6,7 +6,7 @@ the mark (`DEMO_INSTANCE`) it gives the parts and each part before it starts it 
 `.demo/up.json`, so `down`, `status` and `logs` act on what `up` used, never on what the boards
 look like now. The app of `Demo(name, app)` is one part on the demo's first role; a demo of
 `parts` (sima_demo.parts) says where each part runs. sima_demo.lifecycle has what a verb does
-with one part.
+with one part, sima_demo.selftest what `selftest` measures.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ from sima_demo.context import (
     demo_code,
     refuse_a_given_demo_folder,
 )
-from sima_demo.errors import DockerUnavailable, Failed, NotUp, Unreachable
+from sima_demo.errors import DockerUnavailable, ExitError, Failed, NotUp, Unreachable
 from sima_demo.host_parts import (
     container_name,
     container_state,
@@ -92,6 +92,16 @@ from sima_demo.remote import (
     make_board_folder,
 )
 from sima_demo.safety import UnsafeDelete
+from sima_demo.selftest import (
+    DEFAULT_DURATION_S,
+    Check,
+    PartCheck,
+    Report,
+    one_line,
+    open_window,
+    run_checks,
+    table,
+)
 from sima_demo.settings import (
     SETTINGS_ENV_PREFIX,
     LocalConfig,
@@ -135,6 +145,9 @@ DEFAULT_LOG_LINES = 50
 PREPARE_ERRORS = (BoardError, BoardUnreachable, CommandFailed, OSError, StepFailed, UnsafeDelete)
 # What starting a part or waiting for it can fail with: up stops what it started, then fails.
 UP_ERRORS = (Failed, StateError, BoardError, BoardUnreachable, CommandFailed, OSError, StepFailed)
+# What a verb fails with for exit 1 (Failed's subclasses have their own codes). OSError: on the
+# host, a read-only or full disk, a .demo that is no folder.
+FAILED_ERRORS = (Failed, BoardError, CommandFailed, StateError, UnsafeDelete, OSError)
 # What a record says of a part the demo no longer declares: never started, only stopped.
 GONE_IMAGE = "gone"
 GONE_COMMAND = ":"
@@ -143,6 +156,24 @@ GONE_COMMAND = ":"
 class _NotChecked(Problem):
     """A step that needs the board, after pairing found it does not answer: not checked, so
     not fixed either."""
+
+
+# How a verb's failure ends it: the exit code of the first kind of error that matches.
+EXIT_CODES: tuple[tuple[type[Exception] | tuple[type[Exception], ...], int], ...] = (
+    (UsageError, EXIT_USAGE),
+    ((Unreachable, BoardUnreachable), EXIT_UNREACHABLE),
+    (NotUp, EXIT_NOT_UP),
+    (DockerUnavailable, EXIT_DOCKER),
+    (FAILED_ERRORS, EXIT_FAILED),
+)
+
+
+def exit_code(error: Exception) -> int | None:
+    """The exit code a verb that failed with `error` ends with; None for an error that is no
+    failure the library knows (a bug: its traceback shows)."""
+    if isinstance(error, ExitError):
+        return error.code
+    return next((code for kinds, code in EXIT_CODES if isinstance(error, kinds)), None)
 
 
 def _failure(error: Exception) -> type[Failed]:
@@ -190,6 +221,8 @@ class Demo:
     whose page answers on `page_port`, over HTTPS when the demo gives its certificate
     (`page_cert`, a path in the checkout such as `tls/cert.pem`); or its `parts`, in start order,
     with the `page` one of them serves. `checkout=False` keeps the checkout off the boards.
+    `selftest` lists the demo's own checks, `fn(ctx, window) -> list[Result]`, which `selftest`
+    runs at once over its window (sima_demo.selftest).
 
     The library deletes only inside the demo's folders: on a board its board folder (or the
     checkout's `.demo` there in nfs mode) and the folders `board_folders` gives for a context; on
@@ -217,6 +250,7 @@ class Demo:
         status_parts: list[StatusPart] | None = None,
         python: str | Callable[[Context], str] = DEFAULT_PYTHON,
         roles: Sequence[str] = ("board",),
+        selftest: Sequence[Check] = (),
     ):
         if not DEMO_NAME.fullmatch(name):
             raise ValueError(
@@ -310,6 +344,15 @@ class Demo:
         self.env = env or (lambda ctx: {})
         self._status_parts = status_parts
         self.python = python
+        if (
+            not isinstance(selftest, Sequence)
+            or isinstance(selftest, str)
+            or not all(callable(check) for check in selftest)
+        ):
+            raise ValueError(
+                f"selftest is a list of functions fn(ctx, window) -> list[Result], not {selftest!r}"
+            )
+        self.selftest = tuple(selftest)
 
     def _check_parts(self, parts: Sequence[Part], page: Page | None) -> tuple[Part, ...]:
         """`parts`, when each runs where it can and the page is one of theirs."""
@@ -436,33 +479,20 @@ class Demo:
             self._check_steps()
             self._check_checkout(host.checkout)
             return _Session(self, host, args).run()
-        except UsageError as error:
-            if not argv:
-                print(USAGE, end="", file=host.err)
-            print(f"demo.py: {error} (./demo.py --help)", file=host.err)
-            return EXIT_USAGE
-        except (Unreachable, BoardUnreachable) as error:
-            print(f"demo.py: {error}", file=host.err)
-            return EXIT_UNREACHABLE
-        except NotUp as error:
-            print(f"demo.py: {error}", file=host.err)
-            return EXIT_NOT_UP
-        except DockerUnavailable as error:
-            print(f"demo.py: {error}", file=host.err)
-            return EXIT_DOCKER
-        except (
-            Failed,
-            BoardError,
-            CommandFailed,
-            StateError,
-            UnsafeDelete,
-            OSError,  # on the host: a read-only or full disk, a .demo that is no folder
-        ) as error:
-            print(f"demo.py: {error}", file=host.err)
-            return EXIT_FAILED
         except KeyboardInterrupt:
             print("\ndemo.py: interrupted", file=host.err)
             return 130
+        except Exception as error:
+            code = exit_code(error)
+            if code is None:
+                raise
+            if code == EXIT_USAGE:
+                if not argv:
+                    print(USAGE, end="", file=host.err)
+                print(f"demo.py: {error} (./demo.py --help)", file=host.err)
+            else:
+                print(f"demo.py: {error}", file=host.err)
+            return code
 
     def _check_checkout(self, checkout: Path) -> None:
         """The checkout is this demo's: it has the board apps, or `demo.py` for a demo without
@@ -532,6 +562,7 @@ class _Session:
             "down": self.down,
             "status": self.status,
             "logs": self.logs,
+            "selftest": self.selftest,
         }
         return verbs[self.args.verb]()
 
@@ -741,17 +772,22 @@ class _Session:
         resolved = self._resolve()
         refuse_a_given_demo_folder(self.host)
         with checkout_lock(self.state):
-            record = load_up(self.up_file)
-            if record is not None:
-                self._refuse_another(record, resolved)
-            ctx = self._context(resolved, self._settings_over(record))
-            self._check_board_folders(ctx)
-            if self._run_setup(ctx, fix=True, up=True):
-                raise self._incomplete("fix what is listed above, then run ./demo.py up again")
-            plan = self._plan(ctx, record)  # a demo's mistake fails before anything changes
-            self._stop_changed(ctx, plan)
-            self._bring_up(ctx, plan)
+            self._up(resolved)
         return 0
+
+    def _up(self, resolved: Resolved) -> tuple[Context, UpRecord]:
+        """Up on `resolved`, under the checkout lock the caller holds; the context it used and
+        the record of what runs."""
+        record = load_up(self.up_file)
+        if record is not None:
+            self._refuse_another(record, resolved)
+        ctx = self._context(resolved, self._settings_over(record))
+        self._check_board_folders(ctx)
+        if self._run_setup(ctx, fix=True, up=True):
+            raise self._incomplete("fix what is listed above, then run ./demo.py up again")
+        plan = self._plan(ctx, record)  # a demo's mistake fails before anything changes
+        self._stop_changed(ctx, plan)
+        return ctx, self._bring_up(ctx, plan)
 
     def _refuse_another(self, record: UpRecord, resolved: Resolved) -> None:
         """Fail when the demo is up on other boards or with another setup than `resolved`; a
@@ -902,10 +938,10 @@ class _Session:
             if left:
                 raise Failed(not_stopped(placed, left))
 
-    def _bring_up(self, ctx: Context, plan: _Plan) -> None:
+    def _bring_up(self, ctx: Context, plan: _Plan) -> UpRecord:
         """Keep the parts that keep running, start the others in order, each only once the one
         before is ready. The record has each part before it starts; when one fails, the parts
-        this up started are stopped again, the last first."""
+        this up started are stopped again, the last first. Returns the record."""
         record = plan.record
         kept = self.demo.parts[: plan.kept]
         if kept:
@@ -961,6 +997,7 @@ class _Session:
             raise
         page = ctx.page_url
         self.host.say(f"the demo is up: {page}" if page else "the demo is up")
+        return current
 
     def _boards(self, ctx: Context, plan: _Plan) -> dict[str, BoardRecord]:
         """Every role's board record of this up. A role with a part to start and none that keeps
@@ -1254,6 +1291,57 @@ class _Session:
         else:
             folder = Path(Layout.nfs(str(self.host.checkout)).state_dir)
         return tail(folder / "logs" / f"{name}.log", lines, name)
+
+    # --- selftest ----------------------------------------------------------------------------
+
+    def selftest(self) -> int:
+        """Up, then the demo's checks and the library's check of every part over the window;
+        the results as a table and in `.demo/selftest.json`, which also says why when selftest
+        failed before (up failed, Ctrl-C). The demo stays up."""
+        refuse_a_given_demo_folder(self.host)
+        duration = DEFAULT_DURATION_S if self.args.duration is None else self.args.duration
+        with checkout_lock(self.state):
+            report = Report(self.state / "selftest.json", duration, started=time.time())
+            try:
+                return self._selftest(report)
+            except KeyboardInterrupt:
+                self._failed(report, "interrupted")
+                raise
+            except Exception as error:
+                self._failed(report, one_line(error, kind=False))
+                raise
+
+    def _failed(self, report: Report, error: str) -> None:
+        """Write `report` of a selftest that ended before its results; a failure to write it is
+        said, after the error that ended selftest."""
+        try:
+            report.failed(error)
+        except OSError as failure:
+            self.host.warn(f"could not write {report.path}: {failure}")
+
+    def _selftest(self, report: Report) -> int:
+        try:
+            resolved = self._resolve()
+            report.setup = None if resolved.setup is None else resolved.setup.name
+            ctx, record = self._up(resolved)
+        except Exception as error:
+            code = exit_code(error)
+            if code is None:
+                raise
+            raise ExitError(f"{error}; selftest checked nothing", code) from error
+        self.host.say(f"selftest: measuring for {report.duration_s:g} s")
+        parts = [PartCheck(self._placed(ctx, part, record.instance)) for part in record.parts]
+        window = open_window(ctx, report.duration_s)
+        results = run_checks(self.demo.selftest, ctx, window)
+        results += [part.result() for part in parts]
+        for line in table(results):
+            self.host.say(line)
+        passed = all(result.ok for result in results)
+        self.host.say(f"selftest: {'PASS' if passed else 'FAIL'}")
+        report.results(window, results)
+        if any(part.silent for part in parts):
+            return EXIT_UNREACHABLE
+        return EXIT_OK if passed else EXIT_FAILED
 
 
 @dataclass(frozen=True)

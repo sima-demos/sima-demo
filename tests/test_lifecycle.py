@@ -31,6 +31,7 @@ from sima_demo import (
     Part,
     Problem,
     StepFailed,
+    Window,
 )
 from sima_demo.boards import Board, BoardError
 from sima_demo.context import BASE_PACKAGE, NVME_PROBE, Layout
@@ -1033,6 +1034,22 @@ def test_a_missing_certificate_file_fails_up_and_status_without_the_mismatchs_ad
 def test_a_page_certificate_outside_the_checkout_is_refused(world: World, cert: str):
     with pytest.raises(ValueError, match="certificate"):
         make_demo(world, page_cert=cert)
+
+
+def test_selftest_of_an_app_demo_checks_that_the_app_stayed_up(world: World):
+    def app_ends(ctx: Context, window: Window) -> list:
+        world.app = None  # its processes are gone
+        return []
+
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    result = world.run(demo, "selftest", "--duration", "5")
+    assert result.code == 0, result.out + result.err
+    assert result.lines[-2:] == ["ok    app stayed up  0 restarts  <= 0", "selftest: PASS"]
+    demo, _ = make_demo(world, selftest=[app_ends])
+    result = world.run(demo, "selftest", "--duration", "5")
+    assert result.code == 1, result.out + result.err
+    assert result.lines[-2:] == ["FAIL  app stayed up  0 restarts  <= 0  down", "selftest: FAIL"]
 
 
 # --- down -----------------------------------------------------------------------------------------

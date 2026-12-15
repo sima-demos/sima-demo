@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from sima_demo.testing import (
     BOARD_ADDRESS,
     Call,
     CheckoutRemover,
+    Clock,
     FakeBoard,
     make_context,
     stub_executables,
@@ -223,3 +225,30 @@ def test_a_step_that_raises_docker_unavailable_exits_6(tmp_path):
 
     assert code == 6
     assert "demo.py: Docker is not usable" in ctx.host.stderr.getvalue()
+
+
+def test_clock_moves_by_each_sleep_also_across_threads():
+    clock = Clock(100)
+    assert clock() == 100
+
+    def worker() -> None:
+        clock()
+        clock.sleep(5)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    clock.sleep(1)
+    assert (clock(), clock.slept) == (106, 6)
+
+
+def test_clock_loses_no_sleep_of_threads_sleeping_at_once():
+    clock = Clock(0)
+    sleepers = [
+        threading.Thread(target=lambda: [clock.sleep(1) for _ in range(1000)]) for _ in range(8)
+    ]
+    for thread in sleepers:
+        thread.start()
+    for thread in sleepers:
+        thread.join()
+    assert (clock(), clock.slept) == (8000, 8000)

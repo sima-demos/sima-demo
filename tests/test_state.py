@@ -24,6 +24,7 @@ from sima_demo.state import (
     checkout_lock,
     health,
     load_up,
+    save_own,
     save_up,
     urlopen_fetch,
 )
@@ -363,7 +364,7 @@ def test_a_damaged_record_of_one_board_says_to_stop_the_app_as_before(tmp_path: 
 def test_second_lock_holder_is_refused_until_the_first_lets_go(tmp_path: Path):
     state_dir = tmp_path / ".demo"
     with checkout_lock(state_dir):
-        with pytest.raises(StateError, match="another ./demo.py up, down or setup is running"):
+        with pytest.raises(StateError, match="another ./demo.py up, down, setup or selftest"):
             with checkout_lock(state_dir):
                 pytest.fail("the second holder got the lock")
     with checkout_lock(state_dir):
@@ -435,6 +436,24 @@ def test_failed_write_leaves_the_old_record(tmp_path: Path, monkeypatch):
         save_up(path, record(instance="new-one"))
     monkeypatch.undo()
     assert load_up(path) == record()
+
+
+def test_save_own_replaces_the_file_and_never_writes_through_a_symlink(tmp_path: Path):
+    target = tmp_path / "elsewhere"
+    target.write_text("not the library's\n")
+    path = tmp_path / ".demo" / "selftest.json"
+    path.parent.mkdir()
+    path.symlink_to(target)
+    save_own(path, "one\n")
+    assert path.read_text() == "one\n" and not path.is_symlink()
+    assert target.read_text() == "not the library's\n"
+    save_own(path, "two\n")
+    assert path.read_text() == "two\n"
+    assert sorted(p.name for p in path.parent.iterdir()) == ["selftest.json"]  # no temporary left
+    (path.parent / "selftest.json.tmp").symlink_to(target)
+    with pytest.raises(OSError):
+        save_own(path, "three\n")
+    assert target.read_text() == "not the library's\n" and path.read_text() == "two\n"
 
 
 class _Page(BaseHTTPRequestHandler):

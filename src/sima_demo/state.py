@@ -140,10 +140,16 @@ def open_own(path: Path, flags: int) -> TextIO:
 def save_up(path: Path, record: UpRecord) -> None:
     """Write `record` to `path` atomically: a reader sees the old record or the new, never half."""
     check_instance(record.instance)
+    save_own(path, json.dumps(asdict(record), indent=2) + "\n")
+
+
+def save_own(path: Path, text: str) -> None:
+    """Write `text` to the library's own file `path` in the checkout's `.demo` atomically (a
+    reader sees the old file or the new, never half), through a temporary file of its own."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     with open_own(temporary, os.O_TRUNC) as file:
-        file.write(json.dumps(asdict(record), indent=2) + "\n")
+        file.write(text)
         file.flush()
         os.fsync(file.fileno())
     os.replace(temporary, path)
@@ -380,15 +386,15 @@ def _boards_in(data: object) -> int:
 
 @contextmanager
 def checkout_lock(state_dir: Path) -> Iterator[None]:
-    """Hold `<state_dir>/lock` (flock, not waiting) for the block: one up, down or setup at a
-    time in a checkout, since two would start two apps or lose one's record."""
+    """Hold `<state_dir>/lock` (flock, not waiting) for the block: one up, down, setup or
+    selftest at a time in a checkout, since two would start two apps or lose one's record."""
     state_dir.mkdir(parents=True, exist_ok=True)
     with open_own(state_dir / "lock", 0) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise StateError(
-                "another ./demo.py up, down or setup is running in this checkout"
+                "another ./demo.py up, down, setup or selftest is running in this checkout"
             ) from None
         yield  # closing the file releases the lock
 

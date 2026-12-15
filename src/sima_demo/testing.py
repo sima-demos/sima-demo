@@ -29,6 +29,7 @@ import json
 import os
 import shlex
 import shutil
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -341,18 +342,23 @@ class HostTools:
 
 class Clock:
     """Host time that passes only when the code sleeps: `clock` for `Host.clock`, `sleep` for
-    `Host.sleep`. A wait with a timeout ends after its timeout without taking real time."""
+    `Host.sleep`. A wait with a timeout ends after its timeout without taking real time. Every
+    sleep moves it on by its length, from any thread (a lock keeps two from losing one); `slept`
+    adds them up."""
 
     def __init__(self, now: float = 1000.0):
+        self._lock = threading.Lock()
         self.now = now
         self.slept = 0.0
 
     def __call__(self) -> float:
-        return self.now
+        with self._lock:
+            return self.now
 
     def sleep(self, seconds: float) -> None:
-        self.now += seconds
-        self.slept += seconds
+        with self._lock:
+            self.now += seconds
+            self.slept += seconds
 
 
 @dataclass

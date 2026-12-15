@@ -1,0 +1,241 @@
+"""The world of the tests of a demo of parts: a container on the host, a command on a board.
+
+The board is a FakeBoard with state (the stack's processes and its log, the board's clock), the
+host's Docker a FakeDocker; waits take no real time and nothing runs.
+"""
+
+from __future__ import annotations
+
+import io
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from fakes import UNREACHABLE, Call, FakeBoard
+
+from sima_demo import (
+    HOST,
+    Command,
+    Container,
+    Demo,
+    Host,
+    Http,
+    LogLines,
+    Node,
+    Page,
+    Part,
+    Stop,
+)
+from sima_demo.readiness import SECTION
+from sima_demo.remote import Completed
+from sima_demo.state import load_up
+from sima_demo.testing import Clock, FakeDocker, HostTools
+
+BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
+HOST_IP = "192.0.2.1"
+TARGET = f"sima@{BOARD_IP}"
+PAGE = "http://localhost:8090"
+IMAGE = "stack/laptop:1"
+IMAGE_ID = "sha256:" + "a" * 64
+CONTAINER = "stack-demo-laptop"
+EPOCH = 1_700_000_000  # the board's clock when the host's test clock starts
+GROUP = 5000  # the stack's process group on the board
+PLANNER, CONTROL = 5001, 5002
+
+PAIRING = f"""export DEVKIT_SYNC_DEVKIT_IP={BOARD_IP}
+export CONTAINER_HOST_IP={HOST_IP}
+export DEVKIT_SYNC_DEVKIT_USER=sima
+export DEVKIT_SYNC_DEVKIT_PORT=22
+"""
+
+NODES = (
+    Node("planner", r"planner_node", r"planner ready"),
+    Node("control", r"control_node", r"control ready"),
+)
+
+
+def stack_demo(**options) -> Demo:
+    """A gateway container on the host serving the page, then a supervised stack on the board."""
+    return Demo(
+        "stack-demo",
+        parts=[
+            Part(
+                "laptop",
+                HOST,
+                Container(IMAGE, ["gateway", "--port", "8090"]),
+                ready=(Http(8090, ok=(200, 503)),),
+            ),
+            Part(
+                "stack",
+                "board",
+                Command("source setup.bash && ros2 launch stack.launch"),
+                ready=(LogLines(NODES),),
+                timeout_s=300,
+                stop=Stop((("INT", 10), ("TERM", 5))),
+            ),
+        ],
+        page=Page("laptop", 8090),
+        settings={"rate": "10"},
+        steps=[],
+        **options,
+    )
+
+
+@dataclass
+class Run:
+    """What one `./demo.py` run of a test gave: its exit code and its output."""
+
+    code: int
+    out: str
+    err: str
+
+    @property
+    def lines(self) -> list[str]:
+        return self.out.splitlines()
+
+
+class Docker(FakeDocker):
+    """The FakeDocker, noting each run and stop in the world's events."""
+
+    def __init__(self, events: list[str]):
+        super().__init__(images={IMAGE: IMAGE_ID})
+        self.events = events
+
+    def __call__(self, argv, **options) -> Completed:
+        if argv[1] in ("run", "stop"):
+            self.events.append(f"docker {argv[1]}")
+        return super().__call__(argv, **options)
+
+
+@dataclass
+class World:
+    """The checkout, the host with its Docker, and a board whose stack starts, logs and stops."""
+
+    root: Path
+    fake: FakeBoard = field(default_factory=FakeBoard)
+    clock: Clock = field(default_factory=Clock)
+    events: list[str] = field(default_factory=list)  # starts and stops, on the board and host
+    instance: str | None = None  # the mark of the stack that runs on the board
+    processes: dict[int, str] = field(default_factory=dict)
+    log: list[str] = field(default_factory=list)
+    crashes: bool = False  # the stack's nodes die over and over
+    drops_at_start: bool = False  # the board stops answering when the stack starts
+    silent_after_start: bool = False  # the board starts the stack, then stops answering
+    started: list[str] = field(default_factory=list)  # the board's start commands
+
+    def __post_init__(self):
+        self.docker = Docker(self.events)
+        self.checkout = self.root / "stack-demo"
+        self.checkout.mkdir()
+        (self.checkout / "demo.py").write_text("# the demo\n")  # how the board sees the checkout
+        home = self.root / "home"
+        home.mkdir()
+        (home / ".devkit-sync.rc").write_text(PAIRING)
+        self.environ = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        self.fake.on("setsid -f nohup", respond=self._start)
+        self.fake.on("grep -Hzx -e DEMO_INSTANCE=", respond=self._search)
+        self.fake.on(SECTION, respond=self._read)  # read_log_and_processes: wins over the search
+        self.fake.on("cat /proc/$pid/stat", respond=self._stats)
+        self.fake.on("kill -", respond=self._kill)
+        self.fake.on("date +%s.%N", respond=self._date)  # selftest's start on the board
+
+    # --- the board ---
+
+    @property
+    def now(self) -> int:
+        return EPOCH + int(self.clock.now)
+
+    def say(self, text: str) -> None:
+        self.log.append(f"{self.now} {text}")
+
+    def _start(self, call: Call) -> Completed:
+        self.started.append(call.remote)
+        self.events.append("start stack")
+        self.instance = call.remote.split("DEMO_INSTANCE=", 1)[1].split()[0]
+        self.processes = {PLANNER: "python3 planner_node", CONTROL: "python3 control_node"}
+        self.say("[INFO] [planner-1]: process started with pid [5001]")
+        self.say("[INFO] [control-2]: process started with pid [5002]")
+        if self.crashes:
+            for _ in range(3):
+                self.say("[ERROR] [planner-1]: process has died [pid 5001, exit code -11]")
+        else:
+            self.say("[planner-1] planner ready")
+            self.say("[control-2] control ready")
+        if self.drops_at_start or self.silent_after_start:
+            self.fake.unreachable = True
+        return UNREACHABLE if self.drops_at_start else Completed(0, "", "")
+
+    def respawn_planner(self) -> None:
+        self.say("[ERROR] [planner-1]: process has died [pid 5001, exit code -11]")
+        del self.processes[PLANNER]
+        self.processes[5003] = "python3 planner_node"
+        self.say("[INFO] [planner-1]: process started with pid [5003]")
+        self.say("[planner-1] planner ready")
+
+    def _found(self, call: Call) -> str:
+        asked = call.remote.split("DEMO_INSTANCE=", 1)[1].split()[0]
+        if asked != self.instance:
+            return ""
+        return "".join(
+            f"/proc/{pid}/environ:DEMO_INSTANCE={asked}\n/proc/{pid}/environ:DEMO_PART=stack\n"
+            for pid in self.processes
+        )
+
+    def _search(self, call: Call) -> Completed:
+        return Completed(0, self._found(call), "")
+
+    def _read(self, call: Call) -> Completed:
+        found = self._found(call)
+        commands = "".join(f"{pid} {self.processes[pid]}\n" for pid in self.processes if found)
+        log = "".join(f"{line}\n" for line in self.log)
+        out = f"{log}\n{SECTION}\n{found}\n\n{SECTION}\n{commands}\n{SECTION}\n{self.now}\n"
+        return Completed(0, out, "")
+
+    def _date(self, call: Call) -> Completed:
+        return Completed(0, f"{self.now}.250000000\n", "")
+
+    def _stats(self, call: Call) -> Completed:
+        return Completed(0, "".join(f"{pid} S 1 {GROUP}\n" for pid in self.processes), "")
+
+    def _kill(self, call: Call) -> Completed:
+        self.events.append(f"stop stack ({call.remote.split()[1]})")
+        if call.remote.startswith(("kill -INT", "kill -KILL")):
+            self.processes, self.instance = {}, None
+        return Completed(0, "", "")
+
+    # --- the host ---
+
+    def http_status(self, url: str) -> int | None:
+        """The gateway answers 503 until it has the stack's data, as Autoware's does."""
+        container = self.docker.containers.get(CONTAINER)
+        if url != f"{PAGE}/" or container is None or not container.running:
+            return None
+        return 200 if self.processes else 503
+
+    def host(self) -> Host:
+        return Host(
+            environ=self.environ,
+            runner=HostTools(self.fake, self.environ, docker=self.docker),
+            fetch=no_page_health,
+            http_status=self.http_status,
+            clock=self.clock,
+            sleep=self.clock.sleep,
+            checkout=self.checkout,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+
+    def run(self, demo: Demo, *args: str, host: Host | None = None) -> Run:
+        host = host or self.host()
+        code = demo.run(list(args), host=host)
+        return Run(code, host.stdout.getvalue(), host.stderr.getvalue())
+
+    @property
+    def up_file(self) -> Path:
+        return self.checkout / ".demo" / "up.json"
+
+    def recorded(self) -> list[tuple[str, str, str | None]]:
+        return [(part.name, part.where, part.container) for part in load_up(self.up_file).parts]
+
+
+def no_page_health(url: str, **options: str) -> str:
+    raise OSError(f"no page health at {url}: the stack demo's page has none")

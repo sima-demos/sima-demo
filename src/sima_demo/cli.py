@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass
 
@@ -17,6 +18,8 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
        ./demo.py down
        ./demo.py status
        ./demo.py logs  [PART|setup]
+       ./demo.py selftest [--duration S] [--setup SETUP] [--board [ROLE=]BOARD]...
+                          [--set KEY=VALUE]...
 
   setup    The one-time work and the checks of what the demo needs (the board, its Neat, Insight,
            the video source, the model, the page). Running it again does only what is missing.
@@ -36,6 +39,10 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
            watches, and the page's address. Exit 0 when all OK.
   logs     The last lines of a part's log (default the first part; DEMO_LOG_LINES=200 for more),
            or setup's.
+  selftest Runs up, then measures for --duration seconds (default 60): the demo's own checks,
+           and that every part stayed up (restarts within its limit, its nodes ready at the
+           end). Prints a table of results and PASS or FAIL, writes .demo/selftest.json and
+           leaves the demo running. Exit 0 on pass, 1 on fail; when up fails, up's exit code.
 
   --only STEP[,STEP]  setup: runs exactly those steps, optional ones included.
   --setup SETUP    One of the setups in the demo's setups.toml: which board each of its roles
@@ -46,6 +53,7 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
                    demo with several; it wins over the setup's board for that role. down, status
                    and logs act on the boards up used.
   --set KEY=VALUE  Overrides one of the demo's settings for this run (as SIMA_DEMO_<KEY> does).
+  --duration S     selftest: how long it measures, in seconds.
 
 Exit codes: 0 done, 1 failed or not ready (the message says why and what to do), 2 usage or
 configuration error, 4 a board does not answer, 5 the demo did not come up, 6 Docker is not usable.
@@ -58,10 +66,10 @@ EXIT_UNREACHABLE = 4
 EXIT_NOT_UP = 5
 EXIT_DOCKER = 6
 
-VERBS = ("setup", "up", "down", "status", "logs")
-TAKES_BOARD = ("setup", "up")
-TAKES_SETUP = ("setup", "up")
-TAKES_SETTINGS = ("setup", "up")
+VERBS = ("setup", "up", "down", "status", "logs", "selftest")
+TAKES_BOARD = ("setup", "up", "selftest")
+TAKES_SETUP = ("setup", "up", "selftest")
+TAKES_SETTINGS = ("setup", "up", "selftest")
 
 
 class UsageError(Exception):
@@ -77,6 +85,7 @@ class Args:
     part: str | None = None  # logs: the part (or setup) whose log; None: the first part's
     settings: tuple[tuple[str, str], ...] = ()
     only: tuple[str, ...] = ()  # setup --only: exactly these steps; empty: all but the optional
+    duration: float | None = None  # selftest --duration; None: its default
 
 
 def _option(arg: str, rest: list[str], name: str) -> str:
@@ -99,6 +108,17 @@ def _board_arg(text: str) -> tuple[str | None, str]:
     return role, board
 
 
+def _duration(text: str) -> float:
+    """`--duration`'s value: seconds, a finite number above 0."""
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = math.nan
+    if not (math.isfinite(seconds) and seconds > 0):
+        raise UsageError(f"--duration {text} is not a number of seconds above 0")
+    return seconds
+
+
 def parse(argv: list[str]) -> Args | None:
     """The verb and its options; None when help is asked for."""
     if not argv:
@@ -108,7 +128,7 @@ def parse(argv: list[str]) -> Args | None:
         return None
     if verb not in VERBS:
         raise UsageError(f"unknown command: {verb}")
-    check, setup, boards, part, settings, only = False, None, [], None, [], []
+    check, setup, boards, part, settings, only, duration = False, None, [], None, [], [], None
     while rest:
         arg = rest.pop(0)
         if arg == "--board" or arg.startswith("--board="):
@@ -133,6 +153,10 @@ def parse(argv: list[str]) -> Args | None:
             if not names:
                 raise UsageError("--only needs step names")
             only.extend(names)
+        elif arg == "--duration" or arg.startswith("--duration="):
+            if verb != "selftest":
+                raise UsageError("only selftest takes --duration")
+            duration = _duration(_option(arg, rest, "--duration"))
         elif arg == "--check":
             if verb != "setup":
                 raise UsageError("only setup takes --check")
@@ -149,6 +173,7 @@ def parse(argv: list[str]) -> Args | None:
         part=part,
         settings=tuple(settings),
         only=tuple(only),
+        duration=duration,
     )
 
 

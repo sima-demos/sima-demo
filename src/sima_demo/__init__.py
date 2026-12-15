@@ -1,4 +1,4 @@
-"""Runs the SiMa demos on a DevKit: setup, up, down, status, logs."""
+"""Runs the SiMa demos on a DevKit: setup, up, down, status, logs, selftest."""
 
 from importlib.metadata import version
 
@@ -18,6 +18,7 @@ from sima_demo.parts import (
     ReadyCheck,
     Stop,
 )
+from sima_demo.selftest import Result, Window
 from sima_demo.settings import Setting
 from sima_demo.steps import Problem, StatusPart, Step, StepFailed
 
@@ -39,9 +40,11 @@ __all__ = [
     "Problem",
     "PythonApp",
     "ReadyCheck",
+    "Result",
     "Setting",
     "StatusPart",
     "Step",
     "StepFailed",
     "Stop",
+    "Window",
 ]

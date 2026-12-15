@@ -86,6 +86,7 @@ step that needed it.
 | `./demo.py down` | Stops what `up` started, the last part first. Nothing up is no error. When a board does not answer, `down` stops the other parts, keeps that board's parts in its record, says the demo may still run there and exits 4. |
 | `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`, and its restarts) and per node it watches, and the page's address; exit 0 when all are `OK`. |
 | `./demo.py logs [PART\|setup]` | The last lines of a part's log (default the first part; `DEMO_LOG_LINES=200` for more), or setup's. |
+| `./demo.py selftest [--duration S]` | Runs `up`, then measures for `S` seconds (default 60): the demo's own checks and that every part stayed up. Prints a table of results and `selftest: PASS` or `FAIL`, writes `.demo/selftest.json` and leaves the demo running; exit 0 on pass, 1 on fail, and `up`'s own exit code when `up` failed (see [Selftest](#selftest)). |
 
 Exit codes: 0 done, 1 failed or not ready (the message says why and what to do), 2 usage or
 configuration error, 4 a board does not answer, 5 the demo did not come up, 6 Docker is not usable.
@@ -93,9 +94,9 @@ configuration error, 4 a board does not answer, 5 the demo did not come up, 6 Do
 Ctrl-C while `up` waits for a part leaves what it started running and recorded (`./demo.py status`,
 `./demo.py down`) and exits 130.
 
-`setup` and `up` take `--set KEY=VALUE`, which overrides a setting for this run (see
-[Settings](#settings)). Only one `setup`, `up` or `down` runs in a checkout at a time; a second
-one is refused (`setup --check`, `status` and `logs` take no lock and run any time).
+`setup`, `up` and `selftest` take `--set KEY=VALUE`, which overrides a setting for this run (see
+[Settings](#settings)). Only one `setup`, `up`, `down` or `selftest` runs in a checkout at a time;
+a second one is refused (`setup --check`, `status` and `logs` take no lock and run any time).
 
 ## Parts
 
@@ -162,10 +163,64 @@ stack      OK
 page       http://localhost:8090
 ```
 
+## Selftest
+
+`./demo.py selftest` runs `up` (which changes nothing when the demo already runs with the same
+settings), then measures over a window of `--duration` seconds (default 60). A demo adds its own
+checks as functions of the context and the window that return a list of results:
+
+```python
+import time
+
+from sima_demo import Context, Demo, Result, Window
+
+
+def frame_rate(ctx: Context, window: Window) -> list[Result]:
+    began, first = time.monotonic(), read_frame_count(ctx)  # the demo's own measurement
+    window.wait_end()
+    fps = (read_frame_count(ctx) - first) / (time.monotonic() - began)
+    return [Result("frame rate", f"{fps:.1f} fps", ">= 25 fps", fps >= 25)]
+
+
+demo = Demo("my-stack", parts=[...], steps=[...], selftest=[frame_rate])
+```
+
+`Result(name, value, limit, ok, detail="")` is one row of the table: text, and whether it passed.
+The checks run at the same time, so one can probe the page for the whole window while another
+reads the board's statistics after it. `window` has `duration_s`, `host_start` (the host's clock
+at the start, in epoch seconds), `board_start` (each role's board clock then, from `date
++%s.%N`; `None` when it could not be read) and `wait_end()`, which returns at the window's end
+(at once after it). A check counts what it measured over the time it measured it, as above: it
+starts a moment after the window. A check that raises (or calls `sys.exit`), or returns something
+else than a list of `Result`, is a failed row named after the function, with the error in one
+line; so is one that has not returned 5 s after the window's end, which selftest leaves behind.
+
+Every demo gets the library's own check, also one without checks of its own: each part stayed up
+through the window, with no more restarts than the part's `max_restarts` (default 0), and its
+`LogLines` nodes are all ready at the end. A part with `LogLines` counts its nodes' restarts and
+fails on a crash loop; a container must be the same running container at the end (Docker's
+restart count is shown); any other part must have the same processes.
+
+```text
+selftest: measuring for 60 s
+ok    frame rate         29.8 fps    >= 25 fps
+ok    gateway stayed up  0 restarts  <= 0
+FAIL  stack stayed up    3 restarts  <= 1
+selftest: FAIL
+```
+
+`selftest` exits 0 when every row passed and 1 when one failed; 4 when a board does not answer.
+When `up` fails, nothing is checked and `selftest` exits as `up` would have (5 when a part did not
+come up, 1 when setup is not complete, ...). Ctrl-C ends it at once (130). The demo keeps running
+either way, so what was measured can be looked at (`./demo.py status`, `./demo.py logs`).
+`.demo/selftest.json` has the start, the window's length, the setup, the verdict (`pass`) and every
+result; after a failed `up` or a Ctrl-C, `pass` is false, there are no results and `error` says
+why (it is null otherwise), so the file never shows an earlier run's pass.
+
 ## Boards
 
-`setup` and `up` take `--board` (and `--setup`, see [Setups](#setups)); `down`, `status` and
-`logs` act on the boards `up` used, as recorded in `.demo/up.json`.
+`setup`, `up` and `selftest` take `--board` (and `--setup`, see [Setups](#setups)); `down`,
+`status` and `logs` act on the boards `up` used, as recorded in `.demo/up.json`.
 
 A demo runs on one board unless it names roles: `Demo(..., roles=("stage0", "stage1"))` (role
 names are lower case letters, digits and `_`). A demo that names none has one role, `board`. The

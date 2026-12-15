@@ -41,17 +41,20 @@ from sima_demo.parts import (
     start_command,
     stop_part,
 )
-from sima_demo.readiness import ReadyHold, log_state, read_log_and_processes
+from sima_demo.readiness import LogState, ReadyHold, log_state, read_log_and_processes
 from sima_demo.remote import BoardUnreachable
 from sima_demo.state import APP_PART, Failing, PageCertificateMismatch
 from sima_demo.steps import StepFailed
 
 __all__ = [
     "DOWN_UNREACHABLE",
+    "Liveness",
     "Look",
     "Placed",
     "Watch",
     "called",
+    "crash_loop_reason",
+    "liveness",
     "not_stopped",
     "runs_for",
     "tail",
@@ -192,6 +195,44 @@ class Placed:
 
 # --- readiness ------------------------------------------------------------------------------------
 
+LogRead = tuple[list[str], dict[int, str], float]  # what read_log_and_processes returns
+
+
+@dataclass(frozen=True)
+class Liveness:
+    """Whether a part runs, at one look: for a part with `LogLines`, its processes and its log
+    (`reads`, one for each LogLines by its index in `ready`: lines, processes and its machine's
+    clock); else its container of this up (`restarts` is Docker's count) or its processes.
+    `same` is what stays the same while it runs on: its container's id or its processes (None
+    for a LogLines part, whose nodes may restart)."""
+
+    alive: bool
+    restarts: int = 0
+    same: str | tuple[int, ...] | None = None
+    reads: dict[int, LogRead] = field(default_factory=dict)
+
+
+def liveness(placed: Placed) -> Liveness:
+    """One look at whether `placed` runs. Raises BoardUnreachable when its board does not
+    answer."""
+    part = placed.part
+    reads = {
+        index: read_log_and_processes(
+            placed.shell, part_log(placed.ctx, part), placed.instance, part.name
+        )
+        for index, check in enumerate(part.ready)
+        if isinstance(check, LogLines)
+    }
+    if reads:
+        return Liveness(all(processes for _, processes, _ in reads.values()), reads=reads)
+    if placed.is_container:
+        state = container_state(placed.ctx, part.name)
+        if state is None:
+            return Liveness(False)
+        return Liveness(runs_for(state, placed.instance), state.restarts, state.id)
+    pids = tuple(part_pids(placed.shell, placed.instance, part.name))
+    return Liveness(bool(pids), same=pids)
+
 
 @dataclass
 class Look:
@@ -251,22 +292,9 @@ class Watch:
         ready (up's wait), without it ready nodes are ready (status). Raises BoardUnreachable
         when its board does not answer."""
         placed, part = self.placed, self.placed.part
-        reads = {}
-        for index, check in enumerate(part.ready):
-            if isinstance(check, LogLines):
-                log = part_log(placed.ctx, part)
-                reads[index] = read_log_and_processes(placed.shell, log, placed.instance, part.name)
-        if reads:
-            alive = all(processes for _, processes, _ in reads.values())
-            restarts = 0
-        elif placed.is_container:
-            state = container_state(placed.ctx, part.name)
-            alive = runs_for(state, placed.instance)
-            restarts = state.restarts if state is not None else 0
-        else:
-            alive, restarts = placed.running(), 0
-        look = Look(alive, restarts=restarts)
-        if not alive:
+        live = liveness(placed)
+        look = Look(live.alive, restarts=live.restarts)
+        if not live.alive:
             return look
         for index, check in enumerate(part.ready):
             if isinstance(check, PageHealth):
@@ -278,7 +306,7 @@ class Watch:
                     answer = "no answer" if status is None else f"answers {status}"
                     look.pending.append(f"{url} ({answer})")
             elif isinstance(check, LogLines):
-                self._nodes(look, index, check, reads[index], hold=hold)
+                self._nodes(look, index, check, live.reads[index], hold=hold)
             elif isinstance(check, ReadyCheck):
                 with demo_code(f"part {part.name}'s ready check"):
                     missing = check.fn(placed.ctx)
@@ -304,9 +332,7 @@ class Watch:
             look.nodes.append((node.name, text, node.restarts))
         if state.crash_loop:
             look.crashed = state.last_lines
-            look.failing = (
-                f"crash loop: {state.deaths_in_window} process deaths in {check.window_s:g} s"
-            )
+            look.failing = crash_loop_reason(state, check)
             return
         waiting = [node.name for node in state.nodes if not node.ready]
         held = self._holds[index].update(state, now)
@@ -314,6 +340,11 @@ class Watch:
             look.pending.append(f"the nodes {', '.join(waiting)}")
         elif hold and not held:
             look.pending.append(f"the nodes to stay ready for {check.hold_s:g} s")
+
+
+def crash_loop_reason(state: LogState, check: LogLines) -> str:
+    """What a crash loop that `log_state` found for `check` is, as messages say it."""
+    return f"crash loop: {state.deaths_in_window} process deaths in {check.window_s:g} s"
 
 
 def wait_ready(placed: Placed) -> None:
