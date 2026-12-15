@@ -1,13 +1,16 @@
 """A demo and its verbs: setup, up, down, status and logs, as today's demo.sh has them.
 
-A demo's `demo.py` builds one `Demo` (its name, board app, steps and settings) and calls
-`demo.main()`. `up` records the board, the checkout's layout there and the mark (`DEMO_INSTANCE`)
-it gives the app in `.demo/up.json` before it starts anything, so `down`, `status` and `logs` act
-on what `up` used, never on what the board looks like now.
+A demo's `demo.py` builds one `Demo` (its name, board app, roles, steps and settings) and calls
+`demo.main()`. `up` records the setup, each role's board, the checkout's layout there and the mark
+(`DEMO_INSTANCE`) it gives the app in `.demo/up.json` before it starts anything, so `down`,
+`status` and `logs` act on what `up` used, never on what the boards look like now. The app runs
+on the demo's first role.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import secrets
@@ -16,9 +19,9 @@ import stat
 import sys
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import NoReturn
 
@@ -48,6 +51,7 @@ from sima_demo.context import (
     demo_code,
     refuse_a_given_demo_folder,
 )
+from sima_demo.names import NAME
 from sima_demo.remote import (
     COPY_EXCLUDES,
     DEMO_NAME,
@@ -66,8 +70,14 @@ from sima_demo.settings import (
     load_local,
     resolve_settings,
 )
+from sima_demo.setups import SETUPS_FILE, Resolved, load_setups, resolve_roles
 from sima_demo.state import (
+    APP_PART,
+    HOST,
+    V1_VERSION,
+    BoardRecord,
     Failing,
+    PartRecord,
     StateError,
     UpRecord,
     app_pids,
@@ -95,7 +105,6 @@ APP_LOG = "logs/app.log"  # in the app's state folder
 DOWN_UNREACHABLE = "DOWN (the board does not answer)"
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")  # up sets these
-SETTING_KEY = re.compile(r"[a-z0-9_]+")  # so that SIMA_DEMO_<KEY upper-cased> names one setting
 # What preparing the board side in up (the .demo's owner, the base) can fail with.
 PREPARE_ERRORS = (BoardError, BoardUnreachable, CommandFailed, OSError, StepFailed, UnsafeDelete)
 
@@ -131,6 +140,30 @@ def describe(board: Board) -> str:
     return f"{board.name} ({target})" if board.name else target
 
 
+def describe_boards(boards: Mapping[str, Board]) -> str:
+    """The boards of a demo's roles: one role's as `describe` has it, several with their role."""
+    if len(boards) == 1:
+        [board] = boards.values()
+        return describe(board)
+    return ", ".join(f"{role} {describe(board)}" for role, board in boards.items())
+
+
+def _with_setup(name: str | None) -> str:
+    return "without a setup" if name is None else f"with the setup {name}"
+
+
+def app_fingerprint(pushed: str | None, settings: Mapping[str, str]) -> str:
+    """The app part's fingerprint: what an `up` compares to keep the app running (the copied
+    checkout's fingerprint, the settings)."""
+    text = json.dumps({"pushed": pushed, "settings": dict(settings)}, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def app_board(record: UpRecord) -> BoardRecord:
+    """The board record of the role the app runs on."""
+    return record.boards[record.part(APP_PART).where]
+
+
 def same_board(one: Board, other: Board) -> bool:
     return (one.user, one.host, one.port, one.folder) == (
         other.user,
@@ -145,7 +178,9 @@ class Demo:
     `board/<app>/`), the steps setup runs in order and the settings they and `env` read. The
     app's page answers on `page_port`, over HTTPS when the demo gives its certificate
     (`page_cert`, a path in the checkout such as `tls/cert.pem`). The board's Python (`python`)
-    is a path, or a function of the context for one that depends on the board (`ctx.python`)."""
+    is a path, or a function of the context for one that depends on the board (`ctx.python`).
+    `roles` name the boards the demo runs on (setups.toml maps them to boards); the app runs on
+    the first."""
 
     def __init__(
         self,
@@ -162,6 +197,7 @@ class Demo:
         stop_timeout_s: int = 30,
         status_parts: list[StatusPart] | None = None,
         python: str | Callable[[Context], str] = DEFAULT_PYTHON,
+        roles: Sequence[str] = ("board",),
     ):
         if not DEMO_NAME.fullmatch(name):
             raise ValueError(
@@ -172,14 +208,24 @@ class Demo:
             raise ValueError(f"the app {app!r} is not a Python module name")
         if not callable(python):
             check_python(python)
+        if isinstance(roles, str) or not roles:
+            raise ValueError(f"roles is a list of role names, not {roles!r}")
+        for role in roles:
+            if not (isinstance(role, str) and NAME.fullmatch(role)) or role == HOST:
+                raise ValueError(
+                    f"the role {role!r} is not a role name (a-z, 0-9 and '_', not {HOST})"
+                )
+        if len(set(roles)) != len(roles):
+            raise ValueError(f"the roles {', '.join(roles)} name a role twice")
         for key in [*(settings or {}), *(removed or {})]:
-            if not (isinstance(key, str) and SETTING_KEY.fullmatch(key)):
+            if not (isinstance(key, str) and NAME.fullmatch(key)):
                 raise ValueError(
                     f"the setting {key!r} is not a setting name (a-z, 0-9 and '_', so that "
                     f"{SETTINGS_ENV_PREFIX}<KEY> sets it)"
                 )
         self.name = name
         self.app = app
+        self.roles = tuple(roles)
         self.steps: list[Step] = []
         for step in steps:
             self._add(step)
@@ -342,28 +388,52 @@ class _Session:
 
     # --- contexts ----------------------------------------------------------------------------
 
-    def _board(self) -> Board:
+    def _resolve(self) -> Resolved:
+        """The setup and each role's board of this run (setup and up): from `--setup`,
+        `--board`, demo.local.toml's setup and setups.toml, else the pairing."""
         env = self.host.environ
-        return resolve_board(
-            self.args.board,
+        resolve = partial(
+            resolve_board,
             pairing=self.host.pairing_file,
             boards_files=boards_files(env, self.host.checkout),
             env=env,
             runner=self.host.runner,
         )
+        return resolve_roles(
+            self.demo.roles,
+            setup_arg=self.args.setup,
+            board_args=self.args.boards,
+            local_setup=self.local.setup,
+            setups=load_setups(self.host.checkout / SETUPS_FILE, self.demo.roles),
+            resolve=resolve,
+        )
 
-    def _context(self, board: Board, settings: Mapping[str, str]) -> Context:
-        return Context(self.demo, self.host, board, settings, local=self.local)
+    def _context(self, resolved: Resolved, settings: Mapping[str, str]) -> Context:
+        """The context of the demo's first role, where the app runs."""
+        return Context(
+            self.demo,
+            self.host,
+            resolved.boards,
+            settings,
+            setup=resolved.setup,
+            local=self.local,
+        )
 
     def _recorded(self, record: UpRecord) -> Context:
-        """The context up used: its board, layout and settings (a later --set changes none)."""
+        """The context up used for the app: its role's board, every role's layout, the setup and
+        the settings, as recorded (a later --set or setups.toml changes none)."""
         settings = {**self.demo.settings, **record.settings}
         return Context(
             self.demo,
             self.host,
-            record.board,
+            {role: board.board for role, board in record.boards.items()},
             settings,
-            layout=Layout.of_record(record),
+            role=record.part(APP_PART).where,
+            setup=record.setup,
+            layouts={
+                role: Layout.of_record(board, boards=len(record.boards))
+                for role, board in record.boards.items()
+            },
         )
 
     def _forget(self) -> None:
@@ -372,17 +442,17 @@ class _Session:
     # --- setup -------------------------------------------------------------------------------
 
     def setup(self) -> int:
-        board = self._board()
+        resolved = self._resolve()
         if self.args.check:
-            ctx = self._context(board, self._settings_over(load_up(self.up_file)))
-            self.host.say(f"setup --check on {describe(board)}:")
+            ctx = self._context(resolved, self._settings_over(load_up(self.up_file)))
+            self.host.say(f"setup --check on {describe_boards(resolved.boards)}:")
             if self._run_setup(ctx, fix=False):
                 return EXIT_UNREACHABLE if self.board_silent else EXIT_FAILED
             self.host.say("ready")
             return 0
         refuse_a_given_demo_folder(self.host)
         with checkout_lock(self.state):
-            ctx = self._context(board, self._settings_over(load_up(self.up_file)))
+            ctx = self._context(resolved, self._settings_over(load_up(self.up_file)))
             if self._run_setup(ctx, fix=True):
                 raise self._incomplete("fix what is listed above, then run it again")
         self.host.say("setup done: ./demo.py up starts the demo")
@@ -394,7 +464,8 @@ class _Session:
         left = False
         if fix:
             now = datetime.now().astimezone().isoformat(timespec="seconds")
-            ctx.log_setup(f"\n--- {now}: ./demo.py {self.args.verb} on {describe(ctx.board)}")
+            on = describe_boards(ctx.boards)
+            ctx.log_setup(f"\n--- {now}: ./demo.py {self.args.verb} on {on}")
         for step in self.demo.steps:
             problem = self._check(ctx, step)
             if problem is not None and fix:
@@ -453,13 +524,13 @@ class _Session:
     # --- up ----------------------------------------------------------------------------------
 
     def up(self) -> int:
-        board = self._board()
+        resolved = self._resolve()
         refuse_a_given_demo_folder(self.host)
         with checkout_lock(self.state):
             record = load_up(self.up_file)
-            if record is not None and not same_board(record.board, board):
-                raise Failed(f"the demo is up on {describe(record.board)}: ./demo.py down first")
-            ctx = self._context(board, self._settings_over(record))
+            if record is not None:
+                self._refuse_another(record, resolved)
+            ctx = self._context(resolved, self._settings_over(record))
             if self._run_setup(ctx, fix=True):
                 raise self._incomplete("fix what is listed above, then run ./demo.py up again")
             self._python(ctx)  # a demo's mistake fails before anything changes
@@ -470,7 +541,7 @@ class _Session:
                     pids = app_pids(recorded.remote, record.instance)
                 except BoardUnreachable:
                     raise Unreachable(
-                        f"the board does not answer at {describe(record.board)}: the demo may "
+                        f"the board does not answer at {describe(recorded.board)}: the demo may "
                         "still run there; ./demo.py status, or ./demo.py down when it answers"
                     ) from None
                 if pids:
@@ -490,11 +561,30 @@ class _Session:
             self._wait_ready(ctx, record)
         return 0
 
+    def _refuse_another(self, record: UpRecord, resolved: Resolved) -> None:
+        """Fail when the demo is up on other boards or with another setup than `resolved`; a
+        record of sima-demo v0.2 has no setup, so only its board counts."""
+        boards = {role: board.board for role, board in record.boards.items()}
+        if boards.keys() != resolved.boards.keys() or not all(
+            same_board(board, resolved.boards[role]) for role, board in boards.items()
+        ):
+            raise Failed(f"the demo is up on {describe_boards(boards)}: ./demo.py down first")
+        if record.version == V1_VERSION:
+            return  # sima-demo v0.2 knew no setups: the same boards are the same demo
+        recorded = None if record.setup is None else record.setup.name
+        setup = None if resolved.setup is None else resolved.setup.name
+        if recorded != setup:
+            raise Failed(f"the demo is up {_with_setup(recorded)}: ./demo.py down first")
+
     def _why_restart(self, record: UpRecord, settings: Mapping[str, str]) -> str | None:
         """Why the app `record` started cannot be kept running (what up says before it stops
-        it), None when it can: the checkout up copied changed since, or the settings (`settings`,
-        what this up runs with) did."""
-        checkout = record.mode == "copy" and record.pushed != copy_fingerprint(
+        it), None when it can: an older sima-demo started it (its record has no fingerprint of
+        the app), the checkout up copied changed since, or the settings (`settings`, what this
+        up runs with) did."""
+        if not record.part(APP_PART).fingerprint:
+            return "the demo was started by an older sima-demo: starting it again"
+        board = app_board(record)
+        checkout = board.mode == "copy" and board.pushed != copy_fingerprint(
             self.host.checkout, COPY_EXCLUDES
         )
         changed = record.settings != dict(settings)
@@ -512,7 +602,13 @@ class _Session:
     def _start(self, ctx: Context, own_env: Mapping[str, str]) -> UpRecord:
         """Copy (copy mode), give the board user the app's folder (nfs, as root), place the
         base, record and start the app with `own_env` (the demo's env, evaluated by the caller
-        before anything changes)."""
+        before anything changes). The record has every role's board and where the demo lives
+        there, which is asked before anything changes."""
+        others = {
+            role: self._board_record(ctx.for_role(role), None, None)
+            for role in ctx.boards
+            if role != ctx.role
+        }
         pushed = transport = None
         if ctx.mode == "copy":
             pushed = copy_fingerprint(self.host.checkout, COPY_EXCLUDES)
@@ -534,15 +630,13 @@ class _Session:
             raise _failure(error)(
                 f"could not place the board-side base in {ctx.base_dir}: {error}"
             ) from error
+        own = self._board_record(ctx, transport, pushed)
         record = UpRecord(
             instance=f"{int(time.time())}-{os.getpid()}-{secrets.randbelow(1 << 16)}",
-            board=ctx.board,
-            mode=ctx.mode,
-            board_dir=ctx.board_dir,
-            state_dir=ctx.state_dir,
-            transport=transport,
+            setup=ctx.setup,
+            boards={role: own if role == ctx.role else others[role] for role in ctx.boards},
+            parts=[PartRecord(APP_PART, ctx.role, app_fingerprint(pushed, ctx.settings))],
             started=datetime.now().astimezone().isoformat(timespec="seconds"),
-            pushed=pushed,
             settings=dict(ctx.settings),
         )
         save_up(self.up_file, record)  # before anything starts: down finds what did
@@ -555,6 +649,9 @@ class _Session:
             ) from error
         self.host.say(f"started the app on {ctx.board.host}")
         return record
+
+    def _board_record(self, ctx: Context, transport: str | None, pushed: str | None) -> BoardRecord:
+        return BoardRecord(ctx.board, ctx.mode, ctx.board_dir, ctx.state_dir, transport, pushed)
 
     def _python(self, ctx: Context) -> str:
         try:
@@ -581,15 +678,15 @@ class _Session:
             "DEMO_INSTANCE": record.instance,
             **own_env,
             "DEMO_PORT": str(self.demo.page_port),
-            "DEMO_STATE_DIR": record.state_dir,
+            "DEMO_STATE_DIR": ctx.state_dir,
         }
         assignments = " ".join(f"{name}={q(value)}" for name, value in env.items())
         python_path = f'PYTHONPATH={q(ctx.base_dir)}"${{PYTHONPATH:+:$PYTHONPATH}}"'
-        logs = f"{record.state_dir}/logs"
-        log = q(f"{record.state_dir}/{APP_LOG}")
-        header = q(f"--- {record.started}: ./demo.py up on {describe(record.board)}")
+        logs = f"{ctx.state_dir}/logs"
+        log = q(f"{ctx.state_dir}/{APP_LOG}")
+        header = q(f"--- {record.started}: ./demo.py up on {describe(ctx.board)}")
         return (
-            f"cd {q(record.board_dir + '/board')} || exit 1; "
+            f"cd {q(ctx.board_dir + '/board')} || exit 1; "
             f"mkdir -p -- {q(logs)} || exit 1; "
             f"printf '\\n%s\\n' {header} >> {log}; "
             f"env {assignments} {python_path} "
@@ -650,7 +747,7 @@ class _Session:
                 self.host.say("nothing is up")
                 return 0
             ctx = self._recorded(record)
-            pids = self._pids_or_fail(ctx, record)
+            pids = self._pids_or_fail(ctx, record.instance)
             if pids:
                 self._stop(ctx, record, pids)
             self._forget()
@@ -663,11 +760,11 @@ class _Session:
             "./demo.py down again"
         )
 
-    def _pids_or_fail(self, ctx: Context, record: UpRecord) -> list[int]:
+    def _pids_or_fail(self, ctx: Context, instance: str) -> list[int]:
         try:
-            return app_pids(ctx.remote, record.instance)
+            return app_pids(ctx.remote, instance)
         except BoardUnreachable:
-            raise self._unreachable(record.board) from None
+            raise self._unreachable(ctx.board) from None
 
     def _stop(self, ctx: Context, record: UpRecord, pids: list[int]) -> None:
         """TERM, up to stop_timeout_s for the app to end, then KILL; fails unless it is gone."""
@@ -701,8 +798,9 @@ class _Session:
         ctx = self._recorded(record)
         app = self._app_status(ctx, record)
         parts = [(part.name, self._part_status(ctx, part)) for part in self.demo.status_parts]
-        checkout = f"{record.mode} ({record.transport})" if record.transport else record.mode
-        self._line("board", describe(record.board))
+        board = app_board(record)
+        checkout = f"{board.mode} ({board.transport})" if board.transport else board.mode
+        self._line("board", describe_boards(ctx.boards))
         self._line("checkout", checkout)
         self._line("app", app)
         for name, state in parts:
@@ -754,19 +852,20 @@ class _Session:
         """The app's last `lines` log lines: on the host unless up copied the checkout."""
         if record is None:
             return _tail(Path(Layout.nfs(str(self.host.checkout)).state_dir, APP_LOG), lines, "app")
-        if record.mode == "nfs":
-            return _tail(Path(record.state_dir, APP_LOG), lines, "app")
-        path = f"{record.state_dir}/{APP_LOG}"
+        board = app_board(record)
+        if board.mode == "nfs":
+            return _tail(Path(board.state_dir, APP_LOG), lines, "app")
+        path = f"{board.state_dir}/{APP_LOG}"
         ctx = self._recorded(record)
         try:
             result = ctx.remote.run(f"tail -n {lines} -- {shlex.quote(path)}", check=False)
         except BoardUnreachable:
             raise Unreachable(
-                f"the board does not answer at {record.board.host}: the app's log is there, in "
+                f"the board does not answer at {board.board.host}: the app's log is there, in "
                 f"{path}"
             ) from None
         if result.returncode != 0:
-            raise Failed(f"no app log yet on {record.board.ssh_target} ({path})")
+            raise Failed(f"no app log yet on {board.board.ssh_target} ({path})")
         return result.stdout
 
 

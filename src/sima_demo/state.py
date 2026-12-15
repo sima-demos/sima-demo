@@ -1,8 +1,9 @@
 """What `up` leaves behind on the host (the record, the lock) and how it finds the app again.
 
-The record is `.demo/up.json`: the board `up` used, where the app runs there and the mark
-(`DEMO_INSTANCE`) it gave the app, so `status` and `down` act on the board and folder `up` used and
-find the app by its mark even when `up` was cut short.
+The record is `.demo/up.json`: the setup `up` used, each role's board and where the demo lives
+there, the parts it started and the mark (`DEMO_INSTANCE`) it gave them, so `status` and `down`
+act on the boards and folders `up` used and find the app by its mark even when `up` was cut
+short. sima-demo v0.2 wrote a record of one board without a `version` (v1), which still reads.
 """
 
 from __future__ import annotations
@@ -20,13 +21,15 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal, Protocol, TextIO
 
-from sima_demo.boards import Board, BoardError, check_board
+from sima_demo.boards import Board, BoardError, check_address, check_board
+from sima_demo.names import NAME
 from sima_demo.remote import Remote
 from sima_demo.safety import UnsafeDelete, check_delete_root
+from sima_demo.setups import Setup
 
 INSTANCE = re.compile(r"[A-Za-z0-9-]+")
 HEALTH_TIMEOUT = 3  # seconds
@@ -41,6 +44,13 @@ class Fetch(Protocol):
     def __call__(self, url: str, *, cafile: str | None = None) -> str: ...
 
 
+def stop_by_hand(boards: int) -> str:
+    """What to do about a record that cannot be used, for a demo on `boards` boards."""
+    if boards > 1:
+        return "stop the demo's processes on its boards by hand"
+    return "stop the app on the board by hand"
+
+
 class StateError(Exception):
     """The up record is unusable or another command holds the checkout; the message says what."""
 
@@ -50,17 +60,57 @@ class PageCertificateError(StateError):
     there: not a page that is still starting."""
 
 
+RECORD_VERSION = 2
+V1_VERSION = 1  # sima-demo v0.2's record, which has no `version`; read, never written
+V1_ROLE = "board"  # the one role of a v1 record
+V1_MODES = ("nfs", "copy")
+APP_PART = "app"  # the part that runs the demo's board app (`Demo(name, app)`)
+HOST = "host"  # where a part runs that runs on the host, not on a role's board
+MODES = ("nfs", "copy", "none")
+
+
+@dataclass(frozen=True)
+class BoardRecord:
+    """One role's board as `up` used it, and where the demo lives there."""
+
+    board: Board
+    mode: Literal["nfs", "copy", "none"]  # none: nothing of the checkout is on the board
+    board_dir: str | None  # the checkout as the board sees it (None in mode none)
+    state_dir: str  # where the board writes its state: beside the copy, or in the checkout's .demo
+    transport: str | None  # copy mode: how up copied the checkout
+    pushed: str | None  # copy mode: `copy_fingerprint` of the checkout up copied
+
+
+@dataclass(frozen=True)
+class PartRecord:
+    """A part `up` started: where (a role, or the host) and the fingerprint of what it started,
+    which the next `up` compares to keep it running; "" matches nothing, so it starts again."""
+
+    name: str
+    where: str
+    fingerprint: str
+    container: str | None = None
+
+
 @dataclass(frozen=True)
 class UpRecord:
     instance: str
-    board: Board
-    mode: Literal["nfs", "copy"]
-    board_dir: str  # where the app runs on the board
-    state_dir: str  # where the board writes its state: beside the copy, or in the checkout's .demo
-    transport: str | None
+    setup: Setup | None  # the setup up used, as it was then; None without one
+    boards: dict[str, BoardRecord]  # by role
+    parts: list[PartRecord]
     started: str
-    pushed: str | None = None  # copy mode: `copy_fingerprint` of the checkout up copied
-    settings: dict[str, str] = field(default_factory=dict)  # the demo's settings at up
+    settings: dict[str, str]  # the demo's settings at up
+    version: int = RECORD_VERSION  # V1_VERSION when read from a v0.2 record
+
+    def part(self, name: str) -> PartRecord:
+        """The recorded part `name`; StateError when the record has none."""
+        for part in self.parts:
+            if part.name == name:
+                return part
+        raise StateError(
+            f"the up record has no part {name}: remove .demo/up.json and "
+            f"{stop_by_hand(len(self.boards))}"
+        )
 
 
 @dataclass(frozen=True)
@@ -152,13 +202,42 @@ def _settings(data: dict) -> dict[str, str]:
     return dict(settings)
 
 
-def _parse(data: object) -> UpRecord:
-    if not isinstance(data, dict) or not isinstance(data.get("board"), dict):
-        raise ValueError("not a record")
-    board = data["board"]
+def _setup(data: object, roles: dict[str, BoardRecord]) -> Setup | None:
+    """The recorded setup: a name and label, the host's address (checked as the setups file's
+    is: it goes into commands), a board for each of the record's roles and text options."""
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("setup is not a table")
+    mapping, options = data.get("roles"), data.get("options")
+    if not isinstance(mapping, dict) or sorted(mapping) != sorted(roles):
+        raise ValueError("the setup does not map the record's roles")
+    if not isinstance(options, dict):
+        raise ValueError("the setup's options are not a table")
+    host_address = _text(data, "host_address", optional=True)
+    if host_address is not None:
+        try:
+            check_address(host_address, "the setup's host_address")
+        except BoardError as error:
+            raise ValueError(str(error)) from error
+    return Setup(
+        name=_text(data, "name"),
+        label=_text(data, "label"),
+        host_address=host_address,
+        roles={role: _text(mapping, role) for role in mapping},
+        options={key: _text(options, key) for key in options},
+    )
+
+
+def _board(data: dict, modes: tuple[str, ...] = MODES) -> BoardRecord:
+    """One role's board record (a v1 record's top level is one); its board goes into ssh
+    commands and its folders into deletes, so both are checked as `up` checked them."""
+    board = data.get("board")
+    if not isinstance(board, dict):
+        raise ValueError("board is not a table")
     mode = data.get("mode")
-    if mode not in ("nfs", "copy"):
-        raise ValueError(f"mode {mode!r} is neither nfs nor copy")
+    if mode not in modes:
+        raise ValueError(f"mode {mode!r} is not one of {', '.join(modes)}")
     try:
         checked = check_board(
             Board(
@@ -172,18 +251,84 @@ def _parse(data: object) -> UpRecord:
                 link_address=_text(board, "link_address", optional=True),
             )
         )
-        instance = check_instance(_text(data, "instance"))
-    except (BoardError, StateError) as error:
+    except BoardError as error:
         raise ValueError(str(error)) from error
-    return UpRecord(
-        instance=instance,
+    if mode == "none":
+        if data.get("board_dir") is not None:
+            raise ValueError("board_dir is set without a checkout on the board (mode none)")
+        board_dir = None
+    else:
+        board_dir = _path(data, "board_dir")  # the app's checkout: nfs may see it at /demo
+    return BoardRecord(
         board=checked,
         mode=mode,
-        board_dir=_path(data, "board_dir"),  # the app's checkout: nfs may see it at /demo
+        board_dir=board_dir,
         state_dir=_folder(data, "state_dir"),
         transport=_text(data, "transport", optional=True),
-        started=_text(data, "started"),
         pushed=_text(data, "pushed", optional=True),
+    )
+
+
+def _part(data: object, roles: dict[str, BoardRecord]) -> PartRecord:
+    if not isinstance(data, dict):
+        raise ValueError("a part is not a table")
+    name, where = _text(data, "name"), _text(data, "where")
+    if where != HOST and where not in roles:
+        raise ValueError(f"part {name} runs on {where!r}, which is neither the host nor a role")
+    return PartRecord(
+        name=name,
+        where=where,
+        fingerprint=_text(data, "fingerprint"),
+        container=_text(data, "container", optional=True),
+    )
+
+
+def _parse(data: object) -> UpRecord:
+    if not isinstance(data, dict):
+        raise ValueError("not a record")
+    try:
+        instance = check_instance(_text(data, "instance"))
+    except StateError as error:
+        raise ValueError(str(error)) from error
+    if "version" not in data:  # sima-demo v0.2: one board, the app on it
+        return UpRecord(
+            instance=instance,
+            setup=None,
+            boards={V1_ROLE: _board(data, V1_MODES)},
+            parts=[PartRecord(APP_PART, V1_ROLE, fingerprint="")],
+            started=_text(data, "started"),
+            settings=_settings(data),
+            version=V1_VERSION,
+        )
+    version = data["version"]
+    if type(version) is not int or version != RECORD_VERSION:
+        raise ValueError(f"version {version!r}: written by another sima-demo version")
+    tables = data.get("boards")
+    if not isinstance(tables, dict) or not tables:
+        raise ValueError("boards is not a table of roles")
+    boards = {}
+    for role, table in tables.items():
+        if not NAME.fullmatch(role):
+            raise ValueError(f"{role!r} is not a role name")
+        if not isinstance(table, dict):
+            raise ValueError(f"the board of {role} is not a table")
+        try:
+            boards[role] = _board(table)
+        except ValueError as error:
+            raise ValueError(f"the board of {role}: {error}") from error
+    parts = data.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("parts is not a list of parts")
+    parts = [_part(part, boards) for part in parts]
+    for part in parts:
+        if part.name == APP_PART and part.where not in boards:
+            raise ValueError(f"the app runs on {part.where!r}, which is no role of the record")
+    return UpRecord(
+        instance=instance,
+        setup=_setup(data.get("setup"), boards),
+        boards=boards,
+        parts=parts,
+        started=_text(data, "started"),
         settings=_settings(data),
     )
 
@@ -196,11 +341,15 @@ def load_up(path: Path) -> UpRecord | None:
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as error:
-        raise StateError(_damaged(path, str(error))) from error
+        raise StateError(_damaged(path, str(error), 1)) from error
     try:
-        return _parse(json.loads(text))
+        data = json.loads(text)
     except ValueError as error:  # json.JSONDecodeError is one
-        raise StateError(_damaged(path, str(error))) from error
+        raise StateError(_damaged(path, str(error), 1)) from error
+    try:
+        return _parse(data)
+    except ValueError as error:
+        raise StateError(_damaged(path, str(error), _boards_in(data))) from error
 
 
 def forget_up(path: Path, last: Path) -> None:
@@ -212,8 +361,15 @@ def forget_up(path: Path, last: Path) -> None:
         pass
 
 
-def _damaged(path: Path, why: str) -> str:
-    return f"{path} is damaged ({why}): remove it and stop the app on the board by hand"
+def _damaged(path: Path, why: str, boards: int) -> str:
+    return f"{path} is damaged ({why}): remove it and {stop_by_hand(boards)}"
+
+
+def _boards_in(data: object) -> int:
+    """How many boards a record that could not be read names: those of its boards table, else
+    one (a v1 record's)."""
+    boards = data.get("boards") if isinstance(data, dict) else None
+    return len(boards) if isinstance(boards, dict) and boards else 1
 
 
 @contextmanager

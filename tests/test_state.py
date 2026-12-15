@@ -4,6 +4,7 @@ import ssl
 import subprocess
 import threading
 from contextlib import contextmanager
+from dataclasses import fields
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -14,9 +15,12 @@ from fakes import FakeBoard
 from sima_demo.boards import Board
 from sima_demo.context import Layout
 from sima_demo.remote import BoardUnreachable, Remote
+from sima_demo.setups import Setup
 from sima_demo.state import (
+    BoardRecord,
     Failing,
     PageCertificateError,
+    PartRecord,
     StateError,
     UpRecord,
     app_pids,
@@ -28,17 +32,27 @@ from sima_demo.state import (
 )
 
 BOARD = Board(host="board.local", user="sima", port=2222, folder="/data/demos", name="lab")
+BOARD_FIELDS = {item.name for item in fields(BoardRecord)}
 
 
 def record(**changes) -> UpRecord:
-    values = dict(
-        instance="abc-123",
+    """A v2 record of one role, `board`; `changes` to a BoardRecord field change its board's."""
+    on_board = {key: changes.pop(key) for key in list(changes) if key in BOARD_FIELDS}
+    board = dict(
         board=BOARD,
         mode="copy",
         board_dir="/home/sima/sima-demo/app/checkout",
         state_dir="/home/sima/sima-demo/app/state",
         transport="rsync",
+        pushed=None,
+    )
+    values = dict(
+        instance="abc-123",
+        setup=None,
+        boards={"board": BoardRecord(**{**board, **on_board})},
+        parts=[PartRecord("app", "board", fingerprint="f1")],
         started="2026-12-11T10:00:00+00:00",
+        settings={},
     )
     return UpRecord(**{**values, **changes})
 
@@ -47,7 +61,7 @@ def test_record_round_trips_with_an_int_port(tmp_path: Path):
     path = tmp_path / ".demo" / "up.json"
     save_up(path, record())
     assert load_up(path) == record()
-    assert isinstance(load_up(path).board.port, int)
+    assert isinstance(load_up(path).boards["board"].board.port, int)
     assert not path.with_name("up.json.tmp").exists()
 
 
@@ -69,7 +83,8 @@ def test_a_record_without_offline_and_link_address_loads_with_defaults(tmp_path:
     path = tmp_path / "up.json"
     save_up(path, record())
     data = json.loads(path.read_text())
-    del data["board"]["offline"], data["board"]["link_address"]
+    board = data["boards"]["board"]["board"]
+    del board["offline"], board["link_address"]
     path.write_text(json.dumps(data))
     assert load_up(path) == record()
 
@@ -92,7 +107,7 @@ def test_an_nfs_checkout_at_depth_one_round_trips(tmp_path: Path):
     shallow = record(mode="nfs", transport=None, board_dir="/demo", state_dir="/demo/.demo")
     save_up(path, shallow)
     assert load_up(path) == shallow
-    assert Layout.of_record(load_up(path)).board_dir == "/demo"
+    assert Layout.of_record(load_up(path).boards["board"], boards=1).board_dir == "/demo"
 
 
 def test_missing_record_is_none(tmp_path: Path):
@@ -167,6 +182,185 @@ def test_invalid_record_is_refused(tmp_path: Path, changes):
 def test_save_refuses_an_invalid_instance(tmp_path: Path):
     with pytest.raises(StateError):
         save_up(tmp_path / "up.json", record(instance="a b"))
+
+
+def test_v1_record_reads_as_one_board_role(tmp_path: Path):
+    """A record of sima-demo v0.2 (no version) is one role, `board`, running the app."""
+    path = damaged(tmp_path, transport="rsync", pushed="abc", settings={"channel": "3"})
+    assert load_up(path) == UpRecord(
+        instance="abc-123",
+        setup=None,
+        boards={
+            "board": BoardRecord(
+                board=Board(host="b"),
+                mode="copy",
+                board_dir="/x/y/checkout",
+                state_dir="/x/y/state",
+                transport="rsync",
+                pushed="abc",
+            )
+        },
+        parts=[PartRecord("app", "board", fingerprint="")],
+        started="now",
+        settings={"channel": "3"},
+        version=1,
+    )
+
+
+@pytest.mark.parametrize("mode", ["none", "ftp"])
+def test_a_v1_record_has_an_nfs_or_copy_checkout(tmp_path: Path, mode: str):
+    with pytest.raises(StateError, match=f"mode '{mode}' is not one of nfs, copy"):
+        load_up(damaged(tmp_path, mode=mode, board_dir=None if mode == "none" else "/x/y/z"))
+
+
+CARDS = Setup(
+    name="cards",
+    label="Two PCIe cards",
+    host_address="10.0.0.1",
+    roles={"stage0": "pcie-card0", "stage1": "sima@10.0.0.3"},
+    options={"link_label": "PCIe"},
+)
+
+
+def test_v2_record_round_trip_with_two_roles(tmp_path: Path):
+    path = tmp_path / "up.json"
+    two = record(
+        setup=CARDS,
+        boards={
+            "stage0": BoardRecord(BOARD, "copy", "/x/y/checkout", "/x/y/state", "rsync", "abc"),
+            "stage1": BoardRecord(
+                Board(host="b2", link_address="10.0.0.3"), "none", None, "/x/z", None, None
+            ),
+        },
+        parts=[
+            PartRecord("app", "stage0", fingerprint="f1"),
+            PartRecord("gateway", "host", fingerprint="f2", container="demo-gateway"),
+        ],
+        settings={"channel": "3"},
+    )
+    save_up(path, two)
+    assert json.loads(path.read_text())["version"] == 2
+    assert load_up(path) == two
+
+
+V2_BOARD = {"host": "b", "user": "sima", "port": 22}
+SETUP = {
+    "name": "cards",
+    "label": "Two PCIe cards",
+    "host_address": "10.0.0.1",
+    "roles": {"stage0": "pcie-card0", "stage1": "pcie-card1"},
+    "options": {"link_label": "PCIe"},
+}
+SEVERAL = "remove it and stop the demo's processes on its boards by hand"
+
+
+def v2(tmp_path: Path, **changes) -> Path:
+    data = {
+        "version": 2,
+        "instance": "abc-123",
+        "setup": None,
+        "boards": {
+            role: {
+                "board": V2_BOARD,
+                "mode": "copy",
+                "board_dir": "/x/y/checkout",
+                "state_dir": "/x/y/state",
+                "transport": None,
+                "pushed": None,
+            }
+            for role in ("stage0", "stage1")
+        },
+        "parts": [{"name": "app", "where": "stage0", "fingerprint": "f1", "container": None}],
+        "started": "now",
+        "settings": {},
+    }
+    data.update(changes)
+    path = tmp_path / "up.json"
+    path.write_text(json.dumps(data))
+    return path
+
+
+def test_a_valid_v2_record_loads(tmp_path: Path):
+    assert set(load_up(v2(tmp_path)).boards) == {"stage0", "stage1"}
+
+
+@pytest.mark.parametrize("role", ["stage0", "stage1"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"board": {"host": "-oProxyCommand=x", "user": "sima", "port": 22}},
+        {"board": {**V2_BOARD, "link_address": "a b"}},
+        {"board": {**V2_BOARD, "folder": "/data/../x"}},
+        {"board_dir": "relative"},
+        {"state_dir": "/x"},
+        {"mode": "ftp"},
+        {"mode": "none"},  # without a checkout there is no board_dir
+    ],
+)
+def test_record_with_a_bad_board_in_any_role_is_damaged(tmp_path: Path, role: str, bad: dict):
+    path = v2(tmp_path)
+    data = json.loads(path.read_text())
+    data["boards"][role].update(bad)
+    path.write_text(json.dumps(data))
+    with pytest.raises(StateError, match=SEVERAL):
+        load_up(path)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"version": 3},
+        {"version": 1},
+        {"setup": "cards"},
+        {"setup": {**SETUP, "roles": {"stage0": "a"}}},
+        {"setup": {**SETUP, "roles": {"stage0": "a", "stage1": 2}}},
+        {"setup": {**SETUP, "options": {"n": 1}}},
+        {"setup": {**SETUP, "options": None}},
+        {"setup": {**SETUP, "host_address": "a;b"}},
+        {"setup": {**SETUP, "label": None}},
+        {"setup": {**SETUP, "name": "a\nb"}},
+        {"parts": [{"name": "app", "where": "host", "fingerprint": "f1", "container": None}]},
+        {"version": "2"},
+        {"setup": 3},
+        {"setup": "a\nb"},
+        {"parts": []},
+        {"parts": {}},
+        {"parts": [{"name": "app", "where": "stage9", "fingerprint": "f1", "container": None}]},
+        {"parts": [{"name": "app", "where": "stage0", "fingerprint": 1, "container": None}]},
+        {"parts": [{"name": "app", "where": "stage0", "fingerprint": "f", "container": 2}]},
+        {"parts": [{"where": "stage0", "fingerprint": "f", "container": None}]},
+        {"parts": ["app"]},
+        {"settings": {"channel": 3}},
+    ],
+)
+def test_an_invalid_v2_record_is_damaged(tmp_path: Path, changes: dict):
+    with pytest.raises(StateError, match=SEVERAL):
+        load_up(v2(tmp_path, **changes))
+
+
+@pytest.mark.parametrize("boards", [{}, [], {"Stage": {}}])
+def test_a_v2_record_without_valid_boards_is_damaged(tmp_path: Path, boards):
+    with pytest.raises(StateError, match="stop the app on the board by hand"):
+        load_up(v2(tmp_path, boards=boards))
+
+
+def test_a_v2_record_keeps_its_whole_setup(tmp_path: Path):
+    record = load_up(v2(tmp_path, setup=SETUP))
+    assert record.setup == Setup(**SETUP)
+    assert load_up(v2(tmp_path, setup={**SETUP, "host_address": None})).setup.host_address is None
+
+
+def test_a_damaged_record_of_one_board_says_to_stop_the_app_as_before(tmp_path: Path):
+    path = v2(tmp_path, settings=3)
+    data = json.loads(path.read_text())
+    del data["boards"]["stage1"]
+    path.write_text(json.dumps(data))
+    with pytest.raises(StateError) as error:
+        load_up(path)
+    assert str(error.value) == (
+        f"{path} is damaged (settings is not a table of texts): remove it and stop the app on the "
+        "board by hand"
+    )
 
 
 def test_second_lock_holder_is_refused_until_the_first_lets_go(tmp_path: Path):

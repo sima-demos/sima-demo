@@ -318,6 +318,25 @@ def tree(folder: Path) -> list[tuple[str, bytes | None]]:
     )
 
 
+V1_BOARD_KEYS = ("host", "user", "port", "folder", "name", "hostname")  # v0.2.8's Board
+
+
+def as_v1_record(world: World) -> dict:
+    """The running demo's record as sima-demo v0.2.8 wrote it (one board, no version), saved."""
+    data = json.loads(world.up_file.read_text())
+    [board] = data["boards"].values()
+    v1 = {
+        "instance": data["instance"],
+        "board": {key: board["board"][key] for key in V1_BOARD_KEYS},
+        **{key: board[key] for key in ("mode", "board_dir", "state_dir", "transport")},
+        "started": data["started"],
+        "pushed": board["pushed"],
+        "settings": data["settings"],
+    }
+    world.up_file.write_text(json.dumps(v1, indent=2) + "\n")
+    return v1
+
+
 def copy_mode(world: World) -> None:
     """The board does not see the checkout: up copies it."""
     world.fake.on("test -f", returncode=1)
@@ -457,7 +476,7 @@ def test_a_report_only_step_is_reported_and_never_fixed(world: World):
     log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
     assert "cable: the camera is not plugged in (setup cannot fix this)\n" in log
     with pytest.raises(StepFailed, match=r"^setup cannot fix the cable step$"):
-        Cable().fix(Context(demo, world.host(), Board(host=BOARD_IP), {}))
+        Cable().fix(Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, {}))
 
 
 def test_a_step_that_fixes_nothing_is_reported_after_its_fix(world: World):
@@ -602,8 +621,10 @@ def test_up_starts_the_app_and_waits_for_its_first_results(world: World):
     ):
         assert part in started, part
     record = load_up(world.up_file)
-    assert record.instance == world.app and record.board.host == BOARD_IP
-    assert (record.mode, record.board_dir, record.state_dir) == ("nfs", str(world.checkout), state)
+    assert record.instance == world.app
+    board = record.boards["board"]
+    assert board.board.host == BOARD_IP
+    assert (board.mode, board.board_dir, board.state_dir) == ("nfs", str(world.checkout), state)
     assert world.health_calls == 4  # three times starting, then ready
 
 
@@ -1136,11 +1157,11 @@ def test_the_host_address_without_one_in_the_pairing_is_where_the_boards_ssh_com
 def test_the_host_address_on_another_board_is_where_its_ssh_comes_from(world: World):
     demo, _ = make_demo(world)
     world.fake.on("SSH_CLIENT", stdout="192.0.2.77")
-    other = Context(demo, world.host(), Board(host=OTHER_IP), {})
+    other = Context(demo, world.host(), {"board": Board(host=OTHER_IP)}, {})
     assert other.host_address == "192.0.2.77"
-    on_another_port = Context(demo, world.host(), Board(host=BOARD_IP, port=2222), {})
+    on_another_port = Context(demo, world.host(), {"board": Board(host=BOARD_IP, port=2222)}, {})
     assert on_another_port.host_address == "192.0.2.77"
-    paired = Context(demo, world.host(), Board(host=BOARD_IP), {})
+    paired = Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, {})
     assert paired.host_address == HOST_IP
 
 
@@ -1151,7 +1172,7 @@ def test_a_host_address_the_board_reports_that_commands_cannot_carry_is_refused(
     demo, _ = make_demo(world)
     world.fake.on("SSH_CLIENT", stdout=answer)
     with pytest.raises(BoardError, match="SSH_CLIENT"):
-        _ = Context(demo, world.host(), Board(host=OTHER_IP), {}).host_address
+        _ = Context(demo, world.host(), {"board": Board(host=OTHER_IP)}, {}).host_address
 
 
 def test_an_ssh_host_runs_as_its_config_says_and_its_page_is_at_its_address(world: World):
@@ -1165,7 +1186,9 @@ def test_an_ssh_host_runs_as_its_config_says_and_its_page_is_at_its_address(worl
     assert result.lines[-1] == f"the demo is up: {PAGE}"
     targets = {call.argv[call.argv.index("--") + 1] for call in world.fake.calls if call.remote}
     assert targets == {"sima@board-alias"}
-    assert load_up(world.up_file).board == Board(host="board-alias", hostname=BOARD_IP)
+    assert load_up(world.up_file).boards["board"].board == Board(
+        host="board-alias", hostname=BOARD_IP
+    )
     assert f"page       {PAGE}" in world.run(demo, "status").lines
     # the paired board by another name: the pairing's host address
     assert f"DEMO_INSIGHT_HOST={HOST_IP} " in world.started()[0]
@@ -1174,7 +1197,7 @@ def test_an_ssh_host_runs_as_its_config_says_and_its_page_is_at_its_address(worl
 def test_the_board_data_dir_is_the_nvme_drive_when_one_is_mounted(world: World):
     demo, _ = make_demo(world)
     world.fake.on("/proc/self/mounts", returncode=0)
-    ctx = Context(demo, world.host(), Board(host=BOARD_IP), {})
+    ctx = Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, {})
     assert ctx.board_data_dir == "/media/nvme"
     assert ctx.board_data_dir == "/media/nvme"
     probes = [command for command in world.fake.remote_commands if "/proc/self/mounts" in command]
@@ -1185,7 +1208,7 @@ def test_the_board_data_dir_without_an_nvme_drive_is_the_board_users_home(world:
     demo, _ = make_demo(world)
     world.fake.on("/proc/self/mounts", returncode=1)
     world.fake.home = "/home/demo-user"
-    assert Context(demo, world.host(), Board(host=BOARD_IP), {}).board_data_dir == (
+    assert Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, {}).board_data_dir == (
         "/home/demo-user"
     )
 
@@ -1196,14 +1219,14 @@ def test_a_home_the_board_data_dir_cannot_use_is_refused(world: World, home: str
     world.fake.on("/proc/self/mounts", returncode=1)
     world.fake.home = home
     with pytest.raises(BoardError, match="home folder"):
-        _ = Context(demo, world.host(), Board(host=BOARD_IP), {}).board_data_dir
+        _ = Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, {}).board_data_dir
 
 
 def test_the_board_data_dir_of_a_board_that_does_not_answer(world: World):
     demo, _ = make_demo(world)
     world.fake.unreachable = True
     with pytest.raises(BoardUnreachable):
-        _ = Context(demo, world.host(), Board(host=BOARD_IP), {}).board_data_dir
+        _ = Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, {}).board_data_dir
 
 
 @pytest.mark.parametrize(
@@ -1291,7 +1314,7 @@ def test_copy_mode_copies_the_checkout_before_it_starts_the_app(world: World):
     assert f"DEMO_STATE_DIR={BOARD_FOLDER}/state " in started
     assert f'PYTHONPATH={BOARD_FOLDER}/lib"${{PYTHONPATH:+:$PYTHONPATH}}" ' in started
     assert f">> {BOARD_FOLDER}/state/logs/app.log 2>&1" in started
-    record = load_up(world.up_file)
+    record = load_up(world.up_file).boards["board"]
     assert (record.mode, record.transport) == ("copy", "rsync")
     assert (record.board_dir, record.state_dir) == (
         f"{BOARD_FOLDER}/checkout",
@@ -1406,7 +1429,7 @@ def test_the_context_deletes_only_inside_its_roots(world: World):
     demo, _ = make_demo(world)
     copy_mode(world)
     host = world.host()
-    ctx = Context(demo, host, Board(host=BOARD_IP), {})
+    ctx = Context(demo, host, {"board": Board(host=BOARD_IP)}, {})
     inside = f"{world.checkout}/.demo/download"
     ctx.delete_host(world.checkout / ".demo" / "download")
     assert world.removed == [inside]
@@ -1770,7 +1793,7 @@ def test_status_logs_and_down_of_an_up_before_the_app_s_folder_use_its_record(wo
     demo, _ = make_demo(world)
     ready(world, demo)
     world.run(demo, "up")
-    data = json.loads(world.up_file.read_text())
+    data = as_v1_record(world)
     data["state_dir"] = f"{world.checkout}/.demo"
     world.up_file.write_text(json.dumps(data))
     (world.checkout / ".demo" / "logs" / "app.log").write_text("from before\n")
@@ -1847,7 +1870,7 @@ def test_up_as_root_fails_before_the_start_when_the_board_stops_answering(world:
 
 def root_context(world: World) -> Context:
     demo, _ = make_demo(world)
-    return Context(demo, world.host(), Board(host=BOARD_IP, user="sima"), {})
+    return Context(demo, world.host(), {"board": Board(host=BOARD_IP, user="sima")}, {})
 
 
 def test_give_to_board_gives_the_demos_own_files_in_the_checkout_to_the_board_user(world: World):
@@ -2138,3 +2161,214 @@ def test_up_exits_4_when_the_copy_hits_an_unreachable_board(world: World):
     assert result.code == 4
     assert "could not copy the checkout to the board" in result.err
     assert world.started() == []
+
+
+# --- roles, setups and the record -----------------------------------------------------------------
+
+SETUPS = f"""\
+default = "one"
+
+[setups.one]
+label = "one board for both"
+host_address = "192.0.2.50"
+roles = {{ stage0 = "sima@{BOARD_IP}", stage1 = "sima@{BOARD_IP}" }}
+options = {{ link_label = "Ethernet" }}
+
+[setups.two]
+label = "two boards"
+roles = {{ stage0 = "sima@{BOARD_IP}", stage1 = "sima@{OTHER_IP}" }}
+
+[setups.same]
+label = "the boards of two under another name"
+roles = {{ stage0 = "sima@{BOARD_IP}", stage1 = "sima@{OTHER_IP}" }}
+"""
+
+
+def staged_demo(world: World, **options) -> Demo:
+    (world.checkout / "setups.toml").write_text(SETUPS)
+    demo, _ = make_demo(world, roles=("stage0", "stage1"), **options)
+    ready(world, demo)
+    return demo
+
+
+def test_status_and_down_act_on_a_v1_record(world: World):
+    """Review Focus 1: a demo up with sima-demo v0.2 is still seen and stopped after the update."""
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    as_v1_record(world)
+    world.pairing.write_text(PAIRING.replace(BOARD_IP, OTHER_IP))
+    world.clear_calls()
+    status = world.run(demo, "status")
+    assert status.code == 0, status.out + status.err
+    assert status.lines[:3] == [
+        f"board      {TARGET}:22",
+        "checkout   copy (rsync)",
+        "app        OK",
+    ]
+    assert world.run(demo, "down").code == 0 and world.app is None
+    assert not world.up_file.exists()
+    targets = {
+        call.argv[call.argv.index("--") + 1] for call in world.fake.calls if "--" in call.argv
+    }
+    assert targets == {TARGET}
+
+
+def test_up_over_a_v1_record_restarts_once_saying_why(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up", "--set", "channel=3")
+    first = world.app
+    as_v1_record(world)
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert "the demo was started by an older sima-demo: starting it again" in result.lines
+    assert world.app != first and len(world.kills()) == 1
+    record = load_up(world.up_file)
+    assert record.version == 2 and record.settings == {"channel": "3"}  # kept over the restart
+    [part] = record.parts
+    assert (part.name, part.where) == ("app", "board") and part.fingerprint
+    world.clear_calls()
+    again = world.run(demo, "up")
+    assert again.code == 0 and world.started() == [] and world.kills() == []
+
+
+def test_a_changed_setting_still_restarts_a_v2_record(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    fingerprint = load_up(world.up_file).parts[0].fingerprint
+    result = world.run(demo, "up", "--set", "channel=3")
+    assert "the settings changed since up started the demo: stopping it" in result.lines
+    assert load_up(world.up_file).parts[0].fingerprint != fingerprint
+
+
+def test_up_records_the_setup_and_each_roles_board(world: World):
+    demo = staged_demo(world)
+    result = world.run(demo, "up", "--setup", "two")
+    assert result.code == 0, result.out + result.err
+    record = load_up(world.up_file)
+    assert record.setup.name == "two"
+    assert {role: board.board for role, board in record.boards.items()} == {
+        "stage0": Board(host=BOARD_IP),
+        "stage1": Board(host=OTHER_IP),
+    }
+    assert [(part.name, part.where) for part in record.parts] == [("app", "stage0")]
+    [started] = world.started()
+    assert f"DEMO_INSIGHT_HOST={HOST_IP} " in started  # two has no host_address: the pairing's
+    # down and status act on the record: the app's role, whatever the setups file says now
+    (world.checkout / "setups.toml").write_text("broken [")
+    assert world.run(demo, "status").code == 0
+    assert world.run(demo, "down").code == 0 and world.app is None
+
+
+def test_up_takes_the_setups_default_and_its_host_address(world: World):
+    demo = staged_demo(world)
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert load_up(world.up_file).setup.name == "one"
+    [started] = world.started()
+    assert "DEMO_INSIGHT_HOST=192.0.2.50 " in started
+
+
+def test_up_on_another_setup_than_the_running_one_is_refused(world: World):
+    demo = staged_demo(world)
+    assert world.run(demo, "up", "--setup", "two").code == 0
+    world.clear_calls()
+    result = world.run(demo, "up", "--setup", "same")
+    assert result.code == 1
+    assert "the demo is up with the setup two: ./demo.py down first" in result.err
+    other = world.run(demo, "up", "--setup", "two", "--board", f"stage1=sima@{BOARD_IP}")
+    assert other.code == 1
+    assert (
+        f"the demo is up on stage0 {TARGET}:22, stage1 sima@{OTHER_IP}:22: ./demo.py down first"
+        in other.err
+    )
+    assert world.fake.remote_commands == [] and world.started() == []
+    assert world.run(demo, "up", "--setup", "two").code == 0
+
+
+def test_a_multi_role_demo_without_a_setup_names_the_boards_it_needs(world: World):
+    demo, _ = make_demo(world, roles=("stage0", "stage1"))
+    result = world.run(demo, "setup", "--board", f"stage0={TARGET}")
+    assert result.code == 2
+    assert "no board for stage1" in result.err
+    assert world.fake.remote_commands == []
+
+
+def test_logs_of_a_v1_copy_mode_record_come_from_its_board(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    as_v1_record(world)
+    world.fake.on(f"tail -n 50 -- {BOARD_FOLDER}/state/logs/app.log", stdout="from the board\n")
+    result = world.run(demo, "logs")
+    assert (result.code, result.out) == (0, "from the board\n")
+
+
+def test_a_record_whose_app_runs_on_no_role_is_damaged(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    data = json.loads(world.up_file.read_text())
+    data["parts"][0]["where"] = "host"
+    world.up_file.write_text(json.dumps(data))
+    for verb in ("status", "down"):
+        result = world.run(demo, verb)
+        assert result.code == 1, verb
+        assert result.err == (
+            f"demo.py: {world.up_file} is damaged (the app runs on 'host', which is no role of "
+            "the record): remove it and stop the app on the board by hand\n"
+        )
+
+
+def test_status_and_down_get_the_recorded_setup_whatever_setups_toml_says(world: World):
+    class Link:
+        name = "link"
+
+        def status(self, ctx: Context) -> str:
+            return f"OK over {ctx.setup.options['link_label']} from {ctx.host_address}"
+
+    demo = staged_demo(world, status_parts=[Link()])
+    assert world.run(demo, "up", "--setup", "one").code == 0
+    (world.checkout / "setups.toml").write_text("broken [")
+    status = world.run(demo, "status")
+    assert "link       OK over Ethernet from 192.0.2.50" in status.lines
+    assert load_up(world.up_file).setup.label == "one board for both"
+    assert world.run(demo, "down").code == 0 and world.app is None
+
+
+def one_board_setups(world: World, board: str) -> None:
+    (world.checkout / "setups.toml").write_text(
+        f'default = "lab"\n[setups.lab]\nlabel = "the lab"\nroles = {{ board = "{board}" }}\n'
+    )
+
+
+def test_up_on_a_setup_of_a_v1_records_board_restarts_it_once(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    as_v1_record(world)
+    one_board_setups(world, TARGET)
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert "the demo was started by an older sima-demo: starting it again" in result.lines
+    assert len(world.kills()) == 1 and load_up(world.up_file).setup.name == "lab"
+    world.clear_calls()
+    assert world.run(demo, "up").code == 0 and world.started() == [] and world.kills() == []
+
+
+def test_up_on_a_setup_of_another_board_than_a_v1_records_is_refused(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    running = world.app
+    as_v1_record(world)
+    one_board_setups(world, f"sima@{OTHER_IP}")
+    world.clear_calls()
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert f"the demo is up on {TARGET}:22: ./demo.py down first" in result.err
+    assert world.app == running and world.fake.remote_commands == []

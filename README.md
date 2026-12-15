@@ -96,10 +96,17 @@ one is refused (`setup --check`, `status` and `logs` take no lock and run any ti
 
 ## Boards
 
-`setup` and `up` take `--board`; `down`, `status` and `logs` act on the board `up` used, as
-recorded in `.demo/up.json`.
+`setup` and `up` take `--board` (and `--setup`, see [Setups](#setups)); `down`, `status` and
+`logs` act on the boards `up` used, as recorded in `.demo/up.json`.
 
-- Default: the board the SDK is paired with, from `~/.devkit-sync.rc` (`DEVKIT_SYNC_DEVKIT_IP`,
+A demo runs on one board unless it names roles: `Demo(..., roles=("stage0", "stage1"))` (role
+names are lower case letters, digits and `_`). A demo that names none has one role, `board`. The
+app runs on the first role; steps get the first role's context, whose `ctx.boards` has every
+role's board and `ctx.for_role("stage1")` the context of another role. `--board ROLE=BOARD` gives
+one role its board, and may be repeated; a plain `--board BOARD` is for a demo with one role.
+
+- Default: the setup's board for each role (see [Setups](#setups)); without a setup, for a demo
+  with one role, the board the SDK is paired with, from `~/.devkit-sync.rc` (`DEVKIT_SYNC_DEVKIT_IP`,
   `DEVKIT_SYNC_DEVKIT_USER` (default `sima`), `DEVKIT_SYNC_DEVKIT_PORT` (default 22),
   `CONTAINER_HOST_IP`). The file is read, never executed, and wins over the environment.
 - `--board sima@192.0.2.10:2222`, `--board 192.0.2.10` or `--board my-ssh-host`. A user or port
@@ -121,7 +128,42 @@ link_address = "10.0.0.2"  # optional: the address other machines use for data t
 
 Any other key in a board entry is refused, naming the file.
 
-Up on another board than the running one is refused: `down` first.
+Up on another board or setup than the running one is refused: `down` first.
+
+## Setups
+
+A demo whose boards come in fixed combinations (a DevKit, or two PCIe cards) commits them in a
+`setups.toml` in its repo, one table per setup:
+
+```toml
+default = "devkit-all"         # optional: the setup when none is chosen
+
+[setups.devkit-all]
+label = "Modalix DevKit, the whole chain"
+host_address = ""              # the host as the boards reach it; "" = from the pairing or the board
+roles = { stage0 = "devkit", stage1 = "devkit" }   # each role: a board name or user@host[:port]
+options = { host_label = "Laptop" }                # optional: text the demo reads
+
+[setups.two-cards]
+label = "Two PCIe cards"
+host_address = "10.0.0.1"
+roles = { stage0 = "pcie-card0", stage1 = "pcie-card1" }
+```
+
+Each setup maps exactly the demo's roles and needs a `label`. Any other key, in a setup or at the
+top of the file, is a usage error (exit 2) saying this sima-demo version does not support it.
+
+`setup` and `up` use the setup named with `--setup NAME`, else the `setup` in `demo.local.toml`
+(see [Settings](#settings)), else the file's `default`; an unknown name is a usage error listing
+the setups. A `--board` wins over the setup's board for its role. Without a setup, a demo with
+several roles needs a `--board ROLE=BOARD` for each; a demo without `setups.toml` and with one
+role runs as before, on the paired board or the one `--board` names.
+
+Steps read the setup as `ctx.setup` (None without one): its `name`, `label`, `options` and
+`host_address`. A setup's `host_address` is the context's `ctx.host_address` on every board. `up`
+records the whole setup and each role's board; `down`, `status` and `logs` act on that record, so
+their `ctx.setup` is the one `up` used, whatever the setups file says by then. A demo started by
+sima-demo v0.2 has no setup: `up` on a setup with the same board starts it again once.
 
 ## Checkout modes
 

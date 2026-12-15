@@ -8,11 +8,13 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 
+from sima_demo.names import NAME
+
 LOG_PARTS = ("app", "setup")
 
 USAGE = """\
-Usage: ./demo.py setup [--check] [--board BOARD] [--set KEY=VALUE]...
-       ./demo.py up    [--board BOARD] [--set KEY=VALUE]...
+Usage: ./demo.py setup [--check] [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
+       ./demo.py up    [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
        ./demo.py down
        ./demo.py status
        ./demo.py logs  [app|setup]
@@ -25,16 +27,20 @@ Usage: ./demo.py setup [--check] [--board BOARD] [--set KEY=VALUE]...
            first results arrive and prints the page's address. Up again changes nothing while the
            demo runs as it was started (settings given with --set stay until down); a demo that
            died, or whose copied checkout changed, or for which a setting was given another
-           value, is started again. Up on another board than the running one is refused: down
-           first.
+           value, is started again. Up on another board or setup than the running one is
+           refused: down first.
   down     Stops what up started, also after a crash or a Ctrl-C of up. Nothing up is no error.
   status   One line per part (OK, STARTING, FAILING or DOWN) and the page's address. Exit 0 when
            all OK.
   logs     The last lines of a part's log (default app; DEMO_LOG_LINES=200 for more).
 
-  --board BOARD    Where the demo runs: a board named in ~/.config/sima-demo/boards.toml,
-                   user@address[:port] or an ssh host (default: the board the SDK is paired
-                   with). down, status and logs act on the board up used.
+  --setup SETUP    One of the setups in the demo's setups.toml: which board each of its roles
+                   runs on (default: setup in demo.local.toml, else the file's default).
+  --board BOARD    Where the demo runs: a board named in ~/.config/sima-demo/boards.toml or the
+                   demo's boards.toml, user@address[:port] or an ssh host (default: the setup's
+                   board, else the board the SDK is paired with). ROLE=BOARD for one role of a
+                   demo with several; it wins over the setup's board for that role. down, status
+                   and logs act on the boards up used.
   --set KEY=VALUE  Overrides one of the demo's settings for this run (as SIMA_DEMO_<KEY> does).
 
 Exit codes: 0 done, 1 failed or not ready (the message says why and what to do), 2 usage or
@@ -50,6 +56,7 @@ EXIT_DOCKER = 6
 
 VERBS = ("setup", "up", "down", "status", "logs")
 TAKES_BOARD = ("setup", "up")
+TAKES_SETUP = ("setup", "up")
 TAKES_SETTINGS = ("setup", "up")
 
 
@@ -61,7 +68,8 @@ class UsageError(Exception):
 class Args:
     verb: str
     check: bool = False
-    board: str | None = None
+    setup: str | None = None
+    boards: tuple[tuple[str | None, str], ...] = ()  # each --board: (its role or None, the board)
     part: str = "app"
     settings: tuple[tuple[str, str], ...] = ()
 
@@ -75,6 +83,17 @@ def _option(arg: str, rest: list[str], name: str) -> str:
     return rest.pop(0)
 
 
+def _board_arg(text: str) -> tuple[str | None, str]:
+    """`--board`'s value as (role, board): `ROLE=BOARD` when the part before the first `=` is a
+    role's name, else (None, the whole value), so `user@host` is never split."""
+    role, equals, board = text.partition("=")
+    if not (equals and NAME.fullmatch(role)):
+        return None, text
+    if not board:
+        raise UsageError(f"--board {text} names no board")
+    return role, board
+
+
 def parse(argv: list[str]) -> Args | None:
     """The verb and its options; None when help is asked for."""
     if not argv:
@@ -84,13 +103,17 @@ def parse(argv: list[str]) -> Args | None:
         return None
     if verb not in VERBS:
         raise UsageError(f"unknown command: {verb}")
-    check, board, part, settings = False, None, "app", []
+    check, setup, boards, part, settings = False, None, [], "app", []
     while rest:
         arg = rest.pop(0)
         if arg == "--board" or arg.startswith("--board="):
             if verb not in TAKES_BOARD:
-                raise UsageError(f"{verb} takes no --board: it acts on the board up used")
-            board = _option(arg, rest, "--board")
+                raise UsageError(f"{verb} takes no --board: it acts on the boards up used")
+            boards.append(_board_arg(_option(arg, rest, "--board")))
+        elif arg == "--setup" or arg.startswith("--setup="):
+            if verb not in TAKES_SETUP:
+                raise UsageError(f"{verb} takes no --setup: it acts on the setup up used")
+            setup = _option(arg, rest, "--setup")
         elif arg == "--set" or arg.startswith("--set="):
             if verb not in TAKES_SETTINGS:
                 raise UsageError(f"{verb} takes no --set")
@@ -108,7 +131,14 @@ def parse(argv: list[str]) -> Args | None:
             raise UsageError(f"no such log: {arg} ({', '.join(LOG_PARTS)})")
         else:
             raise UsageError(f"unknown argument: {arg}")
-    return Args(verb, check=check, board=board, part=part, settings=tuple(settings))
+    return Args(
+        verb,
+        check=check,
+        setup=setup,
+        boards=tuple(boards),
+        part=part,
+        settings=tuple(settings),
+    )
 
 
 def main(argv: list[str] | None = None) -> None:

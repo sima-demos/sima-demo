@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from sima_demo import Demo, StepFailed
+from sima_demo.boards import Board
 from sima_demo.demo import DockerUnavailable
 from sima_demo.safety import UnsafeDelete
 from sima_demo.testing import (
@@ -136,6 +137,14 @@ def test_the_test_context_of_a_demo_with_an_https_page_has_no_page_either(tmp_pa
 def test_the_test_context_has_the_demos_board_app(tmp_path):
     ctx = make(tmp_path)
     assert (ctx.checkout / "board" / "cat_app" / "__main__.py").is_file()
+
+
+def test_the_test_context_is_the_demos_first_role_on_the_test_board(tmp_path):
+    assert make(tmp_path).boards == {"board": Board(host=BOARD_ADDRESS)}
+    demo = Demo("cat-demo", "cat_app", steps=[], roles=("stage0", "stage1"))
+    lab = Board(host="lab")
+    ctx = make_context(demo, tmp_path / "staged", board=lab)
+    assert (ctx.role, ctx.board, ctx.boards, ctx.setup) == ("stage0", lab, {"stage0": lab}, None)
 
 
 def test_the_test_context_has_the_demos_settings_with_the_ones_given(tmp_path):

@@ -251,9 +251,10 @@ def make_context(
     settings: Mapping[str, str] | None = None,
     fetch: Fetch | None = None,
 ) -> Context:
-    """A `Context` for `demo` in the folder `checkout` and a board played by `fake` (a new
-    FakeBoard by default). The checkout and its `board/<app>/__main__.py` are made when missing.
-    The settings are the demo's, with `settings` overriding some.
+    """A `Context` for `demo`'s first role in the folder `checkout`, on `board` (by default one at
+    BOARD_ADDRESS) played by `fake` (a new FakeBoard by default); no setup. The checkout and its
+    `board/<app>/__main__.py` (for a demo with a board app) are made when missing. The settings
+    are the demo's, with `settings` overriding some.
 
     Host time moves only when the code sleeps (`Clock`), so a wait ends after its timeout at
     once; deletes happen only inside `checkout` (`ctx.host.remover.removed` lists them). The host
@@ -263,10 +264,13 @@ def make_context(
     tools run. The board's answers are `fake`'s rules (`fake.on(...)`). `fetch(url)` plays the
     page and Insight; for a demo with `page_cert` it is called as `fetch(url, cafile=<path>)`.
     """
-    app = checkout / "board" / demo.app / "__main__.py"
-    if not app.exists():  # what makes `checkout` the demo's for `demo.run`
-        app.parent.mkdir(parents=True, exist_ok=True)
-        app.write_text("# the demo's board app, as make_context leaves it\n")
+    if demo.app:
+        app = checkout / "board" / demo.app / "__main__.py"
+        if not app.exists():  # what makes `checkout` the demo's for `demo.run`
+            app.parent.mkdir(parents=True, exist_ok=True)
+            app.write_text("# the demo's board app, as make_context leaves it\n")
+    else:
+        checkout.mkdir(parents=True, exist_ok=True)
     fake = fake if fake is not None else FakeBoard()
     environ = {"PATH": "/usr/bin:/bin", "HOME": str(checkout)} if environ is None else environ
     clock = Clock()
@@ -288,4 +292,4 @@ def make_context(
         stderr=io.StringIO(),
     )
     settings = {**demo.settings, **(settings or {})}
-    return Context(demo, host, board or Board(host=BOARD_ADDRESS), settings)
+    return Context(demo, host, {demo.roles[0]: board or Board(host=BOARD_ADDRESS)}, settings)

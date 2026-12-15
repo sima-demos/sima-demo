@@ -2,7 +2,8 @@
 
 `Host` is what the library takes from the machine it runs on (commands, time, the page's health,
 output); tests replace parts of it. `Layout` is where the app runs on the board and where the
-board writes, for the checkout's two modes. `Context` puts these together for one board.
+board writes, for the checkout's two modes. `Context` puts these together for one role's board,
+with the other roles' at hand.
 """
 
 from __future__ import annotations
@@ -49,19 +50,21 @@ from sima_demo.safety import (
 )
 from sima_demo.settings import LocalConfig
 from sima_demo.state import (
+    BoardRecord,
     Failing,
     Fetch,
     Health,
     StateError,
-    UpRecord,
     health,
     open_own,
+    stop_by_hand,
     urlopen_fetch,
 )
 from sima_demo.steps import StepFailed
 
 if TYPE_CHECKING:
     from sima_demo.demo import Demo
+    from sima_demo.setups import Setup
 
 HOST_STATE = ".demo"  # in the checkout: the lock, the up record, logs, downloads and tools
 # In the checkout's .demo: the app's own folder in nfs mode (DEMO_STATE_DIR, with its logs), the
@@ -215,8 +218,14 @@ class Layout:
         )
 
     @classmethod
-    def of_record(cls, record: UpRecord) -> Layout:
-        """The layout `up` used, as its record says; a record that fits neither is damaged."""
+    def of_record(cls, record: BoardRecord, *, boards: int) -> Layout:
+        """The layout `up` used on a board, as its record of a demo on `boards` boards says; a
+        record that fits neither mode is damaged."""
+        if record.mode == "none":
+            raise StateError(
+                "the up record has a board without the checkout, which this sima-demo version "
+                "cannot act on: use the sima-demo version that ran up"
+            )
         if record.mode == "nfs":
             layout = cls.nfs(record.board_dir)
             if record.state_dir == layout.root:  # the app's folder of an up before v0.2.5
@@ -226,38 +235,67 @@ class Layout:
         if (layout.board_dir, layout.state_dir) != (record.board_dir, record.state_dir):
             raise StateError(
                 f"the up record's folders ({record.board_dir}, {record.state_dir}) do not fit "
-                f"its {record.mode} checkout: remove .demo/up.json and stop the app on the board "
-                "by hand"
+                f"its {record.mode} checkout: remove .demo/up.json and {stop_by_hand(boards)}"
             )
         return layout
 
 
 class Context:
-    """One board for one demo: what steps and verbs need.
+    """One role of one demo (`role`, by default the demo's first) on its board: what steps and
+    verbs need. `boards` has every role's board, `for_role` the context of another role (the same
+    host, settings and setup), `setup` the setup of the run (None without one).
 
-    Without a layout, the first use of `mode`, `board_dir`, `state_dir` or `base_dir` asks the
-    board whether it sees the checkout; `down`, `status` and `logs` pass the one `up` recorded.
+    Without a layout for its role, the first use of `mode`, `board_dir`, `state_dir` or
+    `base_dir` asks the board whether it sees the checkout; `down`, `status` and `logs` pass the
+    ones `up` recorded.
     """
 
     def __init__(
         self,
         demo: Demo,
         host: Host,
-        board: Board,
+        boards: Mapping[str, Board],
         settings: Mapping[str, str],
         *,
-        layout: Layout | None = None,
+        role: str | None = None,
+        setup: Setup | None = None,
+        layouts: Mapping[str, Layout] | None = None,
         local: LocalConfig | None = None,
     ):
         self.demo = demo
         self.host = host
-        self.board = board
+        self.boards = dict(boards)
+        self.role = demo.roles[0] if role is None else role
+        if self.role not in self.boards:
+            raise ValueError(f"no board for the role {self.role} (boards: {', '.join(boards)})")
+        self.board = self.boards[self.role]
         self.settings = dict(settings)
+        self.setup = setup
         # demo.local.toml, for the demo's own tables (empty where the verb does not read it)
         self.local = local or LocalConfig(None, {}, {})
-        self.remote = Remote(board, host.runner)
-        if layout is not None:
-            self.layout = layout
+        self.remote = Remote(self.board, host.runner)
+        self._layouts = dict(layouts or {})
+        if self.role in self._layouts:
+            self.layout = self._layouts[self.role]
+        self._roles = {self.role: self}  # every role's context, shared with them
+
+    def for_role(self, role: str) -> Context:
+        """The context of `role`: the same host, settings, setup and recorded layouts, made on
+        first use and the same one after, from any role's context."""
+        if role not in self._roles:
+            other = Context(
+                self.demo,
+                self.host,
+                self.boards,
+                self.settings,
+                role=role,
+                setup=self.setup,
+                layouts=self._layouts,
+                local=self.local,
+            )
+            other._roles = self._roles
+            self._roles[role] = other
+        return self._roles[role]
 
     @property
     def checkout(self) -> Path:
@@ -325,11 +363,13 @@ class Context:
         host for (Insight's offer URL `https://<host_address>:9900/...`, an RTSP source
         `rtsp://<host_address>:8554/src<n>`).
 
-        On the board the SDK is paired with, the pairing's CONTAINER_HOST_IP; on any other, or
-        without it, the address the board sees this host's ssh connection come from (the first
-        field of its `$SSH_CLIENT`). Asked once per context; a value commands or URLs could not
-        carry as it is raises BoardError.
+        The setup's `host_address` when it sets one; else, on the board the SDK is paired with,
+        the pairing's CONTAINER_HOST_IP; on any other, or without it, the address the board sees
+        this host's ssh connection come from (the first field of its `$SSH_CLIENT`). Asked once
+        per context; a value commands or URLs could not carry as it is raises BoardError.
         """
+        if self.setup is not None and self.setup.host_address is not None:
+            return self.setup.host_address
         paired = paired_board(self.host.pairing_file, self.host.environ)
         board = self.board
         if paired is not None and (

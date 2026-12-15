@@ -232,7 +232,7 @@ class Rig:
         return replace(self._base.host, stdout=io.StringIO(), stderr=io.StringIO())
 
     def ctx(self, demo: Demo | None = None) -> Context:
-        return Context(demo or make_demo(), self.host(), Board(host=BOARD_IP), {})
+        return Context(demo or make_demo(), self.host(), {"board": Board(host=BOARD_IP)}, {})
 
     def run(self, demo: Demo, *args: str) -> Result:
         host = self.host()
@@ -520,7 +520,8 @@ def test_a_board_folder_that_is_not_a_real_folder_is_reported(rig: Rig):
 
 def test_a_board_folder_under_the_sdks_mirror_is_a_checkout_problem(rig: Rig):
     copy_mode(rig)
-    ctx = Context(make_demo(), rig.host(), Board(host=BOARD_IP, folder="/workspace-rsync/x"), {})
+    board = Board(host=BOARD_IP, folder="/workspace-rsync/x")
+    ctx = Context(make_demo(), rig.host(), {"board": board}, {})
     problem = checkout().check(ctx)
     assert "/workspace-rsync" in problem.message and problem.readme == "Checkout"
 
