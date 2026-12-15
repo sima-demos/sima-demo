@@ -81,7 +81,7 @@ step that needed it.
 
 | Command | What it does |
 |---|---|
-| `./demo.py setup [--check]` | Runs every step's check and fixes what is missing. `--check` changes nothing and takes no lock (so it also runs beside another command): it lists what is missing, with the README section that explains it, and exits 0 when all is ready. |
+| `./demo.py setup [--check] [--only STEP[,STEP]]` | Runs every step's check and fixes what is missing, except optional steps (below); `--only` runs exactly the steps named, optional ones included, and an unknown name is a usage error. `--check` changes nothing and takes no lock (so it also runs beside another command): it lists what is missing, with the README section that explains it, and exits 0 when all is ready. |
 | `./demo.py up` | Runs setup, starts the demo's parts in order (the app, for `Demo(name, app)`), each once the one before is ready, and prints the page's address. Up again while the demo runs changes nothing; a part that is gone, or whose settings, copied checkout or configuration changed since, is stopped and started again, and so is every part after it. When a part does not come up, `up` stops the parts it started, the last first, and exits 5 (4 when a board stopped answering). |
 | `./demo.py down` | Stops what `up` started, the last part first. Nothing up is no error. When a board does not answer, `down` stops the other parts, keeps that board's parts in its record, says the demo may still run there and exits 4. |
 | `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`, and its restarts) and per node it watches, and the page's address; exit 0 when all are `OK`. |
@@ -372,6 +372,24 @@ def fetch_cats(ctx):
 
 `readme` names the section of your demo's README, under Requirements, that explains the step; the
 message points to it. `fixable=False` makes a step that only reports.
+
+`Demo.step` takes three more options, for a step that takes long or runs elsewhere:
+
+- `in_up="check"`: `up` only checks the step and fails with `<step> is not ready (<message>): run
+  ./demo.py setup` instead of fixing it, so an `up` never starts hours of work. `up` names every
+  check-only step that is not ready (after the first, it only checks the other check-only steps),
+  but fix steps listed before the first one still run in `up`. `setup` fixes it as any step.
+  Default `"fix"`.
+- `optional=True`: `setup` and `up` skip the step; it runs only for `setup --only NAME`, and
+  `setup --check` lists it as `SKIPPED   NAME (optional: setup --only NAME)`.
+- `role="stage1"`: the step's `ctx` is that role's (default: the demo's first role). `role=HOST`
+  (from `sima_demo`) marks a step that works on the host only; its context is the first
+  role's.
+
+A check says why it is not ready with `Problem(message, readme, state="outdated")`: the states are
+`missing` (default, listed as `missing`), `outdated` and `badsum` (listed as `OUTDATED`, `BADSUM`).
+Any step, not only a `FunctionStep`, may carry the attributes `in_up`, `optional` and `role`;
+steps without them behave as before.
 
 A check that setup can only report (a camera that is not plugged in, a service the user starts)
 is a class built on `sima_demo.steps.ReportOnly`, which makes it `fixable = False` with a `fix`

@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from sima_demo.names import NAME
 
 USAGE = """\
-Usage: ./demo.py setup [--check] [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
+Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [ROLE=]BOARD]...
+                       [--set KEY=VALUE]...
        ./demo.py up    [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
        ./demo.py down
        ./demo.py status
@@ -20,7 +21,8 @@ Usage: ./demo.py setup [--check] [--setup SETUP] [--board [ROLE=]BOARD]... [--se
   setup    The one-time work and the checks of what the demo needs (the board, its Neat, Insight,
            the video source, the model, the page). Running it again does only what is missing.
            --check changes nothing: it lists what is missing or wrong, with the README section
-           that says more, and exits 0 when all is ready.
+           that says more, and exits 0 when all is ready. Optional steps run only with --only
+           (--check lists them as SKIPPED).
   up       Runs setup when something is missing, starts the demo's parts in order on the host
            and the boards, each once the one before is ready, and prints the page's address. Up
            again changes nothing while the demo runs as it was started (settings given with --set
@@ -35,6 +37,7 @@ Usage: ./demo.py setup [--check] [--setup SETUP] [--board [ROLE=]BOARD]... [--se
   logs     The last lines of a part's log (default the first part; DEMO_LOG_LINES=200 for more),
            or setup's.
 
+  --only STEP[,STEP]  setup: runs exactly those steps, optional ones included.
   --setup SETUP    One of the setups in the demo's setups.toml: which board each of its roles
                    runs on (default: setup in demo.local.toml, else the file's default).
   --board BOARD    Where the demo runs: a board named in ~/.config/sima-demo/boards.toml or the
@@ -73,6 +76,7 @@ class Args:
     boards: tuple[tuple[str | None, str], ...] = ()  # each --board: (its role or None, the board)
     part: str | None = None  # logs: the part (or setup) whose log; None: the first part's
     settings: tuple[tuple[str, str], ...] = ()
+    only: tuple[str, ...] = ()  # setup --only: exactly these steps; empty: all but the optional
 
 
 def _option(arg: str, rest: list[str], name: str) -> str:
@@ -104,7 +108,7 @@ def parse(argv: list[str]) -> Args | None:
         return None
     if verb not in VERBS:
         raise UsageError(f"unknown command: {verb}")
-    check, setup, boards, part, settings = False, None, [], None, []
+    check, setup, boards, part, settings, only = False, None, [], None, [], []
     while rest:
         arg = rest.pop(0)
         if arg == "--board" or arg.startswith("--board="):
@@ -122,6 +126,13 @@ def parse(argv: list[str]) -> Args | None:
             if not equals or not key:
                 raise UsageError("--set needs KEY=VALUE")
             settings.append((key, value))
+        elif arg == "--only" or arg.startswith("--only="):
+            if verb != "setup":
+                raise UsageError("only setup takes --only")
+            names = [name for name in _option(arg, rest, "--only").split(",") if name]
+            if not names:
+                raise UsageError("--only needs step names")
+            only.extend(names)
         elif arg == "--check":
             if verb != "setup":
                 raise UsageError("only setup takes --check")
@@ -137,6 +148,7 @@ def parse(argv: list[str]) -> Args | None:
         boards=tuple(boards),
         part=part,
         settings=tuple(settings),
+        only=tuple(only),
     )
 
 

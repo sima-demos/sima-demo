@@ -1199,3 +1199,13 @@ def test_a_source_asks_insight_once_for_each_check_and_status(rig: Rig):
 def test_a_source_refuses_codecs_that_are_no_codec_names(codecs):
     with pytest.raises(ValueError):
         source(1, codecs=codecs)
+
+
+def test_a_step_without_the_new_attributes_keeps_todays_defaults():
+    from sima_demo.steps import FunctionStep, Problem
+
+    step = FunctionStep("cats", "Cats", True)
+    assert (step.in_up, step.optional, step.role) == ("fix", False, None)
+    assert Problem("m", "R").state == "missing"
+    with pytest.raises(ValueError, match="in_up"):
+        FunctionStep("cats", "Cats", True, in_up="never")

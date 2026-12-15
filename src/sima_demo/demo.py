@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
-from typing import NoReturn
+from typing import Literal, NoReturn
 
 from sima_demo.boards import (
     Board,
@@ -115,6 +115,7 @@ from sima_demo.state import (
     save_up,
 )
 from sima_demo.steps import (
+    DEFAULT_STATE,
     Detailed,
     FunctionStep,
     Problem,
@@ -366,7 +367,16 @@ class Demo:
             return list(self._status_parts)
         return [step for step in self.steps if isinstance(step, StatusPart)]
 
-    def step(self, name: str, *, readme: str | None = None, fixable: bool = True) -> StepBuilder:
+    def step(
+        self,
+        name: str,
+        *,
+        readme: str | None = None,
+        fixable: bool = True,
+        in_up: Literal["fix", "check"] = "fix",
+        optional: bool = False,
+        role: str | None = None,
+    ) -> StepBuilder:
         """A demo's own step, run after the steps given to Demo in the order they are defined:
 
             @demo.step("cats", readme="Cats").check
@@ -375,7 +385,12 @@ class Demo:
             @demo.step("cats").fix
             def fetch_cats(ctx): ...     # raises StepFailed when it cannot
 
-        The first call names the README section (under Requirements) its problems point to.
+        The first call names the README section (under Requirements) its problems point to, and
+        may set: `in_up="check"` (`up` only checks the step and fails with `run ./demo.py setup`
+        when it is not ready, for work that takes long; fix steps listed before it still run in
+        `up`), `optional=True` (setup runs it only
+        for `setup --only NAME`) and `role` (the role whose board the step's context is for;
+        default the first role; `HOST` for a step on the host, with the first role's context).
         """
         for known in self.steps:
             if known.name == name:
@@ -384,7 +399,9 @@ class Demo:
                 return StepBuilder(known)
         if readme is None:
             raise ValueError(f"the new step {name!r} needs a readme section")
-        step = FunctionStep(name, readme, fixable)
+        if role is not None and role != HOST and role not in self.roles:
+            raise ValueError(self._role_error(name, role))
+        step = FunctionStep(name, readme, fixable, in_up=in_up, optional=optional, role=role)
         self._add(step)
         return StepBuilder(step)
 
@@ -393,6 +410,15 @@ class Demo:
         for step in self.steps:
             if isinstance(step, FunctionStep) and (missing := step.missing()):
                 raise ValueError(missing)
+            role = getattr(step, "role", None)
+            if role is not None and role != HOST and role not in self.roles:
+                raise ValueError(self._role_error(step.name, role))
+
+    def _role_error(self, name: str, role: str) -> str:
+        return (
+            f"the step {name!r} runs on {role!r}, which is not one of the demo's roles: "
+            f"{', '.join([*self.roles, HOST])}"
+        )
 
     def main(self, argv: list[str] | None = None, *, host: Host | None = None) -> NoReturn:
         """Run the command line `argv` (default: the script's) and exit with its code."""
@@ -567,6 +593,7 @@ class _Session:
     # --- setup -------------------------------------------------------------------------------
 
     def setup(self) -> int:
+        self._check_only_names()
         resolved = self._resolve()
         if self.args.check:
             ctx = self._context(resolved, self._settings_over(load_up(self.up_file)))
@@ -585,6 +612,14 @@ class _Session:
         self.host.say("setup done: ./demo.py up starts the demo")
         return 0
 
+    def _check_only_names(self) -> None:
+        """`setup --only` names steps the demo has."""
+        names = [step.name for step in self.demo.steps]
+        if unknown := [name for name in self.args.only if name not in names]:
+            raise UsageError(
+                f"--only names no step {', '.join(unknown)} (the steps: {', '.join(names)})"
+            )
+
     def _check_board_folders(self, ctx: Context) -> None:
         """Fail before any step runs when the folders the demo's `board_folders` gives are not
         ones the library may delete in (`ctx.board_roots`), on each role's board that answers;
@@ -602,36 +637,69 @@ class _Session:
             except (StepFailed, UnsafeDelete) as error:
                 raise Failed(str(error)) from error
 
-    def _run_setup(self, ctx: Context, *, fix: bool) -> bool:
+    def _run_setup(self, ctx: Context, *, fix: bool, up: bool = False) -> bool:
         """Every step's check, and its fix when `fix` and it has one; lists what is left.
-        True when something is left. With `fix`, setup.log gets what was found and done."""
+        True when something is left. With `fix`, setup.log gets what was found and done.
+
+        Optional steps run only when `--only` names them (`--check` lists the others as
+        SKIPPED); with `--only`, only the named steps run. In `up`, a step with `in_up="check"`
+        is only checked: `up` fails when it is not ready, naming every such step that is not (the
+        fix steps listed before the first one still run)."""
+        only = self.args.only
         left = False
+        not_ready: list[str] = []  # up: the check-only steps that are not ready
         if fix:
             now = datetime.now().astimezone().isoformat(timespec="seconds")
             on = describe_boards(ctx.boards)
             ctx.log_setup(f"\n--- {now}: ./demo.py {self.args.verb} on {on}")
         for step in self.demo.steps:
-            problem = self._check(ctx, step)
+            if only and step.name not in only:
+                continue
+            if getattr(step, "optional", False) and step.name not in only:
+                if not fix:
+                    self.host.say(
+                        f"  {'SKIPPED':<9} {step.name} (optional: setup --only {step.name})"
+                    )
+                continue
+            check_only = up and getattr(step, "in_up", "fix") == "check"
+            if not_ready and not check_only:
+                continue  # up fails: nothing more is fixed, only the check-only steps are asked
+            step_ctx = self._step_context(ctx, step)
+            problem = self._check(step_ctx, step)
             if problem is not None and fix:
                 if isinstance(problem, _NotChecked):
                     ctx.log_setup(f"{step.name}: {problem.message}")
+                elif check_only:
+                    not_ready.append(f"{step.name} is not ready ({problem.message})")
+                    ctx.log_setup(f"{step.name}: {problem.message} (up only checks this step)")
+                    continue
                 elif step.fixable:
                     ctx.log_setup(f"{step.name}: {problem.message}: fixing")
-                    problem = self._fix(ctx, step, problem)
+                    problem = self._fix(step_ctx, step, problem)
                     ctx.log_setup(f"{step.name}: {problem.message if problem else 'fixed'}")
                 else:
                     ctx.log_setup(f"{step.name}: {problem.message} (setup cannot fix this)")
             if problem is None:
                 if not fix:
-                    detail = f" ({step.detail(ctx)})" if isinstance(step, Detailed) else ""
+                    detail = f" ({step.detail(step_ctx)})" if isinstance(step, Detailed) else ""
                     self.host.say(f"  {'ok':<9} {step.name}{detail}")
                 continue
+            # v0.2's text for the default state, the other states upper-case
+            state = problem.state if problem.state == DEFAULT_STATE else problem.state.upper()
             self.host.say(
-                f"  {'missing':<9} {step.name}: {problem.message} "
+                f"  {state:<9} {step.name}: {problem.message} "
                 f"[README.md, Requirements: {problem.readme}]"
             )
             left = True
+        if not_ready:
+            error = Unreachable if self.board_silent else Failed
+            raise error(f"{'; '.join(not_ready)}: run ./demo.py setup")
         return left
+
+    def _step_context(self, ctx: Context, step: Step) -> Context:
+        """The context a step runs with: its role's, the first role's by default and for HOST."""
+        role = getattr(step, "role", None)
+        return ctx if role is None or role == HOST else ctx.for_role(role)
 
     def _incomplete(self, what_to_do: str) -> Failed:
         """Setup left something: exit 4 when a step found the board not answering, else 1."""
@@ -655,14 +723,16 @@ class _Session:
             step.fix(ctx)
         except (StepFailed, CommandFailed, BoardUnreachable, OSError, UnsafeDelete) as error:
             self.board_silent = self.board_silent or isinstance(error, BoardUnreachable)
-            reason, readme = str(error), problem.readme
+            reason, readme, state = str(error), problem.readme, problem.state
         else:
             after = self._check(ctx, step)
             if after is None:
                 return None
-            reason, readme = after.message, after.readme
+            reason, readme, state = after.message, after.readme, after.state
         return Problem(
-            f"{step.name} could not be made ready: {reason} (./demo.py logs setup)", readme
+            f"{step.name} could not be made ready: {reason} (./demo.py logs setup)",
+            readme,
+            state=state,
         )
 
     # --- up ----------------------------------------------------------------------------------
@@ -676,7 +746,7 @@ class _Session:
                 self._refuse_another(record, resolved)
             ctx = self._context(resolved, self._settings_over(record))
             self._check_board_folders(ctx)
-            if self._run_setup(ctx, fix=True):
+            if self._run_setup(ctx, fix=True, up=True):
                 raise self._incomplete("fix what is listed above, then run ./demo.py up again")
             plan = self._plan(ctx, record)  # a demo's mistake fails before anything changes
             self._stop_changed(ctx, plan)

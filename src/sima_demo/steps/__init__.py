@@ -10,20 +10,31 @@ line says more in `setup --check` has a `detail(ctx)` (`Detailed`).
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
 
 
+DEFAULT_STATE = "missing"
+STATES = (DEFAULT_STATE, "outdated", "badsum")
+IN_UP = ("fix", "check")
+
+
 @dataclass(frozen=True)
 class Problem:
     """What a check found missing or wrong, and the README section (under Requirements) that
-    says more."""
+    says more. `state` says why it is not ready: `missing` (the default, shown as `missing`),
+    `outdated` or `badsum` (shown upper-case in `setup --check`)."""
 
     message: str
     readme: str
+    state: str = field(default=DEFAULT_STATE, kw_only=True)
+
+    def __post_init__(self):
+        if self.state not in STATES:
+            raise ValueError(f"a problem's state is one of {', '.join(STATES)}, not {self.state!r}")
 
 
 class StepFailed(Exception):
@@ -31,6 +42,12 @@ class StepFailed(Exception):
 
 
 class Step(Protocol):
+    """A step may also carry these, which the library reads with defaults (a step without them
+    behaves as before): `in_up` (`"fix"`, or `"check"`: `up` only checks the step and says
+    `run ./demo.py setup` when it is not ready), `optional` (False; True: setup runs it only when
+    named in `--only`) and `role` (None: the demo's first role; a role's name; or `HOST` for a
+    step that only works on the host, whose context is the first role's)."""
+
     name: str
     fixable: bool  # False: the step only reports, setup cannot fix what it finds
 
@@ -85,10 +102,24 @@ class FunctionStep:
     The check may return a plain message, which becomes a Problem with the step's README section.
     """
 
-    def __init__(self, name: str, readme: str, fixable: bool):
+    def __init__(
+        self,
+        name: str,
+        readme: str,
+        fixable: bool,
+        *,
+        in_up: Literal["fix", "check"] = "fix",
+        optional: bool = False,
+        role: str | None = None,
+    ):
+        if in_up not in IN_UP:
+            raise ValueError(f"the step {name!r}: in_up is 'fix' or 'check', not {in_up!r}")
         self.name = name
         self.readme = readme
         self.fixable = fixable
+        self.in_up = in_up
+        self.optional = optional
+        self.role = role
         self.check_function: Check | None = None
         self.fix_function: Fix | None = None
 

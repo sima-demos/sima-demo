@@ -43,6 +43,7 @@ from sima_demo.remote import (
 )
 from sima_demo.safety import UnsafeDelete, board_delete_command
 from sima_demo.state import (
+    HOST,
     BoardRecord,
     PageCertificateError,
     PageCertificateMismatch,
@@ -2764,3 +2765,164 @@ def test_up_on_a_setup_of_another_board_than_a_v1_records_is_refused(world: Worl
     assert result.code == 1
     assert f"the demo is up on {TARGET}:22: ./demo.py down first" in result.err
     assert world.app == running and world.fake.remote_commands == []
+
+
+# --- Step flags: checked only in up, optional, --only, states, roles ------------------------------
+
+
+def long_step(demo: Demo, calls: list[str], *, ready_at: Path, **options) -> None:
+    """A step that takes long: `ready_at` is what its fix makes."""
+
+    @demo.step("build", readme="Build", **options).check
+    def built(ctx: Context) -> str | None:
+        calls.append("check")
+        return None if ready_at.exists() else "the build is missing"
+
+    @demo.step("build").fix
+    def build(ctx: Context) -> None:
+        calls.append("fix")
+        ready_at.write_text("built")
+
+
+def test_up_does_not_fix_a_check_only_step_and_names_setup(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    long_step(demo, calls, ready_at=world.checkout / "built", in_up="check")
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert "demo.py: build is not ready (the build is missing): run ./demo.py setup" in result.err
+    assert calls == ["check"] and world.started() == [] and not world.up_file.exists()
+
+
+def test_up_names_every_check_only_step_that_is_not_ready(world: World):
+    demo, parts = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    long_step(demo, calls, ready_at=world.checkout / "built", in_up="check")
+
+    @demo.step("bags", readme="Bags", in_up="check").check
+    def bags(ctx: Context) -> str:
+        return "no bags"
+
+    @demo.step("bags").fix
+    def convert(ctx: Context) -> None:
+        raise AssertionError("up must not fix")
+
+    @demo.step("late", readme="Late").check
+    def late(ctx: Context) -> str:
+        return "late is missing"
+
+    @demo.step("late").fix
+    def make_late(ctx: Context) -> None:
+        raise AssertionError("nothing is fixed after the first check-only step")
+
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert (
+        "demo.py: build is not ready (the build is missing); bags is not ready (no bags): "
+        "run ./demo.py setup" in result.err
+    )
+    log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
+    assert "build: the build is missing (up only checks this step)\n" in log
+    assert "bags: no bags (up only checks this step)\n" in log
+    assert calls == ["check"] and world.started() == []
+
+
+def test_setup_fixes_a_check_only_step(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    long_step(demo, calls, ready_at=world.checkout / "built", in_up="check")
+    assert world.run(demo, "setup").code == 0
+    assert calls == ["check", "fix", "check"]
+    assert world.run(demo, "up").code == 0  # ready now: up only checks
+
+
+def test_optional_step_runs_only_with_only(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    long_step(demo, calls, ready_at=world.checkout / "built", optional=True)
+    assert world.run(demo, "setup").code == 0 and calls == []
+    assert world.run(demo, "up").code == 0 and calls == []
+    check = world.run(demo, "setup", "--check")
+    assert check.code == 0 and calls == []
+    assert "  SKIPPED   build (optional: setup --only build)" in check.lines
+    only = world.run(demo, "setup", "--only", "build")
+    assert only.code == 0 and calls == ["check", "fix", "check"]
+    assert only.lines == ["setup done: ./demo.py up starts the demo"]  # the others did not run
+    assert world.run(demo, "setup", "--check", "--only=build").lines[-2:] == [
+        "  ok        build",
+        "ready",
+    ]
+
+
+def test_only_with_an_unknown_step_is_a_usage_error(world: World):
+    demo, _ = make_demo(world)
+    result = world.run(demo, "setup", "--only", "pairing,cats")
+    assert result.code == 2
+    assert "--only names no step cats (the steps: pairing, insight, model)" in result.err
+    assert world.run(demo, "up", "--only", "pairing").code == 2
+
+
+def test_check_prints_outdated_state(world: World):
+    demo, _ = make_demo(world)
+
+    @demo.step("tool", readme="Tool", fixable=False).check
+    def tool(ctx: Context) -> Problem:
+        return Problem("tool 1 is installed, 2 is needed", "Tool", state="outdated")
+
+    @demo.step("data", readme="Data", fixable=False).check
+    def data(ctx: Context) -> Problem:
+        return Problem("data does not match its checksum", "Data", state="badsum")
+
+    lines = world.run(demo, "setup", "--check").lines
+    assert (
+        "  OUTDATED  tool: tool 1 is installed, 2 is needed [README.md, Requirements: Tool]"
+        in lines
+    )
+    assert (
+        "  BADSUM    data: data does not match its checksum [README.md, Requirements: Data]"
+        in lines
+    )
+    assert "  missing   model: models/m.bin is missing [README.md, Requirements: Model]" in lines
+    assert Problem("m", "R") == Problem("m", "R", state="missing")
+    with pytest.raises(ValueError, match="state"):
+        Problem("m", "R", state="skipped")
+
+
+def test_step_runs_with_its_roles_context(world: World):
+    demo = staged_demo(world)
+    seen: dict[str, str] = {}
+
+    def record(name: str, **options) -> None:
+        @demo.step(name, readme=name.title(), fixable=False, **options).check
+        def look(ctx: Context) -> None:
+            seen[name] = ctx.board.host
+
+    record("first")
+    record("second", role="stage1")
+    record("on-host", role=HOST)
+    world.run(demo, "setup", "--check", "--setup", "two")
+    assert seen == {"first": BOARD_IP, "second": OTHER_IP, "on-host": BOARD_IP}
+    with pytest.raises(ValueError, match="'stage9'"):
+        demo.step("lost", readme="Lost", role="stage9")
+
+
+def test_a_failed_fix_keeps_the_problems_state(world: World):
+    demo, _ = make_demo(world)
+
+    @demo.step("tool", readme="Tool").check
+    def tool(ctx: Context) -> Problem:
+        return Problem("tool 1 is installed, 2 is needed", "Tool", state="outdated")
+
+    @demo.step("tool").fix
+    def upgrade(ctx: Context) -> None:
+        raise StepFailed("no network")
+
+    lines = world.run(demo, "setup").lines
+    assert any(
+        line.startswith("  OUTDATED  tool: tool could not be made ready: no network")
+        for line in lines
+    )
