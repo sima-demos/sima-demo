@@ -4,9 +4,44 @@ from importlib.metadata import version
 
 from sima_demo.context import Context, Host
 from sima_demo.demo import Demo
+from sima_demo.parts import (
+    HOST,
+    Command,
+    Container,
+    Http,
+    LogLines,
+    Node,
+    Page,
+    PageHealth,
+    Part,
+    PythonApp,
+    ReadyCheck,
+    Stop,
+)
 from sima_demo.settings import Setting
 from sima_demo.steps import Problem, StatusPart, Step, StepFailed
 
 __version__ = version("sima-demo")
 
-__all__ = ["Context", "Demo", "Host", "Problem", "Setting", "StatusPart", "Step", "StepFailed"]
+__all__ = [
+    "HOST",
+    "Command",
+    "Container",
+    "Context",
+    "Demo",
+    "Host",
+    "Http",
+    "LogLines",
+    "Node",
+    "Page",
+    "PageHealth",
+    "Part",
+    "Problem",
+    "PythonApp",
+    "ReadyCheck",
+    "Setting",
+    "StatusPart",
+    "Step",
+    "StepFailed",
+    "Stop",
+]

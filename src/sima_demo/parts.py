@@ -1,0 +1,494 @@
+"""A demo's parts: what `up` starts, where it runs, how it is known to be ready, found and stopped.
+
+A part runs on the host (`HOST`) or on a role's board and is one of: `PythonApp`, the demo's board
+app (`<python> -u -m <module>`, as `Demo(name, app)` has it); `Command`, any long-running shell
+text; `Container`, a Docker container on the host. Every process of a part carries the up's mark
+(`DEMO_INSTANCE`) and the part's name (`DEMO_PART`) in its environment, which its children
+inherit: that, not a pid file, is how `part_pids` finds it and `stop_part` stops it.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import shlex
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING, Protocol
+
+from sima_demo.context import HOST_STATE, demo_code
+from sima_demo.remote import Completed, shell_python
+from sima_demo.state import APP_PART, HOST, StateError, check_instance
+from sima_demo.steps._files import checkout_file
+
+if TYPE_CHECKING:
+    from sima_demo.context import Context
+
+Mount = tuple[str, str, bool]  # a container's mount: host path, container path, read-only
+
+__all__ = [
+    "HOST",
+    "Command",
+    "Container",
+    "Http",
+    "LogLines",
+    "Node",
+    "Page",
+    "PageHealth",
+    "Part",
+    "PythonApp",
+    "ReadyCheck",
+    "Shell",
+    "Stop",
+    "kill_targets",
+    "part_log",
+    "part_pids",
+    "part_state_dir",
+    "start_command",
+    "stop_part",
+]
+
+PART_NAME = re.compile(r"[a-z0-9_-]+")
+LOGS_KEYWORD = "setup"  # `logs setup` shows the setup log, so no part has this name
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# What start_command sets itself; the demo's env and a part's cannot.
+RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_PART", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")
+SIGNAL = re.compile(r"[A-Z][A-Z0-9]*")
+HOST_PART_STATE = "host"  # in the checkout's .demo: what the host's parts write, their logs
+POLL_S = 1  # how often stop_part looks whether the part is gone
+KILL_WAIT_S = 1  # how long stop_part gives KILL before it says what is left
+# Each line of a Command's output, prefixed with the epoch second it was read at (bash's printf).
+# The logger ignores INT and TERM: a part stopped with them still has its last words logged.
+STAMP_LINES = (
+    "{ trap '' INT TERM; while IFS= read -r line || [ -n \"$line\" ]; "
+    "do printf '%(%s)T %s\\n' -1 \"$line\"; done; }"
+)
+
+
+def _number(value: object, what: str, *, positive: bool = False) -> None:
+    """`value` is a finite number, not below 0 (above 0 when `positive`)."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value < 0
+        or (positive and value == 0)
+    ):
+        raise ValueError(f"{what} is a number {'above' if positive else 'not below'} 0: {value!r}")
+
+
+def _port(port: object, what: str) -> None:
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        raise ValueError(f"{what} is a port from 1 to 65535, not {port!r}")
+
+
+def _url_path(path: object, what: str) -> None:
+    if not (isinstance(path, str) and path.startswith("/")) or any(c.isspace() for c in path):
+        raise ValueError(f"{what} is a URL path starting with '/', not {path!r}")
+
+
+def _regex(pattern: object, what: str) -> None:
+    try:
+        re.compile(pattern)
+    except (re.error, TypeError) as error:
+        raise ValueError(f"{what} {pattern!r} is not a regex: {error}") from None
+
+
+def _tuple(owner: object, name: str) -> None:
+    """Make the frozen dataclass `owner`'s sequence field `name` a tuple."""
+    value = getattr(owner, name)
+    if isinstance(value, str | bytes) or not isinstance(value, Sequence):
+        raise ValueError(f"{name} is a list, not {value!r}")
+    object.__setattr__(owner, name, tuple(value))
+
+
+# --- what runs ------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PythonApp:
+    """The demo's board app: `<python> -u -m <module>` in the checkout's `board` folder, with the
+    board-side base on PYTHONPATH."""
+
+    module: str
+
+    def __post_init__(self) -> None:
+        if not (
+            isinstance(self.module, str) and self.module.isascii() and self.module.isidentifier()
+        ):
+            raise ValueError(f"the app {self.module!r} is not a Python module name")
+
+
+@dataclass(frozen=True)
+class Command:
+    """A long-running bash text (it may `source` files first), or a function of the context that
+    gives it; `env` gives the variables it gets beyond the demo's."""
+
+    shell: str | Callable[[Context], str]
+    env: Callable[[Context], Mapping[str, str]] | None = None
+
+    def __post_init__(self) -> None:
+        if not (callable(self.shell) or (isinstance(self.shell, str) and self.shell.strip())):
+            raise ValueError(f"a Command's shell is a bash text, not {self.shell!r}")
+
+
+@dataclass(frozen=True)
+class Container:
+    """A Docker container on the host. `mounts` are (host path, container path, read-only);
+    `user="host"` runs it as the host user's `uid:gid`."""
+
+    image: str | Callable[[Context], str]
+    command: Sequence[str] | Callable[[Context], Sequence[str]]
+    mounts: Sequence[Mount] | Callable[[Context], Sequence[Mount]] = ()
+    env: Callable[[Context], Mapping[str, str]] | None = None
+    network: str = "host"
+    ipc: str | None = None
+    user: str | None = None
+
+    def __post_init__(self) -> None:
+        if not (callable(self.image) or (isinstance(self.image, str) and self.image)):
+            raise ValueError(f"a Container's image is a name, not {self.image!r}")
+        if isinstance(self.command, str | bytes):
+            raise ValueError(
+                f"a Container's command is a list of arguments, not the text {self.command!r}"
+            )
+
+
+# --- when it is ready -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PageHealth:
+    """The page's `/api/health` says the part `up` started (its DEMO_INSTANCE) is ready; only for
+    the page's part."""
+
+
+@dataclass(frozen=True)
+class Http:
+    """A GET of `path` on `port` answers with one of the `ok` statuses: on the board's address
+    for a board part, on localhost for a host part."""
+
+    port: int
+    path: str = "/"
+    ok: tuple[int, ...] = (200,)
+
+    def __post_init__(self) -> None:
+        _port(self.port, "Http's port")
+        _url_path(self.path, "Http's path")
+        _tuple(self, "ok")
+        if not self.ok or not all(isinstance(code, int) for code in self.ok):
+            raise ValueError(f"Http's ok is a list of HTTP statuses, not {self.ok!r}")
+
+
+@dataclass(frozen=True)
+class Node:
+    """One process a `LogLines` part watches: `process` matches its start line, `ready` the line
+    that says it is ready (both regexes)."""
+
+    name: str
+    process: str
+    ready: str
+
+    def __post_init__(self) -> None:
+        if not (isinstance(self.name, str) and self.name):
+            raise ValueError(f"a node's name is text, not {self.name!r}")
+        _regex(self.process, f"the node {self.name}'s process")
+        _regex(self.ready, f"the node {self.name}'s ready")
+
+
+@dataclass(frozen=True)
+class LogLines:
+    """Ready when every node's ready line is in the part's log after its last start line, and all
+    stay so with the same processes for `hold_s`; more than `deaths` process deaths within
+    `window_s` is a crash loop. `started` (its group: the pid) and `died` match the supervisor's
+    lines (defaults: ROS 2 launch's)."""
+
+    nodes: tuple[Node, ...]
+    hold_s: float = 3
+    deaths: int = 2
+    window_s: float = 60
+    started: str = r"process started with pid \[(\d+)\]"
+    died: str = r"process has died"
+
+    def __post_init__(self) -> None:
+        _tuple(self, "nodes")
+        if not self.nodes or not all(isinstance(node, Node) for node in self.nodes):
+            raise ValueError(f"LogLines watches one Node or more, not {self.nodes!r}")
+        _number(self.hold_s, "LogLines' hold_s")
+        if isinstance(self.deaths, bool) or not isinstance(self.deaths, int) or self.deaths < 0:
+            raise ValueError(f"LogLines' deaths is a whole number, not {self.deaths!r}")
+        _number(self.window_s, "LogLines' window_s", positive=True)
+        _regex(self.started, "LogLines' started")
+        _regex(self.died, "LogLines' died")
+
+
+@dataclass(frozen=True)
+class ReadyCheck:
+    """The demo's own check: `fn(ctx)` returns None when the part is ready, else what is
+    missing."""
+
+    fn: Callable[[Context], str | None]
+
+    def __post_init__(self) -> None:
+        if not callable(self.fn):
+            raise ValueError(f"ReadyCheck's fn is a function, not {self.fn!r}")
+
+
+Ready = PageHealth | Http | LogLines | ReadyCheck
+
+
+# --- how it stops, the part, the page -------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Stop:
+    """The signals that stop a part, each sent to its process groups and followed by its wait in
+    seconds; KILL always follows."""
+
+    signals: tuple[tuple[str, float], ...] = (("TERM", 30),)
+
+    def __post_init__(self) -> None:
+        _tuple(self, "signals")
+        for entry in self.signals:
+            if not (isinstance(entry, tuple | list) and len(entry) == 2):
+                raise ValueError(f"a Stop signal is (name, wait in seconds), not {entry!r}")
+            name, wait = entry
+            if not (isinstance(name, str) and SIGNAL.fullmatch(name)) or name.startswith("SIG"):
+                raise ValueError(f"{name!r} is not a signal's name (INT, TERM, without SIG)")
+            _number(wait, f"the wait after {name}")
+        object.__setattr__(self, "signals", tuple(tuple(entry) for entry in self.signals))
+
+
+@dataclass(frozen=True)
+class Part:
+    """One thing `up` starts, in the demo's order: its `name`, `where` it runs (`HOST` or a role),
+    what it `run`s, when it is `ready` (all of them, within `timeout_s`) and how it `stop`s."""
+
+    name: str
+    where: str
+    run: PythonApp | Command | Container
+    ready: tuple[Ready, ...] = ()
+    timeout_s: float = 120
+    stop: Stop = field(default_factory=Stop)
+    max_restarts: int = 0
+
+    def __post_init__(self) -> None:
+        if not (isinstance(self.name, str) and PART_NAME.fullmatch(self.name)) or (
+            self.name == LOGS_KEYWORD
+        ):
+            raise ValueError(
+                f"{self.name!r} is not a part name (a-z, 0-9, '_' and '-', not {LOGS_KEYWORD})"
+            )
+        if not isinstance(self.where, str):
+            raise ValueError(f"the part {self.name} runs on a role or HOST, not {self.where!r}")
+        if not isinstance(self.run, PythonApp | Command | Container):
+            raise ValueError(
+                f"the part {self.name} runs a PythonApp, Command or Container, not {self.run!r}"
+            )
+        _tuple(self, "ready")
+        for check in self.ready:
+            if not isinstance(check, Ready):
+                raise ValueError(
+                    f"the part {self.name}'s readiness is PageHealth, Http, LogLines or "
+                    f"ReadyCheck, not {check!r}"
+                )
+        _number(self.timeout_s, f"the part {self.name}'s timeout_s", positive=True)
+        if not isinstance(self.stop, Stop):
+            raise ValueError(f"the part {self.name}'s stop is a Stop, not {self.stop!r}")
+        if (
+            isinstance(self.max_restarts, bool)
+            or not isinstance(self.max_restarts, int)
+            or self.max_restarts < 0
+        ):
+            raise ValueError(f"the part {self.name}'s max_restarts is a whole number not below 0")
+
+
+@dataclass(frozen=True)
+class Page:
+    """The demo's page: served by the part `part` on `port`, at `path`; over HTTPS checked against
+    `cert` (a path in the checkout) when the demo has a certificate of its own."""
+
+    part: str
+    port: int
+    cert: str | None = None
+    path: str = "/"
+
+    def __post_init__(self) -> None:
+        _port(self.port, "the page's port")
+        _url_path(self.path, "the page's path")
+        if self.cert is not None:
+            object.__setattr__(self, "cert", checkout_file(self.cert, "page certificate"))
+
+
+# --- starting, finding and stopping a part's processes --------------------------------------------
+
+
+class Shell(Protocol):
+    """Where a part's processes are: a board (`Remote`) or the host."""
+
+    def run(self, cmd: str, *, check: bool = True, input: bytes | None = None) -> Completed: ...
+
+
+def part_state_dir(ctx: Context, part: Part) -> str:
+    """Where `part` writes (DEMO_STATE_DIR) and keeps its log: its role's state folder on the
+    board, or the checkout's `.demo/host` for a host part."""
+    if part.where == HOST:
+        return str(ctx.checkout / HOST_STATE / HOST_PART_STATE)
+    return ctx.for_role(part.where).state_dir
+
+
+def part_log(ctx: Context, part: Part) -> str:
+    """The log of `part` (`logs/app.log` for the app, as before parts)."""
+    return f"{part_state_dir(ctx, part)}/logs/{part.name}.log"
+
+
+def start_command(ctx: Context, part: Part, instance: str, env: Mapping[str, str]) -> str:
+    """The shell text (for the board's login shell, or the host's) that starts `part` detached
+    in a session of its own, marked with `instance` and its name, with `env` (the demo's and the
+    part's own variables) besides the library's. A PythonApp runs in the checkout's `board`
+    folder, a Command in its state folder; a Command's log lines carry the epoch second they were
+    written at.
+
+    `setsid -f` forks the part off; an `&` job would not do: a non-interactive shell starts it
+    with SIGINT and SIGQUIT ignored, which no exec undoes, so INT could not stop the part."""
+    if isinstance(part.run, Container):
+        raise ValueError(f"the part {part.name} is a container, which Docker starts")
+    q = shlex.quote
+    for name in env:
+        if not (isinstance(name, str) and ENV_NAME.fullmatch(name)) or name in RESERVED_ENV:
+            raise ValueError(f"the part {part.name}'s env cannot set {name!r}")
+    state = part_state_dir(ctx, part)
+    variables = {
+        "DEMO_INSTANCE": check_instance(instance),
+        "DEMO_PART": part.name,
+        **env,
+        **({"DEMO_PORT": str(ctx.demo.page.port)} if _serves_page(ctx, part) else {}),
+        "DEMO_STATE_DIR": state,
+    }
+    assignments = [f"{name}={q(str(value))}" for name, value in variables.items()]
+    log = q(part_log(ctx, part))
+    start = [f"mkdir -p -- {q(state + '/logs')} || exit 1"]
+    if isinstance(part.run, PythonApp):
+        board = ctx.for_role(part.where)
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        start += [
+            f"cd {q(board.board_dir + '/board')} || exit 1",
+            f"printf '\\n%s\\n' {q(f'--- {now}: ./demo.py up on {board.board.ssh_target}')} "
+            f">> {log}",
+        ]
+        assignments.append(f'PYTHONPATH={q(board.base_dir)}"${{PYTHONPATH:+:$PYTHONPATH}}"')
+        text = f"exec {shell_python(board.python)} -u -m {part.run.module}"
+    else:
+        start.append(f"cd {q(state)} || exit 1")
+        shell = part.run.shell
+        if callable(shell):
+            with demo_code(f"part {part.name}'s shell"):
+                shell = shell(ctx)
+            if not isinstance(shell, str):
+                raise ValueError(f"the part {part.name}'s shell gave {shell!r}, not a bash text")
+        text = f"bash -c {q(shell)} 2>&1 | {STAMP_LINES}"
+    start.append(
+        f"env {' '.join(assignments)} setsid -f nohup bash -c {q(text)} >> {log} 2>&1 < /dev/null"
+    )
+    return "; ".join(start)
+
+
+def _serves_page(ctx: Context, part: Part) -> bool:
+    return ctx.demo.page is not None and ctx.demo.page.part == part.name
+
+
+# The search of a part's processes: each process's file and either variable, one a line.
+_FOUND = re.compile(r"/proc/(\d+)/environ:(DEMO_INSTANCE|DEMO_PART)=(.*)")
+
+
+def part_pids(shell: Shell, instance: str, part: str) -> list[int]:
+    """The processes of `part` that `up` marked with `instance`: both are in their environment.
+    The app that sima-demo v0.2 started has no DEMO_PART, so for the part `app` a process with the
+    mark and no part counts too. Raises BoardUnreachable when the board does not answer."""
+    mark = check_instance(instance)
+    if not PART_NAME.fullmatch(part):
+        raise ValueError(f"{part!r} is not a part name")
+    found = shell.run(
+        f"grep -Hzx -e DEMO_INSTANCE={mark} -e 'DEMO_PART=[a-z0-9_-]*' "
+        "/proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n'"
+    ).stdout
+    marked: set[int] = set()
+    parts: dict[int, set[str]] = {}
+    for line in found.splitlines():
+        if not (match := _FOUND.fullmatch(line)):
+            raise StateError(
+                f"the search for the {part} part's processes answered with something else than "
+                f"process environments: {found.strip()[:200]!r}"
+            )
+        pid = int(match[1])
+        if match[2] == "DEMO_INSTANCE":
+            marked.add(pid)
+        else:
+            parts.setdefault(pid, set()).add(match[3])
+    return sorted(
+        pid
+        for pid in marked
+        if part in parts.get(pid, ()) or (part == APP_PART and pid not in parts)
+    )
+
+
+# A process's id and what /proc/<pid>/stat has after its name: state, parent, process group.
+_STAT = re.compile(r"(\d+) \S+ \d+ (\d+)(?: .*)?")
+
+
+def kill_targets(pids: Sequence[int], stats: str) -> list[str]:
+    """What `kill` gets for the processes `pids`, from their `stats` (`<pid> <stat after the
+    name>` lines): each one's process group (`-<pgid>`), once; the process alone when its group
+    is 0 or 1, which `kill` would read as every process. A process without a stat line is gone."""
+    groups = {}
+    for line in stats.splitlines():
+        if (match := _STAT.fullmatch(line)) and int(match[1]) in pids:
+            groups[int(match[1])] = int(match[2])
+    targets: list[str] = []
+    for pid in pids:
+        if pid not in groups or pid <= 1:
+            continue
+        target = f"-{groups[pid]}" if groups[pid] > 1 else str(pid)
+        if target not in targets:
+            targets.append(target)
+    return targets
+
+
+def _signal(shell: Shell, signal: str, pids: Sequence[int]) -> None:
+    """Send `signal` to the process groups of `pids`. `kill -SIG -<pgid>`, not `kill -SIG --
+    -<pgid>`: dash's kill (a board's login shell may be dash) refuses `--`."""
+    numbers = " ".join(str(pid) for pid in pids)
+    stats = shell.run(
+        f"for pid in {numbers}; do stat=$(cat /proc/$pid/stat 2>/dev/null) && "
+        f'printf \'%s %s\\n\' "$pid" "${{stat##*) }}"; done',
+        check=False,
+    ).stdout
+    if targets := kill_targets(pids, stats):
+        shell.run(f"kill -{signal} {' '.join(targets)}", check=False)
+
+
+def stop_part(
+    shell: Shell,
+    part: Part,
+    instance: str,
+    *,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> list[int]:
+    """Stop `part`'s processes: each signal of `part.stop` to their process groups, then up to
+    its wait for them to end, then KILL. Returns the processes left (none when it stopped)."""
+    pids = part_pids(shell, instance, part.name)
+    for signal, wait in [*part.stop.signals, ("KILL", KILL_WAIT_S)]:
+        if not pids:
+            return []
+        _signal(shell, signal, pids)
+        deadline = clock() + wait
+        while True:
+            sleep(min(POLL_S, max(0.0, deadline - clock())))
+            pids = part_pids(shell, instance, part.name)
+            if not pids:
+                return []
+            if clock() >= deadline:
+                break
+    return pids

@@ -4,7 +4,7 @@ A demo's `demo.py` builds one `Demo` (its name, board app, roles, steps and sett
 `demo.main()`. `up` records the setup, each role's board, the checkout's layout there and the mark
 (`DEMO_INSTANCE`) it gives the app in `.demo/up.json` before it starts anything, so `down`,
 `status` and `logs` act on what `up` used, never on what the boards look like now. The app runs
-on the demo's first role.
+on the demo's first role; a demo of `parts` (sima_demo.parts) says where each part runs.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import secrets
 import shlex
 import stat
@@ -52,6 +51,16 @@ from sima_demo.context import (
     refuse_a_given_demo_folder,
 )
 from sima_demo.names import NAME
+from sima_demo.parts import (
+    ENV_NAME,
+    RESERVED_ENV,
+    Container,
+    Page,
+    PageHealth,
+    Part,
+    PythonApp,
+    Stop,
+)
 from sima_demo.remote import (
     COPY_EXCLUDES,
     DEMO_NAME,
@@ -95,16 +104,15 @@ from sima_demo.steps import (
     StepBuilder,
     StepFailed,
 )
-from sima_demo.steps._files import checkout_file
 
 DEFAULT_PYTHON = "~/pyneat/bin/python"
+# What `Demo(name, app)` gives its app part and page when the demo does not say.
+APP_DEFAULTS = {"page_port": 8090, "page_cert": None, "up_timeout_s": 120, "stop_timeout_s": 30}
 PROGRESS_EVERY_S = 15
 APP_LOG_TAIL = 20  # lines of the app's log shown when it ends while starting
 DEFAULT_LOG_LINES = 50
 APP_LOG = "logs/app.log"  # in the app's state folder
 DOWN_UNREACHABLE = "DOWN (the board does not answer)"
-ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")  # up sets these
 # What preparing the board side in up (the .demo's owner, the base) can fail with.
 PREPARE_ERRORS = (BoardError, BoardUnreachable, CommandFailed, OSError, StepFailed, UnsafeDelete)
 
@@ -174,27 +182,32 @@ def same_board(one: Board, other: Board) -> bool:
 
 
 class Demo:
-    """One demo: its name (the board folder's name in copy mode), its board app (the module in
-    `board/<app>/`), the steps setup runs in order and the settings they and `env` read. The
-    app's page answers on `page_port`, over HTTPS when the demo gives its certificate
-    (`page_cert`, a path in the checkout such as `tls/cert.pem`). The board's Python (`python`)
-    is a path, or a function of the context for one that depends on the board (`ctx.python`).
-    `roles` name the boards the demo runs on (setups.toml maps them to boards); the app runs on
-    the first."""
+    """One demo: its name (the board folder's name in copy mode), what `up` starts, the steps
+    setup runs in order and the settings they and `env` read. The board's Python (`python`) is a
+    path, or a function of the context for one that depends on the board (`ctx.python`). `roles`
+    name the boards the demo runs on (setups.toml maps them to boards).
+
+    What `up` starts is either its board `app` (the module in `board/<app>/`) on the first role,
+    whose page answers on `page_port`, over HTTPS when the demo gives its certificate
+    (`page_cert`, a path in the checkout such as `tls/cert.pem`); or its `parts`, in start order,
+    with the `page` one of them serves. `checkout=False` keeps the checkout off the boards."""
 
     def __init__(
         self,
         name: str,
-        app: str,
+        app: str | None = None,
         *,
         steps: list[Step],
+        parts: Sequence[Part] | None = None,
+        page: Page | None = None,
+        checkout: bool = True,
         settings: Mapping[str, str | Setting] | None = None,
         removed: Mapping[str, str] | None = None,
         env: Callable[[Context], Mapping[str, str]] | None = None,
-        page_port: int = 8090,
+        page_port: int | None = None,
         page_cert: str | None = None,
-        up_timeout_s: int = 120,
-        stop_timeout_s: int = 30,
+        up_timeout_s: int | None = None,
+        stop_timeout_s: int | None = None,
         status_parts: list[StatusPart] | None = None,
         python: str | Callable[[Context], str] = DEFAULT_PYTHON,
         roles: Sequence[str] = ("board",),
@@ -204,8 +217,6 @@ class Demo:
                 f"the demo name {name!r} is not one folder name (letters, digits, '.', '_' and "
                 "'-', starting with a letter or digit)"
             )
-        if not (app.isascii() and app.isidentifier()):
-            raise ValueError(f"the app {app!r} is not a Python module name")
         if not callable(python):
             check_python(python)
         if isinstance(roles, str) or not roles:
@@ -224,8 +235,51 @@ class Demo:
                     f"{SETTINGS_ENV_PREFIX}<KEY> sets it)"
                 )
         self.name = name
-        self.app = app
         self.roles = tuple(roles)
+        if not isinstance(checkout, bool):
+            raise ValueError(f"checkout is True or False, not {checkout!r}")
+        self.checkout = checkout
+        app_options = {
+            "page_port": page_port,
+            "page_cert": page_cert,
+            "up_timeout_s": up_timeout_s,
+            "stop_timeout_s": stop_timeout_s,
+        }
+        if (app is None) == (parts is None):
+            raise ValueError("a demo has either app or parts")
+        if app is not None:
+            if page is not None:
+                raise ValueError(
+                    "the app's page is page_port and page_cert; page= is for a demo of parts"
+                )
+            app_options = {
+                key: APP_DEFAULTS[key] if value is None else value
+                for key, value in app_options.items()
+            }
+            page = Page(APP_PART, app_options["page_port"], app_options["page_cert"])
+            parts = [
+                Part(
+                    APP_PART,
+                    self.roles[0],
+                    PythonApp(app),
+                    ready=(PageHealth(),),
+                    timeout_s=app_options["up_timeout_s"],
+                    stop=Stop((("TERM", app_options["stop_timeout_s"]),)),
+                )
+            ]
+        elif given := [key for key, value in app_options.items() if value is not None]:
+            raise ValueError(
+                f"{', '.join(given)} describes the app; a demo of parts gives its page as "
+                "page=Page(...) and each part its timeout_s and stop"
+            )
+        self.app = app
+        self.parts = self._check_parts(parts, page)
+        self.page = page
+        # The page as `Demo(name, app)` had it (the app's, until the session starts parts).
+        self.page_port = None if page is None else page.port
+        self.page_cert = None if page is None else page.cert
+        self.up_timeout_s = app_options["up_timeout_s"]
+        self.stop_timeout_s = app_options["stop_timeout_s"]
         self.steps: list[Step] = []
         for step in steps:
             self._add(step)
@@ -241,14 +295,51 @@ class Demo:
         if both := sorted(set(self.removed) & set(self.setting_specs)):
             raise ValueError(f"{', '.join(both)} is both a setting and a removed setting")
         self.env = env or (lambda ctx: {})
-        self.page_port = page_port
-        # The page's own certificate (a path in the checkout): the page is HTTPS, checked
-        # against exactly this certificate.
-        self.page_cert = None if page_cert is None else checkout_file(page_cert, "page certificate")
-        self.up_timeout_s = up_timeout_s
-        self.stop_timeout_s = stop_timeout_s
         self._status_parts = status_parts
         self.python = python
+
+    def _check_parts(self, parts: Sequence[Part], page: Page | None) -> tuple[Part, ...]:
+        """`parts`, when each runs where it can and the page is one of theirs."""
+        if isinstance(parts, Part) or not parts:
+            raise ValueError(f"parts is a list of Part, not {parts!r}")
+        if page is not None and not isinstance(page, Page):
+            raise ValueError(f"page is a Page, not {page!r}")
+        names: set[str] = set()
+        for part in parts:
+            if not isinstance(part, Part):
+                raise ValueError(f"a demo's part is a Part, not {part!r}")
+            if part.name in names:
+                raise ValueError(f"the demo has two parts named {part.name}")
+            names.add(part.name)
+            if part.where != HOST and part.where not in self.roles:
+                raise ValueError(
+                    f"the part {part.name} runs on {part.where!r}, which is none of "
+                    f"{', '.join([*self.roles, HOST])}"
+                )
+            if isinstance(part.run, Container) and part.where != HOST:
+                raise ValueError(f"the part {part.name} is a container, which runs on the host")
+            if isinstance(part.run, PythonApp):
+                if part.where == HOST:
+                    raise ValueError(f"the part {part.name} is a PythonApp, which runs on a board")
+                if not self.checkout:
+                    raise ValueError(
+                        f"the part {part.name} is a PythonApp, which runs from the checkout on "
+                        "the board: not with checkout=False"
+                    )
+            if any(isinstance(check, PageHealth) for check in part.ready) and (
+                page is None or page.part != part.name
+            ):
+                raise ValueError(
+                    f"the part {part.name} waits for PageHealth but is not the page's part"
+                )
+        if page is not None and page.part not in names:
+            raise ValueError(f"the page's part {page.part!r} is none of the demo's parts")
+        return tuple(parts)
+
+    @property
+    def board_apps(self) -> list[str]:
+        """The modules of the demo's PythonApp parts (`board/<module>/` in the checkout)."""
+        return [part.run.module for part in self.parts if isinstance(part.run, PythonApp)]
 
     def _add(self, step: Step) -> None:
         if any(known.name == step.name for known in self.steps):
@@ -336,14 +427,15 @@ class Demo:
             return 130
 
     def _check_checkout(self, checkout: Path) -> None:
-        """The checkout is this demo's: it has the board app. The default checkout is the running
+        """The checkout is this demo's: it has the board apps. The default checkout is the running
         script's folder, which is not the demo's when it runs from elsewhere (a REPL, a test)."""
-        app = f"board/{self.app}/__main__.py"
-        if not (checkout / app).is_file():
-            raise Failed(
-                f"{checkout} is not the checkout of {self.name}: it has no {app} (run the demo's "
-                "own ./demo.py)"
-            )
+        for module in self.board_apps:
+            app = f"board/{module}/__main__.py"
+            if not (checkout / app).is_file():
+                raise Failed(
+                    f"{checkout} is not the checkout of {self.name}: it has no {app} (run the "
+                    "demo's own ./demo.py)"
+                )
 
 
 class _Session:
