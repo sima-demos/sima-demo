@@ -63,7 +63,8 @@ the versions it names.
 
 | Option | Default | What it is |
 |---|---|---|
-| `settings` | none | The demo's settings and their defaults (see [Settings](#settings)). |
+| `settings` | none | The demo's settings: a default, or a `Setting` with what it accepts (see [Settings](#settings)). |
+| `removed` | none | `{key: why}`: settings that no longer exist; giving one is an error with that text. |
 | `env` | none | `ctx -> {name: value}`: the variables the app gets beyond the ones `up` sets (see [The app's environment](#the-apps-environment)). |
 | `page_port` | `8090` | The port of the app's page on the board. `up` passes it as `DEMO_PORT` and waits on `http://<board>:<page_port>/api/health` (`https://` with `page_cert`). |
 | `page_cert` | none | The page's own certificate, a path in the checkout, outside `.demo` so that copy mode carries it (`tls/cert.pem`, git-ignored): the page is HTTPS, checked against exactly this certificate (see [An HTTPS page](#an-https-page)). |
@@ -322,6 +323,32 @@ keys are lower case letters, digits and `_`. Override one with `--set channel=3`
 `up`) or the environment variable `SIMA_DEMO_CHANNEL=3`, and read them in steps as
 `ctx.settings["channel"]`. `up` records the settings it started the app with; `down`, `status`
 and `logs` use those.
+
+A setting may say what it accepts, with `sima_demo.Setting`: `Setting("fast", choices=("fast",
+"default"))`, `Setting("2", kind=int, min=1, max=4)` (`kind=float` too) or `Setting("x",
+check=fn)`, where `fn(value)` returns what is wrong or `None`. A plain string stays allowed. A
+value that fails is a usage error (exit 2) naming the key, the value and where it came from. A
+default that fails its own check is a `ValueError` when the demo is built.
+
+`Demo(removed={"cp": "use cp_preset"})` retires a setting: giving it anywhere is a usage error
+with that text. A key that is neither a setting nor removed is a usage error naming the known
+ones, whether it comes from the file, `SIMA_DEMO_<KEY>` or `--set`.
+
+**`demo.local.toml`** in the checkout root holds the machine's own values. It is not committed:
+add `demo.local.toml` to the demo's `.gitignore`.
+
+```toml
+setup = "pcie-card0-all"      # optional: this machine's default setup
+[settings]
+nuscenes_tgz = "/data/nuscenes/v1.0-mini.tgz"
+
+[camera]                      # any other table is the demo's own: ctx.local.tables["camera"]
+name = "front"
+```
+
+Setting values may be text or numbers (they become text). The sources combine as follows, the
+last one winning: the demo's defaults, `demo.local.toml`, the recorded values (while the demo is
+up), `SIMA_DEMO_<KEY>`, `--set`.
 
 Settings set with `--set` stay until `down`: a plain `./demo.py up` keeps the recorded ones, and
 only a value given in that run (`--set` or `SIMA_DEMO_<KEY>`) overrides a recorded one, with a

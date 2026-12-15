@@ -18,6 +18,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import NoReturn
 
@@ -58,6 +59,13 @@ from sima_demo.remote import (
     shell_python,
 )
 from sima_demo.safety import UnsafeDelete
+from sima_demo.settings import (
+    SETTINGS_ENV_PREFIX,
+    LocalConfig,
+    Setting,
+    load_local,
+    resolve_settings,
+)
 from sima_demo.state import (
     Failing,
     StateError,
@@ -87,7 +95,6 @@ APP_LOG = "logs/app.log"  # in the app's state folder
 DOWN_UNREACHABLE = "DOWN (the board does not answer)"
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RESERVED_ENV = ("DEMO_INSTANCE", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")  # up sets these
-SETTINGS_ENV_PREFIX = "SIMA_DEMO_"
 SETTING_KEY = re.compile(r"[a-z0-9_]+")  # so that SIMA_DEMO_<KEY upper-cased> names one setting
 # What preparing the board side in up (the .demo's owner, the base) can fail with.
 PREPARE_ERRORS = (BoardError, BoardUnreachable, CommandFailed, OSError, StepFailed, UnsafeDelete)
@@ -146,7 +153,8 @@ class Demo:
         app: str,
         *,
         steps: list[Step],
-        settings: Mapping[str, str] | None = None,
+        settings: Mapping[str, str | Setting] | None = None,
+        removed: Mapping[str, str] | None = None,
         env: Callable[[Context], Mapping[str, str]] | None = None,
         page_port: int = 8090,
         page_cert: str | None = None,
@@ -164,7 +172,7 @@ class Demo:
             raise ValueError(f"the app {app!r} is not a Python module name")
         if not callable(python):
             check_python(python)
-        for key in settings or {}:
+        for key in [*(settings or {}), *(removed or {})]:
             if not (isinstance(key, str) and SETTING_KEY.fullmatch(key)):
                 raise ValueError(
                     f"the setting {key!r} is not a setting name (a-z, 0-9 and '_', so that "
@@ -175,7 +183,17 @@ class Demo:
         self.steps: list[Step] = []
         for step in steps:
             self._add(step)
-        self.settings = dict(settings or {})
+        self.setting_specs = {
+            key: spec if isinstance(spec, Setting) else Setting(spec)
+            for key, spec in (settings or {}).items()
+        }
+        for key, spec in self.setting_specs.items():
+            if problem := spec.problem(spec.default):
+                raise ValueError(f"the default of the setting {key!r} is invalid: {problem}")
+        self.settings = {key: spec.default for key, spec in self.setting_specs.items()}
+        self.removed = dict(removed or {})
+        if both := sorted(set(self.removed) & set(self.setting_specs)):
+            raise ValueError(f"{', '.join(both)} is both a setting and a removed setting")
         self.env = env or (lambda ctx: {})
         self.page_port = page_port
         # The page's own certificate (a path in the checkout): the page is HTTPS, checked
@@ -292,30 +310,25 @@ class _Session:
         self.state = host.checkout / HOST_STATE
         self.up_file = self.state / "up.json"
         self.last_up_file = self.state / "last-up.json"
-        self.explicit = self._explicit_settings()
-        self.settings = {**self.demo.settings, **self.explicit}
         self.board_silent = False  # a step found the board not answering: setup ends with 4
 
-    def _explicit_settings(self) -> dict[str, str]:
-        """The values given in this run: `SIMA_DEMO_<KEY>` in the environment, then `--set`."""
-        explicit = {}
-        for key in self.demo.settings:
-            value = self.host.environ.get(SETTINGS_ENV_PREFIX + key.upper())
-            if value is not None:
-                explicit[key] = value
-        for key, value in self.args.settings:
-            if key not in self.demo.settings:
-                known = ", ".join(sorted(self.demo.settings)) or "none"
-                raise UsageError(f"no such setting: {key} (the demo's settings: {known})")
-            explicit[key] = value
-        return explicit
+    @cached_property
+    def local(self) -> LocalConfig:
+        """`demo.local.toml`, read on first use: only setup and up resolve settings from it, so
+        `down`, `status` and `logs` (they act on the record) work with a broken file."""
+        return load_local(self.host.checkout)
 
     def _settings_over(self, record: UpRecord | None) -> dict[str, str]:
-        """The settings `up` runs with: the demo's defaults, the recorded ones (they stay until
-        `down`) and the values given in this run."""
-        recorded = {} if record is None else record.settings
-        kept = {key: value for key, value in recorded.items() if key in self.demo.settings}
-        return {**self.demo.settings, **kept, **self.explicit}
+        """The settings `setup` and `up` run with: the demo's defaults, `demo.local.toml`, the
+        recorded ones (they stay until `down`), then `SIMA_DEMO_<KEY>` and `--set`."""
+        return resolve_settings(
+            self.demo.setting_specs,
+            self.demo.removed,
+            local=self.local,
+            recorded={} if record is None else record.settings,
+            environ=self.host.environ,
+            given=self.args.settings,
+        )
 
     def run(self) -> int:
         verbs = {
@@ -339,14 +352,18 @@ class _Session:
             runner=self.host.runner,
         )
 
-    def _context(self, board: Board, settings: Mapping[str, str] | None = None) -> Context:
-        return Context(self.demo, self.host, board, self.settings if settings is None else settings)
+    def _context(self, board: Board, settings: Mapping[str, str]) -> Context:
+        return Context(self.demo, self.host, board, settings, local=self.local)
 
     def _recorded(self, record: UpRecord) -> Context:
         """The context up used: its board, layout and settings (a later --set changes none)."""
-        settings = {**self.settings, **record.settings}
+        settings = {**self.demo.settings, **record.settings}
         return Context(
-            self.demo, self.host, record.board, settings, layout=Layout.of_record(record)
+            self.demo,
+            self.host,
+            record.board,
+            settings,
+            layout=Layout.of_record(record),
         )
 
     def _forget(self) -> None:

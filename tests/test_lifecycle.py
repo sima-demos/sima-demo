@@ -1585,6 +1585,45 @@ def test_setup_check_uses_the_settings_of_up_the_recorded_ones_and_the_explicit_
     assert "missing   seen: channel 0" in world.run(demo, "setup", "--check").out
 
 
+def test_up_records_settings_from_the_local_file(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    (world.checkout / "demo.local.toml").write_text("[settings]\nchannel = 7\n")
+    assert world.run(demo, "up").code == 0
+    assert "DEMO_CHANNEL=7 " in world.started()[0]
+    assert load_up(world.up_file).settings == {"channel": "7"}
+    # the recorded value stays while up, even when the file changes; --set beats it
+    (world.checkout / "demo.local.toml").write_text("[settings]\nchannel = 8\n")
+    assert world.run(demo, "up").code == 0
+    assert load_up(world.up_file).settings == {"channel": "7"}
+    assert world.run(demo, "up", "--set", "channel=9").code == 0
+    assert load_up(world.up_file).settings == {"channel": "9"}
+
+
+def test_setup_check_reports_a_removed_key_with_exit_2(world: World):
+    demo, _ = make_demo(world, removed={"chan": "it is called channel"})
+    (world.checkout / "demo.local.toml").write_text('[settings]\nchan = "3"\n')
+    result = world.run(demo, "setup", "--check")
+    assert result.code == 2
+    assert "chan no longer exists: it is called channel; remove it from demo.local.toml" in (
+        result.err
+    )
+    assert world.fake.calls == []
+
+
+def test_down_and_status_work_with_a_broken_local_file(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    assert world.run(demo, "up").code == 0
+    (world.checkout / "demo.local.toml").write_text("[settings\n")
+    assert world.run(demo, "status").code == 0
+    assert world.run(demo, "logs").code != 2
+    assert world.run(demo, "down").code == 0
+    assert world.app is None
+    again = world.run(demo, "up")
+    assert again.code == 2 and "demo.local.toml" in again.err
+
+
 # --- running as root: the board user gets the app's folder ----------------------------------------
 
 BOARD_IDS = "1001\n1002\n"  # the board user's `id -u` and `id -g`

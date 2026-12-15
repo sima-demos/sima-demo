@@ -47,6 +47,7 @@ from sima_demo.safety import (
     check_delete_path,
     guarded_delete,
 )
+from sima_demo.settings import LocalConfig
 from sima_demo.state import (
     Failing,
     Fetch,
@@ -246,11 +247,14 @@ class Context:
         settings: Mapping[str, str],
         *,
         layout: Layout | None = None,
+        local: LocalConfig | None = None,
     ):
         self.demo = demo
         self.host = host
         self.board = board
         self.settings = dict(settings)
+        # demo.local.toml, for the demo's own tables (empty where the verb does not read it)
+        self.local = local or LocalConfig(None, {}, {})
         self.remote = Remote(board, host.runner)
         if layout is not None:
             self.layout = layout
