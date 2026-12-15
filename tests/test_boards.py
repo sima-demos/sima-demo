@@ -5,6 +5,7 @@ import pytest
 from sima_demo.boards import (
     Board,
     BoardError,
+    boards_files,
     check_board,
     container_host_ip,
     default_boards_file,
@@ -41,15 +42,24 @@ def write(path: Path, text: str) -> Path:
     return path
 
 
-def resolve(arg, tmp_path, *, pairing_text=None, boards_text=None, env=None, runner=None):
+def resolve(
+    arg, tmp_path, *, pairing_text=None, boards_text=None, repo_text=None, env=None, runner=None
+):
     pairing = tmp_path / "pairing.rc"
     if pairing_text is not None:
         write(pairing, pairing_text)
     boards = tmp_path / "boards.toml"
     if boards_text is not None:
         write(boards, boards_text)
+    repo = tmp_path / "repo-boards.toml"
+    if repo_text is not None:
+        write(repo, repo_text)
     return resolve_board(
-        arg, pairing=pairing, boards_file=boards, env=env or {}, runner=runner or ssh_config()
+        arg,
+        pairing=pairing,
+        boards_files=[boards, repo],
+        env=env or {},
+        runner=runner or ssh_config(),
     )
 
 
@@ -173,6 +183,51 @@ def test_named_board(tmp_path):
     board = resolve("lab", tmp_path, boards_text=BOARDS)
     assert board == Board(host="10.1.2.3", user="ann", port=2022, folder="/mnt/demos", name="lab")
     assert resolve("plain", tmp_path, boards_text=BOARDS) == Board(host="10.1.2.4", name="plain")
+
+
+def test_repo_boards_file_names_a_board(tmp_path):
+    repo = '[boards.stage]\naddress = "ann@10.1.2.9"\n'
+    assert resolve("stage", tmp_path, boards_text=BOARDS, repo_text=repo) == Board(
+        host="10.1.2.9", user="ann", name="stage"
+    )
+
+
+def test_user_entry_wins_over_the_repos(tmp_path):
+    repo = '[boards.lab]\naddress = "10.9.9.9"\n'
+    assert resolve("lab", tmp_path, boards_text=BOARDS, repo_text=repo).host == "10.1.2.3"
+
+
+def test_offline_and_link_address_are_read(tmp_path):
+    text = '[boards.x]\naddress = "10.1.2.3"\noffline = true\nlink_address = "10.5.0.2"\n'
+    board = resolve("x", tmp_path, boards_text=text)
+    assert (board.offline, board.link_address) == (True, "10.5.0.2")
+    assert board.data_address == "10.5.0.2"
+    plain = resolve("plain", tmp_path, boards_text=BOARDS)
+    assert (plain.offline, plain.link_address, plain.data_address) == (False, None, "10.1.2.4")
+
+
+def test_unknown_board_key_is_refused_naming_the_file(tmp_path):
+    repo = '[boards.x]\naddress = "10.1.2.3"\nofline = true\n'
+    with pytest.raises(BoardError, match=r"repo-boards\.toml.*ofline"):
+        resolve("x", tmp_path, repo_text=repo)
+
+
+def test_link_address_with_a_space_is_refused(tmp_path):
+    text = '[boards.x]\naddress = "10.1.2.3"\nlink_address = "10.5.0.2 x"\n'
+    with pytest.raises(BoardError, match="link_address"):
+        resolve("x", tmp_path, boards_text=text)
+
+
+def test_offline_must_be_true_or_false(tmp_path):
+    with pytest.raises(BoardError, match="offline"):
+        resolve("x", tmp_path, boards_text='[boards.x]\naddress = "h"\noffline = "yes"\n')
+
+
+def test_boards_files_are_the_users_then_the_repos(tmp_path):
+    assert boards_files({"XDG_CONFIG_HOME": "/x"}, tmp_path) == (
+        Path("/x/sima-demo/boards.toml"),
+        tmp_path / "boards.toml",
+    )
 
 
 def test_named_board_wins_over_a_host_of_that_name(tmp_path):

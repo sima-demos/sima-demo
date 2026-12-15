@@ -111,6 +111,14 @@ def _text(data: dict, key: str, *, optional: bool = False) -> str | None:
     return value
 
 
+def _flag(data: dict, key: str) -> bool:
+    """A true/false value; a record from before the key existed has none, which is false."""
+    value = data.get(key, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} is not true or false")
+    return value
+
+
 def _folder(data: dict, key: str, *, optional: bool = False) -> str | None:
     """A folder on the board as the boards file takes it: absolute, normalised, not `/`."""
     value = _text(data, key, optional=optional)
@@ -160,6 +168,8 @@ def _parse(data: object) -> UpRecord:
                 folder=_folder(board, "folder", optional=True),
                 name=_text(board, "name", optional=True),
                 hostname=_text(board, "hostname", optional=True),
+                offline=_flag(board, "offline"),
+                link_address=_text(board, "link_address", optional=True),
             )
         )
         instance = check_instance(_text(data, "instance"))

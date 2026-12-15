@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,6 +16,9 @@ if TYPE_CHECKING:
 
 DEFAULT_USER = "sima"
 DEFAULT_PORT = 22
+
+REPO_BOARDS = "boards.toml"  # a demo's own boards file, in its checkout
+BOARD_KEYS = ("address", "port", "folder", "offline", "link_address")
 
 PAIRING_IP = "DEVKIT_SYNC_DEVKIT_IP"
 PAIRING_USER = "DEVKIT_SYNC_DEVKIT_USER"
@@ -41,6 +44,8 @@ class Board:
     folder: str | None = None  # the board folder for a copy, when a named board sets one
     name: str | None = None
     hostname: str | None = None  # the ssh config's HostName for `host`, when it has another
+    offline: bool = False  # the board has no internet: downloads are staged from the host
+    link_address: str | None = None  # where other machines reach it for data, when not `address`
 
     @property
     def ssh_target(self) -> str:
@@ -51,11 +56,21 @@ class Board:
         """The board's address for anything but ssh (its page): `host` as ssh resolves it."""
         return self.hostname or self.host
 
+    @property
+    def data_address(self) -> str:
+        """The address other machines use for data traffic with the board."""
+        return self.link_address or self.address
+
 
 def default_boards_file(env: Mapping[str, str]) -> Path:
     config_home = env.get("XDG_CONFIG_HOME")
     base = Path(config_home) if config_home else Path.home() / ".config"
     return base / "sima-demo" / "boards.toml"
+
+
+def boards_files(env: Mapping[str, str], checkout: Path) -> tuple[Path, Path]:
+    """The boards files in the order they are read: the user's, then the demo's own."""
+    return default_boards_file(env), checkout / REPO_BOARDS
 
 
 def _unquote(value: str) -> str:
@@ -124,6 +139,10 @@ def check_board(board: Board, where: str = "board") -> Board:
     _check_ssh_word(board.user, "user", where)
     if board.hostname is not None:
         _check_ssh_word(board.hostname, "host", where)
+    if board.link_address is not None:
+        check_address(board.link_address, f"{where}: link_address")
+    if not isinstance(board.offline, bool):
+        raise BoardError(f"{where}: offline must be true or false")
     if isinstance(board.port, bool) or not isinstance(board.port, int):
         raise BoardError(f"{where}: {board.port!r} is not a port (1-65535)")
     _port(str(board.port), where)
@@ -218,7 +237,21 @@ def _named_board(name: str, entry: object, boards_file: Path, runner: Runner) ->
             folder = check_delete_root(folder, homes=())
         except UnsafeDelete as error:
             raise BoardError(f"{where}: folder {folder!r} cannot hold demos: {error}") from error
-    return replace(board, folder=folder, name=name)
+    unknown = sorted(set(entry) - set(BOARD_KEYS))
+    if unknown:
+        raise BoardError(
+            f"{where}: unknown key {', '.join(map(repr, unknown))} "
+            f"(a board takes {', '.join(BOARD_KEYS)})"
+        )
+    offline = entry.get("offline", False)
+    if not isinstance(offline, bool):
+        raise BoardError(f"{where}: offline must be true or false")
+    link = entry.get("link_address")
+    if link is not None:
+        if not isinstance(link, str):
+            raise BoardError(f"{where}: link_address must be an address or host name")
+        link = check_address(link, f"{where}: link_address")
+    return replace(board, folder=folder, name=name, offline=offline, link_address=link)
 
 
 def paired_board(pairing: Path, env: Mapping[str, str]) -> Board | None:
@@ -241,11 +274,12 @@ def resolve_board(
     arg: str | None,
     *,
     pairing: Path,
-    boards_file: Path,
+    boards_files: Sequence[Path],
     env: Mapping[str, str],
     runner: Runner,
 ) -> Board:
     """The board for `--board arg` (a name, `user@host[:port]` or `host`); None: the pairing.
+    A name is looked up in `boards_files` in order; the first file naming it wins.
     `runner` runs `ssh -G` for a board named by its host."""
     if arg is None:
         board = paired_board(pairing, env)
@@ -255,7 +289,8 @@ def resolve_board(
                 "SDK with the board, or pass --board <name | user@host[:port] | host>."
             )
         return board
-    named = _named_boards(boards_file)
-    if arg in named:
-        return _named_board(arg, named[arg], boards_file, runner)
+    for boards_file in boards_files:
+        named = _named_boards(boards_file)
+        if arg in named:
+            return _named_board(arg, named[arg], boards_file, runner)
     return _board_from_string(arg, where="--board", runner=runner)

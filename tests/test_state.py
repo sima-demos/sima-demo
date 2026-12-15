@@ -58,6 +58,22 @@ def test_a_record_keeps_the_boards_hostname(tmp_path: Path):
     assert load_up(path) == alias
 
 
+def test_record_keeps_offline_and_link_address(tmp_path: Path):
+    path = tmp_path / "up.json"
+    linked = record(board=Board(host="devkit", offline=True, link_address="10.5.0.2"))
+    save_up(path, linked)
+    assert load_up(path) == linked
+
+
+def test_a_record_without_offline_and_link_address_loads_with_defaults(tmp_path: Path):
+    path = tmp_path / "up.json"
+    save_up(path, record())
+    data = json.loads(path.read_text())
+    del data["board"]["offline"], data["board"]["link_address"]
+    path.write_text(json.dumps(data))
+    assert load_up(path) == record()
+
+
 def test_nfs_record_without_transport_round_trips(tmp_path: Path):
     path = tmp_path / "up.json"
     nfs = record(

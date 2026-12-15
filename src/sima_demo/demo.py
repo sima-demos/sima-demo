@@ -25,7 +25,7 @@ from typing import NoReturn
 from sima_demo.boards import (
     Board,
     BoardError,
-    default_boards_file,
+    boards_files,
     resolve_board,
 )
 from sima_demo.cli import (
@@ -347,7 +347,7 @@ class _Session:
         return resolve_board(
             self.args.board,
             pairing=self.host.pairing_file,
-            boards_file=default_boards_file(env),
+            boards_files=boards_files(env, self.host.checkout),
             env=env,
             runner=self.host.runner,
         )

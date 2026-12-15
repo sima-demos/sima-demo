@@ -106,14 +106,20 @@ recorded in `.demo/up.json`.
   left out is the one your ssh config sets for that host (`ssh -G`), else `sima` and 22; ssh
   gets the name as given, so the rest of its config applies too, and the page's address is the
   config's `HostName`.
-- `--board NAME` for a board named in `~/.config/sima-demo/boards.toml`, which all demos share:
+- `--board NAME` for a board named in `~/.config/sima-demo/boards.toml`, which all demos share, or
+  in a `boards.toml` committed in the demo's repo (same format); the user's entry wins on a
+  name clash:
 
 ```toml
 [boards.lab]
 address = "sima@192.0.2.10"
 port = 22                # optional
 folder = "/data/demos"   # optional: where copy checkouts go
+offline = true           # optional: the board has no internet; downloads are staged from the host
+link_address = "10.0.0.2"  # optional: the address other machines use for data traffic
 ```
+
+Any other key in a board entry is refused, naming the file.
 
 Up on another board than the running one is refused: `down` first.
 
