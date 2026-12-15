@@ -67,7 +67,8 @@ SDK_RSYNC_MIRROR = "/workspace-rsync"  # the SDK mirrors this with --delete: nev
 DEMO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 PYTHON_PATH = re.compile(r"(~/|/)[A-Za-z0-9._/+-]+")
 
-CheckoutMode = Literal["nfs", "copy"]
+# How the board has the checkout: it sees it (nfs), up copies it (copy), or not at all (none).
+CheckoutMode = Literal["nfs", "copy", "none"]
 FolderState = Literal["ready", "missing", "unusable"]
 
 
@@ -206,7 +207,7 @@ class Remote:
         return self._home
 
 
-def probe_checkout(remote: Remote, checkout: Path, app: str | None) -> CheckoutMode:
+def probe_checkout(remote: Remote, checkout: Path, app: str | None) -> Literal["nfs", "copy"]:
     """`nfs` when the board sees the checkout at the same path, else `copy`: its board app
     `app`, or the demo's `demo.py` for a demo without one."""
     if app is not None and not (isinstance(app, str) and app.isascii() and app.isidentifier()):
@@ -237,8 +238,14 @@ def board_folder(board: Board, demo_name: str, *, home: str) -> str:
     return check_board_folder(posixpath.join(holder, demo_name), home=home)
 
 
-def check_board_folder(folder: str, *, home: str) -> str:
-    """`folder` normalised, when it can be a demo's board folder: the board deletes' root."""
+def check_board_folder(
+    folder: str,
+    *,
+    home: str,
+    instead: str = "choose another folder for this board in the boards file",
+) -> str:
+    """`folder` normalised, when it can be a demo's board folder: a root of board deletes.
+    `instead` says what to do about one under the SDK's mirror."""
     try:
         folder = check_delete_root(folder, homes=[check_home(home)])
     except UnsafeDelete as error:
@@ -246,7 +253,7 @@ def check_board_folder(folder: str, *, home: str) -> str:
     if folder == SDK_RSYNC_MIRROR or folder.startswith(SDK_RSYNC_MIRROR + "/"):
         raise BoardError(
             f"the board folder {folder} is under {SDK_RSYNC_MIRROR}, which the SDK mirrors with "
-            "--delete: choose another folder for this board in the boards file"
+            f"--delete: {instead}"
         )
     return folder
 

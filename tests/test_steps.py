@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 from fakes import Call, FakeBoard, HostTools
 
-from sima_demo import Context, Demo, Host, StepFailed
+from sima_demo import Command, Context, Demo, Host, Part, StepFailed
 from sima_demo.boards import Board
 from sima_demo.remote import Completed
 from sima_demo.steps.board import checkout, neat, pairing
@@ -524,6 +524,24 @@ def test_a_board_folder_under_the_sdks_mirror_is_a_checkout_problem(rig: Rig):
     ctx = Context(make_demo(), rig.host(), {"board": board}, {})
     problem = checkout().check(ctx)
     assert "/workspace-rsync" in problem.message and problem.readme == "Checkout"
+
+
+def test_without_the_checkout_on_the_board_the_step_makes_the_demos_board_folder(rig: Rig):
+    copy_mode(rig)
+    demo = Demo(
+        "demo-template",
+        parts=[Part("stack", "board", Command("run-the-stack"))],
+        checkout=False,
+        steps=[checkout()],
+    )
+    ctx = Context(demo, rig.host(), {"board": Board(host=BOARD_IP)}, {})
+    step = demo.steps[0]
+    problem = step.check(ctx)
+    assert problem.message == f"the demo's board folder, {BOARD_FOLDER}, does not exist yet"
+    step.fix(ctx)
+    assert step.check(ctx) is None
+    assert step.detail(ctx) == f"not on the board, folder {BOARD_FOLDER}"
+    assert not [text for text in rig.fake.remote_commands if text.startswith("test -f")]
 
 
 def test_pairing_answers(rig: Rig):

@@ -235,7 +235,8 @@ sima-demo v0.2 has no setup: `up` on a setup with the same board starts it again
 
 ## Checkout modes
 
-`setup` probes how the board gets the demo:
+`setup` probes how the board gets the demo (a demo with `checkout=False` skips the probe, see
+`none` below):
 
 - `nfs`: the board sees the checkout at the same path (`<checkout>/board/<app>/__main__.py`, or
   `<checkout>/demo.py` for a demo without a board app). The app runs straight from it and writes
@@ -244,14 +245,65 @@ sima-demo v0.2 has no setup: `up` on a setup with the same board starts it again
   the board (or `<folder>/<demo-name>` for a named board with `folder`), with rsync when both ends
   have it, else a tar stream over ssh. `status` names the mode and the transport. Never under
   `/workspace-rsync`: the SDK's own mirror deletes there.
+- `none`: `Demo(..., checkout=False)` keeps the checkout off the board: nothing of it goes there
+  except what the demo's own steps send, so big or licensed data in the checkout never leaves the
+  host. Such a demo has no `PythonApp` part. Its board folder is the same as in copy mode,
+  `ctx.layout.root` (`ctx.board_dir` is None), which `up` makes; its board parts run from the
+  folder's `state`. The checkout is the folder with the demo's `demo.py`. `status` shows
+  `checkout   not on the board (folder <folder>)`.
 
 The board folder, `<folder>`, holds `checkout` (the copy), `state` (what the board writes: logs)
-and `lib` (the board-side base). A change in the checkout is copied again by the next `up`; an
-interrupted copy is copied in full again.
+and `lib` (the board-side base); without the checkout on the board, `state` only. A change in the
+checkout is copied again by the next `up`; an interrupted copy is copied in full again.
 
 Everything the library deletes goes through `sima_demo.safety`, which refuses anything not strictly
-inside `<checkout>/.demo` on the host (and refuses the app's folder, `.demo/app`) or the demo's
-board folder on the board.
+inside one of the demo's folders: on the host the checkout's `.demo` (never the app's folder,
+`.demo/app`) and the demo's `host_folders`; on the board the demo's board folder (the checkout's
+`.demo` in nfs mode) and the folders its `board_folders` gives. A demo that keeps data of its own
+elsewhere declares those folders, and `ctx.delete_host(path)` and `ctx.delete_board(path)` then
+delete strictly inside them too:
+
+```python
+demo = Demo(
+    "my-stack",
+    parts=[...],
+    checkout=False,
+    board_folders=lambda ctx: [ctx.settings["stack_dir"]],  # e.g. /media/nvme/my-stack
+    host_folders=["build"],  # in the checkout, relative to it
+    settings={"stack_dir": "/media/nvme/my-stack"},
+    steps=[...],
+)
+```
+
+A declared board folder gets the checks of the demo's own: an absolute path at least two folders
+below `/`, neither the board user's home nor above it, not under `/workspace-rsync`; nor may it be
+or contain the demo's own board folder, nor, in nfs mode, be, contain or lie in the checkout (the
+board would delete the host's files). `setup`, `setup --check` and `up` check them before any step
+runs (`ctx.board_roots` has them all). A host folder must be a folder inside the checkout, not the
+checkout itself, that no symlink leads elsewhere (`ctx.host_roots`).
+
+Beyond those folder rules, a delete on the board refuses, and deletes nothing, when:
+
+- the path or a folder above it is a symlink, or `$HOME` is not absolute or does not resolve;
+- the root does not resolve, or the shell's `test` has no `-ef`, or `find`, `sort` or `awk`
+  fails;
+- the path or the root is `$HOME` or a folder above it, compared by path and by device and inode
+  from the resolved `$HOME` up to `/` (this also catches a symlink or bind mount of them);
+- the board's mount table (`/proc/self/mountinfo`) lists a mount point at the path or below it,
+  a bind mount from the same filesystem included, or cannot be read;
+- `find -xdev` finds a second device inside the path, or `-samefile` finds `$HOME` or a folder
+  above it (but `/`) inside it, on the path's own filesystem (a bind mount of them inside it).
+
+`rm` then runs with `--one-file-system`, so it does not delete into another filesystem mounted
+below the path (it fails there instead). The board needs GNU `find` and `rm`, `sort`, `awk` and
+a readable `/proc/self/mountinfo`, as a DevKit has.
+
+A delete on the host refuses, and deletes nothing, when the path or a folder above it within its
+root is a symlink, the root resolves to the home or above it, the tree at the path holds a folder
+on another device (a mount point) or the home or a folder above it (but `/`) by device and inode,
+or the host's mount table (`/proc/self/mountinfo`) lists a mount point at the resolved path or
+below it, or cannot be read. It reads the tree once before deleting, without following symlinks.
+The host therefore needs a readable `/proc/self/mountinfo` (Linux); without one it deletes nothing.
 
 ### Running as root in the SDK container
 
@@ -361,7 +413,7 @@ Ready-made steps, in `sima_demo.steps`:
 | Step | Ensures |
 |---|---|
 | `board.pairing()` | The board answers over ssh. |
-| `board.checkout()` | The board can run the checkout (nfs), or its folder for a copy exists. |
+| `board.checkout()` | The board can run the checkout (nfs), or its folder for a copy (or, with `checkout=False`, the demo's board folder) exists. |
 | `board.neat(version)` | The board's `pyneat` has this version. |
 | `insight.insight(channel)` | Insight answers and has the channel. |
 | `insight.source(slot, codecs=None)` | Insight's source `src<slot>` has a stream, and with `codecs` (names as Insight gives them, `("h264", "h265")`) one in one of them. |
@@ -516,7 +568,7 @@ detached in a session of its own (every part starts so), with:
 | `DEMO_INSTANCE` | `up`'s mark for this start; the page's health answers with it, and `down` finds the part's processes by it. |
 | `DEMO_PART` | The part's name (`app`). |
 | `DEMO_PORT` | The page's port (`page_port`), on the page's part only. |
-| `DEMO_STATE_DIR` | The folder the part may write to; its log is `logs/<part>.log` there. On a board the checkout's `.demo/app` (nfs) or the board folder's `state` (copy); for a host part the checkout's `.demo/host`. |
+| `DEMO_STATE_DIR` | The folder the part may write to; its log is `logs/<part>.log` there. On a board the checkout's `.demo/app` (nfs) or the board folder's `state` (copy, none); for a host part the checkout's `.demo/host`. |
 | `DEMO_SETUP` | The setup's name, empty without one. |
 | `DEMO_HOST_ADDRESS` | This host's address as the part's board reaches it (`ctx.host_address`, below). |
 | `DEMO_BOARD_<ROLE>_ADDRESS` | Each role's board address for data (`link_address`, else its address). |
@@ -599,12 +651,13 @@ def test_cats_fix(tmp_path):
 
 For a demo with `page_cert`, `make_context(..., fetch=...)` gets `fetch(url, cafile=<path>)`.
 `demo.run(["setup", "--check", "--board", "sima@192.0.2.10"], host=ctx.host)` runs a whole verb
-against the fake; its output is in `ctx.host.stdout`. Host time in such a context moves only when the
-code sleeps, so `up` and `down` reach their timeouts at once; deletes happen only inside the
-checkout, and `ctx.host.remover.removed` lists them. The context's host does not run as root,
-so `give_to_board` changes nothing; after `ctx.host.euid = lambda: 0` (and
-`fake.on("id -u", stdout="1000\n1000\n")`) it records what it gives in `ctx.host.chown.given`,
-still without changing an owner.
+against the fake; its output is in `ctx.host.stdout`. Host time in such a context moves only when
+the code sleeps, so `up` and `down` reach their timeouts at once; deletes happen only inside the
+checkout, and `ctx.host.remover.removed` lists them. For a demo without a board app, the
+context's checkout gets a `demo.py` (what makes it the demo's for `demo.run`) when it has none.
+The context's host does not run as root, so `give_to_board` changes nothing; after
+`ctx.host.euid = lambda: 0` (and `fake.on("id -u", stdout="1000\n1000\n")`) it records what it
+gives in `ctx.host.chown.given`, still without changing an owner.
 
 ## Development
 

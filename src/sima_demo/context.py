@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TextIO
 
 from sima_demo.boards import Board, BoardError, check_address, container_host_ip, paired_board
@@ -37,6 +37,7 @@ from sima_demo.remote import (
     Runner,
     Transfer,
     board_folder,
+    check_board_folder,
     check_python,
     choose_transfer,
     probe_checkout,
@@ -46,6 +47,8 @@ from sima_demo.safety import (
     UnsafeDelete,
     board_delete_command,
     check_delete_path,
+    check_delete_root,
+    choose_delete_root,
     guarded_delete,
 )
 from sima_demo.settings import LocalConfig
@@ -197,11 +200,12 @@ class Layout:
     nfs: the board sees the checkout at the host's path; the app runs from it and the board writes
     to the checkout's `.demo/app` (an up before v0.2.5 recorded `.demo` itself). copy: the demo's
     board folder holds the copy (`checkout`), what the board writes (`state`) and the board-side
-    base (`lib`); it is the root of every board delete.
+    base (`lib`); it is the root of board deletes. none: the demo's board folder holds `state`
+    only, nothing of the checkout and no base (no part reads it: `base_dir` stays empty).
     """
 
     mode: CheckoutMode
-    board_dir: str  # the checkout as the board sees it; the app runs from its `board`
+    board_dir: str | None  # the checkout as the board sees it (None: none); the app runs from it
     state_dir: str  # where the board writes; the app's log is `<state_dir>/logs/app.log`
     base_dir: str  # the board-side base, on the app's PYTHONPATH
     root: str  # the root of deletes on the board
@@ -223,15 +227,22 @@ class Layout:
         )
 
     @classmethod
+    def none(cls, folder: str) -> Layout:
+        return cls(
+            "none",
+            None,
+            posixpath.join(folder, BOARD_STATE),
+            posixpath.join(folder, BOARD_BASE),
+            folder,
+        )
+
+    @classmethod
     def of_record(cls, record: BoardRecord, *, boards: int) -> Layout:
         """The layout `up` used on a board, as its record of a demo on `boards` boards says; a
-        record that fits neither mode is damaged."""
+        record that fits none of the modes is damaged."""
         if record.mode == "none":
-            raise StateError(
-                "the up record has a board without the checkout, which this sima-demo version "
-                "cannot act on: use the sima-demo version that ran up"
-            )
-        if record.mode == "nfs":
+            layout = cls.none(posixpath.dirname(record.state_dir))
+        elif record.mode == "nfs":
             layout = cls.nfs(record.board_dir)
             if record.state_dir == layout.root:  # the app's folder of an up before v0.2.5
                 layout = replace(layout, state_dir=layout.root)
@@ -283,6 +294,7 @@ class Context:
         if self.role in self._layouts:
             self.layout = self._layouts[self.role]
         self._roles = {self.role: self}  # every role's context, shared with them
+        self._asking_board_folders = False  # the demo's board_folders runs (board_roots)
 
     def for_role(self, role: str) -> Context:
         """The context of `role`: the same host, settings, setup and recorded layouts, made on
@@ -315,17 +327,26 @@ class Context:
 
     @cached_property
     def layout(self) -> Layout:
+        """The demo's layout on this role's board: without its checkout there (`checkout=False`)
+        its board folder alone; else as the probe finds it (nfs) or for a copy."""
+        if not self.demo.checkout:
+            return Layout.none(self._board_folder)
         apps = self.demo.board_apps
         if probe_checkout(self.remote, self.checkout, apps[0] if apps else None) == "nfs":
             return Layout.nfs(str(self.checkout))
-        return Layout.copy(board_folder(self.board, self.demo.name, home=self.remote.home()))
+        return Layout.copy(self._board_folder)
+
+    @property
+    def _board_folder(self) -> str:
+        return board_folder(self.board, self.demo.name, home=self.remote.home())
 
     @property
     def mode(self) -> CheckoutMode:
         return self.layout.mode
 
     @property
-    def board_dir(self) -> str:
+    def board_dir(self) -> str | None:
+        """The checkout as the board sees it; None when it is not on the board."""
         return self.layout.board_dir
 
     @property
@@ -567,35 +588,122 @@ class Context:
         for path in (logs, folder):  # the folder last, while it is still root's
             self.host.chown(str(in_place(path)), uid, gid)
 
-    def _host_delete_path(self, path: Path | str) -> str:
-        """`path` normalised, when the host may delete it: strictly inside the checkout's `.demo`
-        and outside the app's folder, which may belong to the board user."""
-        checked = check_delete_path(str(path), str(self.host_state), home=self.host.home)
+    @property
+    def host_roots(self) -> tuple[Path, ...]:
+        """Where the host may delete: the checkout's `.demo` and each of the demo's
+        `host_folders` in the checkout. A declared folder must resolve to exactly itself inside
+        the checkout: one that a symlink leads elsewhere (out of the checkout, to the checkout
+        itself, into the app's folder) raises UnsafeDelete."""
+        checkout = Path(os.path.realpath(self.checkout))
+        roots = [self.host_state]
+        for folder in self.demo.host_folders:
+            root = self.checkout / folder
+            resolved = Path(os.path.realpath(root))
+            if resolved != checkout / folder:  # `folder` is relative, without `..`, never empty
+                raise UnsafeDelete(
+                    f"refusing to delete under the demo's host folder {folder!r}: it resolves to "
+                    f"{resolved}, not to the folder {checkout / folder} inside the checkout"
+                )
+            roots.append(root)
+        return tuple(roots)
+
+    def _host_delete_path(self, path: Path | str) -> tuple[str, str]:
+        """`path` normalised and the root it lies in, when the host may delete it: strictly
+        inside one of `host_roots` and outside the app's folder, which may belong to the board
+        user."""
+        home = self.host.home
+        roots = [str(root) for root in self.host_roots]
+        root = choose_delete_root(str(path), roots, home=home)
+        checked = check_delete_path(str(path), root, home=home)
         app = str(self.app_folder)
         if checked == app or checked.startswith(app + "/"):
             raise UnsafeDelete(
                 f"refusing to delete {checked!r}: it is in the app's folder, which the library "
                 "leaves to the app"
             )
-        return checked
+        return checked, root
 
     def delete_host(self, path: Path | str) -> None:
-        """Delete `path` on the host, only strictly inside the checkout's `.demo` and outside
-        the app's folder."""
-        checked = self._host_delete_path(path)
-        guarded_delete(checked, str(self.host_state), self.host.remover, home=self.host.home)
+        """Delete `path` on the host, only strictly inside one of `host_roots` and outside the
+        app's folder."""
+        checked, root = self._host_delete_path(path)
+        guarded_delete(checked, root, self.host.remover, home=self.host.home)
 
     def delete_host_if_present(self, path: Path | str) -> None:
         """`delete_host(path)` when something is there; a path `delete_host` refuses is refused
         even when nothing is."""
-        checked = self._host_delete_path(path)
+        checked, _ = self._host_delete_path(path)
         if os.path.lexists(checked):
             self.delete_host(checked)
 
+    @cached_property
+    def board_roots(self) -> tuple[str, ...]:
+        """Where this role's board may delete: the layout's root and each folder the demo's
+        `board_folders` gives for this context (asked once per context).
+
+        Each declared folder gets the checks of the demo's own board folder (`check_board_folder`
+        with the board user's home: deep enough, neither the home nor above it, not under the
+        SDK's mirror) and must neither be nor contain the layout's root, nor (nfs) be, contain
+        or lie inside the checkout, which is the host's; else UnsafeDelete. A function that
+        gives anything but a list of folders, or that asks for the roots itself (a delete on
+        the board), raises StepFailed."""
+        home = self.remote.home()
+        try:
+            root = check_delete_root(self.layout.root, homes=(home,))
+        except UnsafeDelete as error:
+            raise UnsafeDelete(f"the demo's board folder {self.layout.root!r}: {error}") from error
+        checkout = PurePosixPath(posixpath.normpath(self.board_dir)) if self.mode == "nfs" else None
+        roots = [root]
+        for folder in self._declared_board_folders():
+            try:
+                checked = check_board_folder(
+                    folder, home=home, instead="give the demo's board_folders another folder"
+                )
+            except BoardError as error:
+                raise UnsafeDelete(f"the demo's board_folders: {error}") from error
+            declared = PurePosixPath(checked)
+            if PurePosixPath(root).is_relative_to(declared):
+                why = f"it is or contains {root}, the demo's own folder"
+            elif checkout is not None and (
+                checkout.is_relative_to(declared) or declared.is_relative_to(checkout)
+            ):
+                why = f"it is, contains or lies in the checkout {checkout}, which the board sees"
+            else:
+                roots.append(checked)
+                continue
+            raise UnsafeDelete(
+                f"the demo's board_folders: refusing to delete under {checked!r}: {why}"
+            )
+        return tuple(dict.fromkeys(roots))
+
+    def _declared_board_folders(self) -> Sequence[str]:
+        """What the demo's `board_folders` gives for this context: a list of folders."""
+        if self.demo.board_folders is None:
+            return ()
+        if self._asking_board_folders:
+            raise StepFailed(
+                "the demo's board_folders cannot delete on the board or ask for ctx.board_roots: "
+                "it gives them"
+            )
+        self._asking_board_folders = True
+        try:
+            with demo_code("board_folders"):
+                given = self.demo.board_folders(self)
+        finally:
+            self._asking_board_folders = False
+        if isinstance(given, str) or not (
+            isinstance(given, Sequence) and all(isinstance(folder, str) for folder in given)
+        ):
+            raise StepFailed(
+                f"the demo's board_folders gave {given!r}, not a list of board folders"
+            )
+        return given
+
     def delete_board(self, path: str) -> None:
-        """Delete `path` on the board, only strictly inside the layout's root."""
-        command = board_delete_command(path, self.layout.root, home=self.remote.home())
-        self.remote.run(command)
+        """Delete `path` on the board, only strictly inside one of `board_roots`."""
+        home = self.remote.home()
+        root = choose_delete_root(path, self.board_roots, home=home)
+        self.remote.run(board_delete_command(path, root, home=home))
 
     @cached_property
     def _transfer(self) -> Transfer:
@@ -615,7 +723,8 @@ class Context:
         The base is staged in the checkout's `.demo/board-lib`, which is `base_dir` in nfs mode:
         copied into a fresh `board-lib.partial`, which replaces `board-lib` only once it is
         complete. In copy mode up then copies it to the board folder's `lib` the way it copies
-        the checkout. The board only reads it: it is not given to the board user.
+        the checkout. The board only reads it: it is not given to the board user. Without the
+        checkout on the board (none) no part reads it, and up does not place it.
         """
         staged = self.host_state / NFS_BASE
         partial = staged.with_name(f"{NFS_BASE}.partial")

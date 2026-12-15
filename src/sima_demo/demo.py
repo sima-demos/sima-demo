@@ -89,6 +89,7 @@ from sima_demo.remote import (
     CommandFailed,
     check_python,
     copy_fingerprint,
+    make_board_folder,
 )
 from sima_demo.safety import UnsafeDelete
 from sima_demo.settings import (
@@ -124,6 +125,8 @@ from sima_demo.steps import (
 )
 
 DEFAULT_PYTHON = "~/pyneat/bin/python"
+# What makes a folder the checkout of a demo without a board app (one with the app has the app).
+CHECKOUT_MARKER = "demo.py"
 # What `Demo(name, app)` gives its app part and page when the demo does not say.
 APP_DEFAULTS = {"page_port": 8090, "page_cert": None, "up_timeout_s": 120, "stop_timeout_s": 30}
 DEFAULT_LOG_LINES = 50
@@ -185,7 +188,12 @@ class Demo:
     What `up` starts is either its board `app` (the module in `board/<app>/`) on the first role,
     whose page answers on `page_port`, over HTTPS when the demo gives its certificate
     (`page_cert`, a path in the checkout such as `tls/cert.pem`); or its `parts`, in start order,
-    with the `page` one of them serves. `checkout=False` keeps the checkout off the boards."""
+    with the `page` one of them serves. `checkout=False` keeps the checkout off the boards.
+
+    The library deletes only inside the demo's folders: on a board its board folder (or the
+    checkout's `.demo` there in nfs mode) and the folders `board_folders` gives for a context; on
+    the host the checkout's `.demo` and `host_folders`, folders inside the checkout given
+    relative to it."""
 
     def __init__(
         self,
@@ -196,6 +204,8 @@ class Demo:
         parts: Sequence[Part] | None = None,
         page: Page | None = None,
         checkout: bool = True,
+        board_folders: Callable[[Context], Sequence[str]] | None = None,
+        host_folders: Sequence[str] = (),
         settings: Mapping[str, str | Setting] | None = None,
         removed: Mapping[str, str] | None = None,
         env: Callable[[Context], Mapping[str, str]] | None = None,
@@ -234,6 +244,13 @@ class Demo:
         if not isinstance(checkout, bool):
             raise ValueError(f"checkout is True or False, not {checkout!r}")
         self.checkout = checkout
+        if board_folders is not None and not callable(board_folders):
+            raise ValueError(
+                f"board_folders is a function of the context that gives the demo's board "
+                f"folders, not {board_folders!r}"
+            )
+        self.board_folders = board_folders
+        self.host_folders = _host_folders(host_folders)
         app_options = {
             "page_port": page_port,
             "page_cert": page_cert,
@@ -422,15 +439,34 @@ class Demo:
             return 130
 
     def _check_checkout(self, checkout: Path) -> None:
-        """The checkout is this demo's: it has the board apps. The default checkout is the running
-        script's folder, which is not the demo's when it runs from elsewhere (a REPL, a test)."""
-        for module in self.board_apps:
-            app = f"board/{module}/__main__.py"
-            if not (checkout / app).is_file():
+        """The checkout is this demo's: it has the board apps, or `demo.py` for a demo without
+        one. The default checkout is the running script's folder, which is not the demo's when
+        it runs from elsewhere (a REPL, a test)."""
+        markers = [f"board/{module}/__main__.py" for module in self.board_apps] or [CHECKOUT_MARKER]
+        for marker in markers:
+            if not (checkout / marker).is_file():
                 raise Failed(
-                    f"{checkout} is not the checkout of {self.name}: it has no {app} (run the "
+                    f"{checkout} is not the checkout of {self.name}: it has no {marker} (run the "
                     "demo's own ./demo.py)"
                 )
+
+
+def _host_folders(folders: Sequence[str]) -> tuple[str, ...]:
+    """`folders` normalised, when each is a folder inside the checkout given relative to it:
+    not empty, not absolute, without `..`, and not the checkout itself."""
+    if isinstance(folders, str):
+        raise ValueError(f"host_folders is a list of folders in the checkout, not {folders!r}")
+    checked = []
+    for folder in folders:
+        text = folder if isinstance(folder, str) else ""
+        parts = [part for part in text.split("/") if part not in ("", ".")]
+        if not parts or ".." in parts or text.startswith("/") or "\0" in text:
+            raise ValueError(
+                f"the host folder {folder!r} is not a folder inside the checkout (a path relative "
+                "to it, without '..')"
+            )
+        checked.append("/".join(parts))
+    return tuple(checked)
 
 
 class _Session:
@@ -534,6 +570,7 @@ class _Session:
         resolved = self._resolve()
         if self.args.check:
             ctx = self._context(resolved, self._settings_over(load_up(self.up_file)))
+            self._check_board_folders(ctx)
             self.host.say(f"setup --check on {describe_boards(resolved.boards)}:")
             if self._run_setup(ctx, fix=False):
                 return EXIT_UNREACHABLE if self.board_silent else EXIT_FAILED
@@ -542,10 +579,28 @@ class _Session:
         refuse_a_given_demo_folder(self.host)
         with checkout_lock(self.state):
             ctx = self._context(resolved, self._settings_over(load_up(self.up_file)))
+            self._check_board_folders(ctx)
             if self._run_setup(ctx, fix=True):
                 raise self._incomplete("fix what is listed above, then run it again")
         self.host.say("setup done: ./demo.py up starts the demo")
         return 0
+
+    def _check_board_folders(self, ctx: Context) -> None:
+        """Fail before any step runs when the folders the demo's `board_folders` gives are not
+        ones the library may delete in (`ctx.board_roots`), on each role's board that answers;
+        the steps report a board that does not, or whose own folder is unusable."""
+        if self.demo.board_folders is None:
+            return
+        for role in ctx.boards:
+            role_ctx = ctx.for_role(role)
+            if not role_ctx.remote.answers():
+                continue
+            try:
+                _ = role_ctx.board_roots
+            except (BoardError, BoardUnreachable, CommandFailed):
+                continue  # the board's own folder or home: the steps say what is wrong
+            except (StepFailed, UnsafeDelete) as error:
+                raise Failed(str(error)) from error
 
     def _run_setup(self, ctx: Context, *, fix: bool) -> bool:
         """Every step's check, and its fix when `fix` and it has one; lists what is left.
@@ -620,6 +675,7 @@ class _Session:
             if record is not None:
                 self._refuse_another(record, resolved)
             ctx = self._context(resolved, self._settings_over(record))
+            self._check_board_folders(ctx)
             if self._run_setup(ctx, fix=True):
                 raise self._incomplete("fix what is listed above, then run ./demo.py up again")
             plan = self._plan(ctx, record)  # a demo's mistake fails before anything changes
@@ -856,7 +912,16 @@ class _Session:
 
     def _prepare(self, ctx: Context, pushed: str | None) -> BoardRecord:
         """Copy the checkout (copy mode), give the board user the app's folder (nfs, as root)
-        and place the base on the role's board; its record."""
+        and place the base on the role's board; without the checkout there (none), only make
+        the demo's board folder. Its record."""
+        if ctx.mode == "none":
+            try:
+                make_board_folder(ctx.remote, ctx.layout.root)
+            except PREPARE_ERRORS as error:
+                raise _failure(error)(
+                    f"could not make the demo's board folder {ctx.layout.root}: {error}"
+                ) from error
+            return self._board_record(ctx, None, pushed)
         transport = None
         if ctx.mode == "copy":
             try:
@@ -1029,7 +1094,12 @@ class _Session:
         for role, board in record.boards.items():
             self._line(f"board {role}" if several else "board", describe(board.board))
         for role, board in record.boards.items():
-            checkout = f"{board.mode} ({board.transport})" if board.transport else board.mode
+            if board.mode == "none":  # the recorded layout: no probe
+                checkout = f"not on the board (folder {ctx.for_role(role).layout.root})"
+            elif board.transport:
+                checkout = f"{board.mode} ({board.transport})"
+            else:
+                checkout = board.mode
             self._line(f"checkout {role}" if several else "checkout", checkout)
         if record.setup is not None:
             self._line("setup", record.setup.name)

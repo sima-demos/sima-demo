@@ -35,7 +35,7 @@ from pathlib import Path
 
 from sima_demo.boards import Board
 from sima_demo.context import Context, Host
-from sima_demo.demo import Demo
+from sima_demo.demo import CHECKOUT_MARKER, Demo
 from sima_demo.remote import Completed, run_process
 from sima_demo.safety import UnsafeDelete
 from sima_demo.state import Fetch
@@ -424,8 +424,8 @@ def make_context(
 ) -> Context:
     """A `Context` for `demo`'s first role in the folder `checkout`, on `board` (by default one at
     BOARD_ADDRESS) played by `fake` (a new FakeBoard by default); no setup. The checkout and its
-    `board/<module>/__main__.py` of each of its board apps are made when missing. The settings
-    are the demo's, with `settings` overriding some.
+    `board/<module>/__main__.py` of each of its board apps (`demo.py` for a demo without one) are
+    made when missing. The settings are the demo's, with `settings` overriding some.
 
     Host time moves only when the code sleeps (`Clock`), so a wait ends after its timeout at
     once; deletes happen only inside `checkout` (`ctx.host.remover.removed` lists them). The host
@@ -442,6 +442,9 @@ def make_context(
         if not app.exists():  # what makes `checkout` the demo's for `demo.run`
             app.parent.mkdir(parents=True, exist_ok=True)
             app.write_text("# the demo's board app, as make_context leaves it\n")
+    marker = checkout / CHECKOUT_MARKER
+    if not demo.board_apps and not marker.exists():
+        marker.write_text("# the demo, as make_context leaves it\n")
     fake = fake if fake is not None else FakeBoard()
     environ = {"PATH": "/usr/bin:/bin", "HOME": str(checkout)} if environ is None else environ
     clock = Clock()

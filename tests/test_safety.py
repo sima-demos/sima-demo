@@ -1,17 +1,28 @@
 """The guarded delete. No test here deletes anything: refusals run on plain strings or against a
 stub remover that only records its calls, and the symlink cases call `check_delete_path` alone."""
 
+import os
 import shlex
+import subprocess
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
+from sima_demo import safety
 from sima_demo.safety import (
+    BOARD_MOUNTS_AWK,
+    MOUNTINFO,
     UnsafeDelete,
     board_delete_command,
     check_board_path,
     check_delete_path,
     check_delete_root,
     check_home,
+    check_mounts,
+    check_tree,
+    choose_delete_root,
     guarded_delete,
 )
 
@@ -167,6 +178,55 @@ def test_guarded_delete_passes_the_normalised_path_once():
     assert remover.calls == [ROOT + "/a/b"]
 
 
+# Several roots: which one a delete goes through, on strings alone.
+
+DECLARED_ROOT = "/media/nvme/stack"  # a folder a demo declares beside its board folder
+
+
+def test_choose_delete_root_gives_the_root_the_path_is_strictly_inside():
+    roots = [BOARD_ROOT, DECLARED_ROOT]
+    assert choose_delete_root(BOARD_ROOT + "/lib", roots, home=BOARD_HOME) == BOARD_ROOT
+    assert choose_delete_root(DECLARED_ROOT + "//build/", roots, home=BOARD_HOME) == DECLARED_ROOT
+
+
+def test_board_delete_outside_every_root_is_refused():
+    roots = [BOARD_ROOT, DECLARED_ROOT]
+    for path in (
+        BOARD_ROOT,
+        DECLARED_ROOT,
+        "/media/nvme",
+        "/media/nvme/stack-other/x",
+        "/home/sima/sima-demo/other/x",
+        BOARD_HOME,
+    ):
+        with pytest.raises(UnsafeDelete) as refused:
+            choose_delete_root(path, roots, home=BOARD_HOME)
+        assert str(refused.value) == (
+            f"refusing to delete {path!r}: not strictly inside {BOARD_ROOT!r} or {DECLARED_ROOT!r}"
+        )
+
+
+@pytest.mark.parametrize("path", REFUSED_PATHS)
+def test_choose_delete_root_refuses_what_check_delete_path_refuses(path):
+    with pytest.raises(UnsafeDelete, match="refusing to delete"):
+        choose_delete_root(path, [ROOT, DECLARED_ROOT], home=HOME)
+
+
+@pytest.mark.parametrize("root", REFUSED_ROOTS)
+def test_choose_delete_root_refuses_a_refused_root_among_them(root):
+    with pytest.raises(UnsafeDelete, match="refusing to delete"):
+        choose_delete_root(f"{DECLARED_ROOT}/a", [root, DECLARED_ROOT], home=HOME)
+    with pytest.raises(UnsafeDelete, match="refusing to delete"):
+        choose_delete_root(f"{DECLARED_ROOT}/a", [DECLARED_ROOT, root], home=HOME)
+
+
+def test_choose_delete_root_takes_roots_as_a_sequence_not_a_string():
+    with pytest.raises(TypeError, match="not one string"):
+        choose_delete_root(ROOT + "/a", ROOT, home=HOME)
+    with pytest.raises(UnsafeDelete, match="none given"):
+        choose_delete_root(ROOT + "/a", [], home=HOME)
+
+
 # Symlinks: real objects in a fresh tmp_path, checked with check_delete_path only (no remover).
 
 
@@ -224,7 +284,7 @@ def test_a_real_folder_inside_the_tree_is_accepted(tree, tmp_path):
     assert check_delete_path(path, str(tree), home=str(tmp_path / "home")) == path
 
 
-# The board-side command: tested as a string, never run.
+# The board-side command: tested as a string, and run only with its `rm` replaced by a stub.
 
 BOARD_PATH = BOARD_ROOT + "/app"
 
@@ -236,15 +296,53 @@ def test_board_delete_command_is_exactly_this():
         message = shlex.quote(f"sima-demo: refusing to delete {p} on the board: {reason}")
         return f"printf '%s\\n' {message} >&2; false"
 
+    in_root = '"${sima_demo_root%/}"/*'
+    home_in_root = refuse(f"its root {d} resolves to $HOME or a folder above it")
+    another = "(the same folder under another path)"
+    walk = (
+        'sima_demo_seen=; sima_demo_up="$sima_demo_home"; set --; '
+        'while [ -n "$sima_demo_up" ] && [ -z "$sima_demo_seen" ]; do '
+        f'if [ "$sima_demo_up" -ef {p} ]; then sima_demo_seen=path; '
+        f'elif [ "$sima_demo_up" -ef {d} ]; then sima_demo_seen=root; fi; '
+        'case "$sima_demo_up" in /) ;; *) if [ "$#" -gt 0 ]; then set -- "$@" -o; fi; '
+        'set -- "$@" -samefile "$sima_demo_up";; esac; '
+        'case "$sima_demo_up" in /) sima_demo_up=;; '
+        '*/?*) sima_demo_up="${sima_demo_up%/*}"; sima_demo_up="${sima_demo_up:-/}";; '
+        "*) sima_demo_up=;; esac; done; "
+    )
+    failed = refuse("it could not be searched for $HOME and mounts (find failed): not deleting")
+    holds_home = refuse("the folder holds $HOME under another path (a bind mount): not deleting")
+    mount_inside = refuse("a mount point lies inside it: not deleting")
+    find_and_delete = (
+        f'sima_demo_found="$({{ find {p} -xdev \\( \\( "$@" \\) -printf \'home\\n\' -quit '
+        f"\\) -o -printf '%D\\n' 2>/dev/null || echo failed; }} | sort -u)\"; "
+        f'case "$sima_demo_found" in "") {failed};; *failed*) {failed};; '
+        f"*home*) {holds_home};; *[!0-9]*) {mount_inside};; "
+        f"*) rm -rf --one-file-system -- {p};; esac"
+    )
+    delete = (
+        f'sima_demo_mounts="$(sima_demo_target={p} LC_ALL=C awk {shlex.quote(BOARD_MOUNTS_AWK)} '
+        '/proc/self/mountinfo 2>/dev/null || echo failed)"; '
+        f'case "$sima_demo_mounts" in ok) {find_and_delete};; mount) {mount_inside};; '
+        f"*) {refuse('its mounts could not be read (/proc/self/mountinfo): not deleting')};; esac"
+    )
     assert board_delete_command(p, d, home=BOARD_HOME) == (
         f"if [ ! -e {p} ] && [ ! -L {p} ]; then true; "
         f'elif [ ! -L {p} ] && [ "$(CDPATH= cd -P {d} 2>/dev/null && pwd -P)" = {d} ] '
         f'&& case "$HOME" in /*) true;; *) false;; esac; then '
-        f'case "$HOME/" in {p}/*) {refuse("it is or contains $HOME")};; '
-        f'*) case "$(CDPATH= cd -P "$HOME" 2>/dev/null && pwd -P)/" in '
-        f"{p}/*) {refuse('it is or contains $HOME')};; "
-        f"/?*/) rm -rf -- {p};; "
-        f"*) {refuse('$HOME does not resolve to a folder below /')};; esac;; esac; "
+        f'sima_demo_home="$(CDPATH= cd -P "$HOME" 2>/dev/null && pwd -P)"; '
+        f'sima_demo_root="$(CDPATH= cd -P {d} 2>/dev/null && pwd -P)"; '
+        f'case "$sima_demo_root/" in /?*/) if [ / -ef / ]; then {walk}'
+        f'case "$sima_demo_seen" in path) {refuse(f"it is or contains $HOME {another}")};; '
+        f"root) {refuse(f'its root {d} is $HOME or a folder above it {another}')};; "
+        f'*) case "$HOME/" in {p}/*) {refuse("it is or contains $HOME")};; '
+        f'*) case "$sima_demo_home/" in {p}/*) {refuse("it is or contains $HOME")};; '
+        f'/?*/) case "$sima_demo_home/" in {in_root}) {home_in_root};; '
+        f'*) case "$HOME/" in {in_root}) {home_in_root};; '
+        f"*) {delete};; esac;; esac;; "
+        f"*) {refuse('$HOME does not resolve to a folder below /')};; esac;; esac;; esac; "
+        f"else {refuse('this shell cannot compare folders (test -ef): not deleting')}; fi;; "
+        f"*) {refuse(f'its root {d} does not resolve to a folder below /')};; esac; "
         f"else {refuse('it or a folder above it is a symlink, or $HOME is not absolute')}; fi"
     )
 
@@ -254,19 +352,401 @@ def test_board_delete_command_reaches_rm_only_after_every_check_succeeded():
     assert command.count("rm ") == 1
     before_rm = command[: command.index("rm -rf")]
     # rm sits in the branch of the one positive `elif ... && ...; then`, never after an `else`:
-    # a test that errors (exit status 2) makes its condition false and leads to a refusal.
-    assert "else" not in before_rm.replace("elif", "")
-    checks = before_rm[before_rm.index("elif ") : before_rm.index("; then case")]
+    # a test that errors (exit status 2) makes its condition false and leads to a refusal. (The
+    # awk program, one quoted word, has `else`s of its own.)
+    program = shlex.quote(BOARD_MOUNTS_AWK)
+    assert before_rm.count(program) == 1
+    assert "else" not in before_rm.replace(program, "AWK").replace("elif", "")
+    checks = before_rm[before_rm.index("elif ") : before_rm.index("; then sima_demo_home=")]
     assert checks.count("&&") == 3  # two join the three tests, one is inside $(cd ... && pwd)
     assert f"[ ! -L {BOARD_PATH} ]" in checks
     assert f'"$(CDPATH= cd -P {BOARD_ROOT} 2>/dev/null && pwd -P)" = {BOARD_ROOT}' in checks
     assert 'case "$HOME" in /*) true;; *) false;; esac' in checks  # only an absolute $HOME
     # Every cd runs without CDPATH, which could make it print the folder into the comparison.
-    assert command.count("cd -P") == command.count("CDPATH= cd -P") == 2
-    # $HOME, given and resolved, is compared before rm; an unresolvable one is refused.
-    assert before_rm.index('case "$HOME/" in') < before_rm.index('"$(CDPATH= cd -P "$HOME"')
+    assert command.count("cd -P") == command.count("CDPATH= cd -P") == 3
+    # The root must resolve; then every folder from the resolved $HOME up is compared by device
+    # and inode with the path and the root; then $HOME, given and resolved, is compared with the
+    # path and with the resolved root, all before rm; an unresolvable $HOME is refused.
+    order = [
+        'case "$sima_demo_root/" in /?*/)',
+        "if [ / -ef / ]; then",
+        f'if [ "$sima_demo_up" -ef {BOARD_PATH} ]',
+        f'elif [ "$sima_demo_up" -ef {BOARD_ROOT} ]',
+        'case "$sima_demo_seen" in path)',
+        'case "$HOME/" in /home/sima/sima-demo/hand-pose/app/*)',
+        'case "$sima_demo_home/" in /home/sima/sima-demo/hand-pose/app/*)',
+        'case "$sima_demo_home/" in "${sima_demo_root%/}"/*)',
+        'case "$HOME/" in "${sima_demo_root%/}"/*)',
+    ]
+    assert [before_rm.index(text) for text in order] == sorted(
+        before_rm.index(text) for text in order
+    )
     assert command.index("rm -rf") < command.index("$HOME does not resolve")
-    assert command.count("; false") == 4
+    assert command.count("; false") == 16
+    # Then the mount table, and only its `ok` goes on to the find; last, find searches the tree
+    # for the home under another path and for a second device.
+    mounts = before_rm.index(f"sima_demo_target={BOARD_PATH} LC_ALL=C awk ")
+    assert before_rm.index('case "$HOME/" in "${sima_demo_root%/}"/*)') < mounts
+    assert (
+        mounts
+        < before_rm.index('case "$sima_demo_mounts" in ok) ')
+        < before_rm.index(f'"$({{ find {BOARD_PATH} -xdev')
+    )
+    after_rm = command[command.index("rm -rf") :]
+    assert after_rm.index("mount) ") < after_rm.index("could not be read")  # refusals, after
+    # rm only when find and sort gave exactly one device number: the last case, after the
+    # refusals of no output, a failure, the home and anything else (two devices).
+    found = before_rm[before_rm.index('case "$sima_demo_found" in') :]
+    assert [found.index(case) for case in ('"")', "*failed*)", "*home*)", "*[!0-9]*)")] == sorted(
+        found.index(case) for case in ('"")', "*failed*)", "*home*)", "*[!0-9]*)")
+    )
+    assert before_rm.endswith(";; *) ")
+    assert command.index("rm -rf") < command.index(f"its root {BOARD_ROOT} does not resolve")
+
+
+GNU_FIND = "/usr/bin/find"  # the board's find is GNU findutils
+AWK = "/usr/bin/awk"
+BUSYBOX = "/usr/bin/busybox"
+SHELLS = {"dash": ("/bin/sh",), "bash": ("/bin/bash",), "busybox": (BUSYBOX, "sh")}
+# A mount table whose only mount is `/`, as the board's would be with nothing mounted near a path.
+ROOT_MOUNT = "22 1 179:2 / / rw,relatime shared:1 - ext4 /dev/root rw\n"
+
+
+def mountinfo_line(mount_point: str, number: int = 40) -> str:
+    """A mountinfo line for `mount_point`, escaped as the kernel escapes it (backslash first)."""
+    for char, escape in (("\\", "\\134"), (" ", "\\040"), ("\t", "\\011"), ("\n", "\\012")):
+        mount_point = mount_point.replace(char, escape)
+    return f"{number} 22 179:2 /data {mount_point} rw,relatime shared:2 - ext4 /dev/sda1 rw\n"
+
+
+def run_with_stubbed_rm(
+    command: str,
+    home: str,
+    folder: Path,
+    *,
+    shell: tuple[str, ...] = SHELLS["dash"],
+    prelude: str = "",
+    find: str | None = GNU_FIND,
+    sort: bool = True,
+    awk: str | None = AWK,
+    mountinfo: str | None = ROOT_MOUNT,
+) -> tuple[list[str], str]:
+    """Run a board delete command in `shell` (after the shell text `prelude`) with its one
+    `rm -rf --one-file-system --` replaced by a function that only records its arguments, and a
+    PATH that holds nothing but an `rm` that records too and `find`: the real one (it only
+    reads: the command gives it no -delete or -exec), a stub script given as text, or none
+    (None), `sort` unless `sort` is False, and `awk`: the real one, a stub script, or none (in
+    busybox sh as functions, since its own applets come before PATH). The command reads
+    `mountinfo` (text; None: no such file) in place of the board's mount table. No file can be
+    deleted. Returns the recorded calls and what the command wrote to stderr."""
+    deleting = "rm -rf --one-file-system -- "
+    assert command.count(deleting) == 1 and "-delete" not in command and "-exec" not in command
+    reading = f" {MOUNTINFO} 2>/dev/null"  # what awk reads (the refusal names it too)
+    assert command.count(reading) == 1
+    own = Path(tempfile.mkdtemp(dir=folder))  # the run's record, stubs and table, fresh each run
+    record = own / "rm-calls"
+    stub_bin = own / "stub-bin"
+    stub_bin.mkdir()
+    (stub_bin / "rm").write_text(
+        f'#!/bin/sh\nprintf "PATH rm %s\\n" "$*" >> {shlex.quote(str(record))}\n'
+    )
+    (stub_bin / "rm").chmod(0o755)
+    if sort:
+        (stub_bin / "sort").symlink_to("/usr/bin/sort")
+    for name, tool, real in (("find", find, GNU_FIND), ("awk", awk, AWK)):
+        if tool == real:
+            (stub_bin / name).symlink_to(real)
+        elif tool is not None:
+            (stub_bin / name).write_text(tool)
+            (stub_bin / name).chmod(0o755)
+    if shell[0] == BUSYBOX:
+        # busybox sh runs its own applets before anything on PATH; functions come before those.
+        prelude += "".join(
+            f'{name}() {{ {shlex.quote(str(stub_bin / name))} "$@"; }}; '
+            if (stub_bin / name).exists()
+            else f"{name}() {{ return 127; }}; "
+            for name in ("find", "awk", "sort")
+        )
+    table = own / "mountinfo"
+    if mountinfo is not None:
+        table.write_text(mountinfo)
+    stubbed = command.replace(deleting, "stub_rm ")
+    stubbed = stubbed.replace(reading, f" {shlex.quote(str(table))} 2>/dev/null")
+    assert "rm -rf" not in stubbed
+    script = (
+        f'{prelude}stub_rm() {{ printf "%s\\n" "$*" >> {shlex.quote(str(record))}; }}; {stubbed}'
+    )
+    done = subprocess.run(
+        [*shell, "-c", script],
+        env={"HOME": home, "PATH": str(stub_bin)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # one call a line: split at `\n` only, untranslated, as a path may hold CR, VT or FF
+    calls = record.read_bytes().decode().split("\n")[:-1] if record.exists() else []
+    assert (done.returncode == 0) == bool(calls), (done.returncode, done.stderr)
+    return calls, done.stderr
+
+
+@pytest.fixture
+def symlinked_home(tmp_path: Path) -> Path:
+    """A board's folders in tmp_path: the home's real folder `var/home/sima` with a `.ssh` and a
+    demo folder, and `home` a symlink to `var/home`, so `$HOME` is `<tmp>/home/sima`."""
+    top = Path(os.path.realpath(tmp_path)) / "board"
+    real = top / "var" / "home" / "sima"
+    for folder in (real / ".ssh", real / "sima-demo" / "x" / "app"):
+        folder.mkdir(parents=True)
+    (real / ".ssh" / "authorized_keys").write_text("key\n")
+    (top / "home").symlink_to(top / "var" / "home")
+    return top
+
+
+@pytest.mark.parametrize("root", ["var/home", "var/home/sima"])
+def test_a_root_that_resolves_to_the_home_or_above_it_deletes_nothing_on_the_board(
+    symlinked_home: Path, root: str
+):
+    top = symlinked_home
+    home, target = f"{top}/home/sima", f"{top}/var/home/sima/.ssh"
+    command = board_delete_command(target, f"{top}/{root}", home=home)  # passes on strings
+    calls, stderr = run_with_stubbed_rm(command, home, top)
+    assert calls == []
+    assert (
+        f"its root {top}/{root} is $HOME or a folder above it (the same folder under another "
+        "path)" in stderr
+    )  # found by the walk up from the resolved home, which a bind mount cannot hide from
+    assert (top / "var" / "home" / "sima" / ".ssh" / "authorized_keys").is_file()
+
+
+@pytest.mark.parametrize("target", ["var/home", "var/home/sima"])
+def test_a_path_that_is_the_home_or_above_it_under_another_name_deletes_nothing(
+    symlinked_home: Path, target: str
+):
+    top = symlinked_home
+    home = f"{top}/home/sima"  # the strings never show that the path holds it
+    command = board_delete_command(f"{top}/{target}", f"{top}/var", home=home)
+    calls, stderr = run_with_stubbed_rm(command, home, top)
+    assert calls == []
+    assert "it is or contains $HOME (the same folder under another path)" in stderr
+    assert (top / "var" / "home" / "sima" / ".ssh" / "authorized_keys").is_file()
+
+
+def test_a_root_below_the_resolved_home_reaches_the_stubbed_rm(symlinked_home: Path):
+    top = symlinked_home
+    home, root = f"{top}/home/sima", f"{top}/var/home/sima/sima-demo/x"
+    calls, stderr = run_with_stubbed_rm(
+        board_delete_command(f"{root}/app", root, home=home), home, top
+    )
+    assert calls == [f"{root}/app"] and stderr == ""  # the stub saw it; nothing was deleted
+    assert (top / "var" / "home" / "sima" / "sima-demo" / "x" / "app").is_dir()
+
+
+@pytest.fixture
+def bound_home(tmp_path: Path) -> tuple[Path, str]:
+    """A board whose home is bound from a folder inside the demo's tree, emulated without a
+    mount: `$HOME` is the real folder `home/sima`, but the shell sees it (`pwd -P` there) as
+    `alias/sima`, a hard link of `media/nvme/homes/sima` (a file: folders cannot be linked), so
+    no path and no `-ef` from `$HOME` up shows that `media/nvme/homes` holds it; only an inode
+    does. Returns the board's top folder and the prelude that shadows `pwd`."""
+    top = Path(os.path.realpath(tmp_path)) / "board"
+    for folder in (top / "home" / "sima", top / "media" / "nvme" / "homes", top / "alias"):
+        folder.mkdir(parents=True)
+    (top / "media" / "nvme" / "homes" / "sima").write_text("the home's source\n")
+    os.link(top / "media" / "nvme" / "homes" / "sima", top / "alias" / "sima")
+    home, alias = shlex.quote(f"{top}/home/sima"), shlex.quote(f"{top}/alias/sima")
+    prelude = (
+        f'pwd() {{ if [ "$PWD" = {home} ]; then printf "%s\\n" {alias}; '
+        'else command pwd "$@"; fi; }; '
+    )
+    return top, prelude
+
+
+def test_a_folder_that_holds_the_home_under_another_path_deletes_nothing(
+    bound_home: tuple[Path, str],
+):
+    top, prelude = bound_home
+    home, target = f"{top}/home/sima", f"{top}/media/nvme/homes"
+    command = board_delete_command(target, f"{top}/media/nvme", home=home)  # passes on strings
+    calls, stderr = run_with_stubbed_rm(command, home, top, prelude=prelude)
+    assert calls == []
+    assert "the folder holds $HOME under another path (a bind mount): not deleting" in stderr
+    assert (top / "media" / "nvme" / "homes" / "sima").is_file()
+    other = f"{top}/media/nvme/other"
+    (top / "media" / "nvme" / "other").mkdir()
+    calls, _ = run_with_stubbed_rm(
+        board_delete_command(other, f"{top}/media/nvme", home=home), home, top, prelude=prelude
+    )
+    assert calls == [other]  # a tree without the home reaches the stubbed rm
+
+
+@pytest.mark.parametrize(
+    "find",
+    [
+        "#!/bin/sh\nexit 1\n",  # find fails
+        "#!/bin/sh\necho \"find: unknown predicate '-samefile'\" >&2\nexit 1\n",
+        "#!/bin/sh\nexit 2\n",
+        None,  # no find at all (exit 127)
+    ],
+)
+def test_a_find_that_fails_deletes_nothing(symlinked_home: Path, find: str | None):
+    top = symlinked_home
+    home, root = f"{top}/home/sima", f"{top}/var/home/sima/sima-demo/x"
+    command = board_delete_command(f"{root}/app", root, home=home)
+    calls, stderr = run_with_stubbed_rm(command, home, top, find=find)
+    assert calls == []
+    assert "it could not be searched for $HOME and mounts (find failed): not deleting" in stderr
+
+
+def test_no_sort_deletes_nothing(symlinked_home: Path):
+    top = symlinked_home
+    home, root = f"{top}/home/sima", f"{top}/var/home/sima/sima-demo/x"
+    command = board_delete_command(f"{root}/app", root, home=home)
+    calls, stderr = run_with_stubbed_rm(command, home, top, sort=False)
+    assert calls == []
+    assert "it could not be searched for $HOME and mounts (find failed): not deleting" in stderr
+
+
+@pytest.mark.parametrize(
+    "devices",
+    ["2049\\n2050\\n", "2049\\n2049\\n66\\n", "66\\n2049\\n"],
+)
+def test_a_mount_point_inside_the_path_deletes_nothing_on_the_board(
+    symlinked_home: Path, devices: str
+):
+    top = symlinked_home
+    home, root = f"{top}/home/sima", f"{top}/var/home/sima/sima-demo/x"
+    command = board_delete_command(f"{root}/app", root, home=home)
+    # a find that reports what -xdev -printf %D gives with a mount point below the path
+    calls, stderr = run_with_stubbed_rm(command, home, top, find=f"#!/bin/sh\nprintf '{devices}'\n")
+    assert calls == []
+    assert "a mount point lies inside it: not deleting" in stderr
+    calls, _ = run_with_stubbed_rm(command, home, top, find="#!/bin/sh\nprintf '2049\\n2049\\n'\n")
+    assert calls == [f"{root}/app"]  # one device, however many entries: the stubbed rm
+
+
+# The board's mount table: the command reads a fake one in place of /proc/self/mountinfo, so it
+# sees mounts that are not there; nothing is mounted. Each case runs in dash, bash and busybox sh.
+
+
+def run_in_board_folder(
+    top: Path, name: str, mount_points: list[str], shell: str, **stubs
+) -> tuple[list[str], str, str]:
+    """Delete `<root>/<name>` (made as a folder) in `top`'s board folder, with `mount_points`
+    (relative to the root, or absolute) added to the fake mount table. Returns the recorded rm
+    calls, stderr and the path."""
+    home, root = f"{top}/home/sima", f"{top}/var/home/sima/sima-demo/x"
+    target = f"{root}/{name}"
+    Path(target).mkdir(exist_ok=True)
+    table = ROOT_MOUNT + "".join(
+        mountinfo_line(point if point.startswith("/") else f"{root}/{point}")
+        for point in mount_points
+    )
+    command = board_delete_command(target, root, home=home)
+    stubs.setdefault("mountinfo", table)
+    calls, stderr = run_with_stubbed_rm(command, home, top, shell=SHELLS[shell], **stubs)
+    return calls, stderr, target
+
+
+MOUNT_INSIDE = "a mount point lies inside it: not deleting"
+MOUNTS_UNREAD = "its mounts could not be read (/proc/self/mountinfo): not deleting"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize(
+    ("name", "mount_points"),
+    [
+        ("app", ["app"]),  # at the path
+        ("app", ["app/data"]),  # below it
+        ("app", ["elsewhere", "app/data/deeper"]),
+        ("my app", ["my app/cache"]),  # `\040` in the table
+        ("my app", ["my app"]),
+        ("a\\040b", ["a\\040b/c"]),  # a backslash in the name: `\134040` in the table
+        ("t\tn\nx", ["t\tn\nx/c"]),  # `\011` and `\012`
+    ],
+)
+def test_a_mount_point_at_or_below_the_path_deletes_nothing_on_the_board(
+    symlinked_home: Path, shell: str, name: str, mount_points: list[str]
+):
+    calls, stderr, _ = run_in_board_folder(symlinked_home, name, mount_points, shell)
+    assert calls == []
+    assert MOUNT_INSIDE in stderr
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize(
+    ("name", "mount_points"),
+    [
+        ("app", []),
+        ("app", ["app-data", "apps", "ap"]),  # a shared prefix is no folder below it
+        ("app", ["", "/", "../y"]),  # the root, `/` and another demo's folder: above or beside
+        ("my app", ["my", "my app2", "my\tapp"]),
+        ("a\\040b", ["a b/c"]),  # `\040` decoded is a space, not the name's backslash
+    ],
+)
+def test_mounts_beside_or_above_the_path_reach_the_stubbed_rm(
+    symlinked_home: Path, shell: str, name: str, mount_points: list[str]
+):
+    points = [point.rstrip("/") or "/" for point in mount_points]
+    calls, stderr, target = run_in_board_folder(symlinked_home, name, points, shell)
+    assert calls == [target] and stderr == ""  # the stub saw it; nothing was deleted
+
+
+# The kernel leaves CR, VT and FF unescaped in a mount point; busybox awk's default field
+# separator splits at them, so the program splits at single spaces only. Both awks, every shell.
+AWKS = {"mawk": AWK, "busybox-awk": f'#!/bin/sh\nexec {BUSYBOX} awk "$@"\n'}
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("awk", AWKS)
+@pytest.mark.parametrize("name", ["a\rb", "a\vb", "a\fb"])
+def test_a_mount_below_a_path_with_a_raw_control_character_deletes_nothing(
+    symlinked_home: Path, shell: str, awk: str, name: str
+):
+    top = symlinked_home
+    calls, stderr, _ = run_in_board_folder(top, name, [f"{name}/c"], shell, awk=AWKS[awk])
+    assert calls == []
+    assert MOUNT_INSIDE in stderr
+    calls, stderr, target = run_in_board_folder(top, name, [f"{name}c"], shell, awk=AWKS[awk])
+    assert calls == [target] and stderr == ""  # beside it: the stubbed rm
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize(
+    "stubs",
+    [
+        {"mountinfo": None},  # no table to read
+        {"mountinfo": ""},
+        {"mountinfo": ROOT_MOUNT + "garbage\n"},  # a line without a mount point
+        {"mountinfo": ROOT_MOUNT + mountinfo_line("/x").replace("/x", "/x\\999")},
+        {"awk": None},  # no awk at all
+        {"awk": "#!/bin/sh\nexit 2\n"},
+        {"awk": "#!/bin/sh\necho ok; exit 1\n"},  # says ok, but fails
+    ],
+)
+def test_a_mount_table_that_cannot_be_read_deletes_nothing(
+    symlinked_home: Path, shell: str, stubs: dict
+):
+    calls, stderr, _ = run_in_board_folder(symlinked_home, "app", [], shell, **stubs)
+    assert calls == []
+    assert MOUNTS_UNREAD in stderr
+
+
+# bash lets a function shadow `[` and `test` (dash does not): a shell without `-ef`.
+NO_EF = "".join(
+    f'{name}() {{ case "$2" in -ef) return 2;; esac; builtin {name} "$@"; }}; '
+    for name in ("[", "test")
+)
+
+
+def test_a_shell_that_cannot_compare_folders_deletes_nothing(symlinked_home: Path):
+    top = symlinked_home
+    home, root = f"{top}/home/sima", f"{top}/var/home/sima/sima-demo/x"
+    command = board_delete_command(f"{root}/app", root, home=home)
+    calls, stderr = run_with_stubbed_rm(command, home, top, shell=SHELLS["bash"], prelude=NO_EF)
+    assert calls == []
+    assert "this shell cannot compare folders (test -ef): not deleting" in stderr
+    calls, _ = run_with_stubbed_rm(command, home, top, shell=SHELLS["bash"])
+    assert calls == [f"{root}/app"]  # the same bash with its own `[` reaches the stubbed rm
 
 
 def test_board_delete_command_quotes_every_path():
@@ -274,10 +754,13 @@ def test_board_delete_command_quotes_every_path():
     command = board_delete_command(path, BOARD_ROOT, home=BOARD_HOME)
     quoted = shlex.quote(path)
     assert f"[ ! -L {quoted} ]" in command
-    assert f"rm -rf -- {quoted};;" in command
+    assert f"rm -rf --one-file-system -- {quoted};;" in command
     assert f'case "$HOME/" in {quoted}/*)' in command
-    assert "rm -rf -- " + path not in command
-    tokens = shlex.split(command)
+    assert f'"$({{ find {quoted} -xdev' in command
+    assert f"sima_demo_target={quoted} LC_ALL=C awk " in command
+    assert "rm -rf --one-file-system -- " + path not in command
+    # shlex reads no quotes nested in "$(...)", which the shell does: the first test alone.
+    tokens = shlex.split(command[: command.index("; then true;")])
     assert tokens[tokens.index("-L") + 1] == path
 
 
@@ -354,3 +837,229 @@ def test_check_board_path_refuses_what_board_delete_command_refuses(path, root):
         check_board_path(path, root, home=BOARD_HOME)
     with pytest.raises(UnsafeDelete):
         board_delete_command(path, root, home=BOARD_HOME)
+
+
+# The host's tree check: real folders in tmp_path, read only; another device or the home under
+# another path comes from a stubbed lstat, nothing is mounted.
+
+
+def lstat_with(changes: dict[str, tuple[int, int]]):
+    """os.lstat, but with the (device, inode) of the paths in `changes` replaced."""
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        result = real(path, *args, **kwargs)
+        if os.fspath(path) not in changes:
+            return result
+        fields = list(result)
+        fields[2], fields[1] = changes[os.fspath(path)]  # st_dev, st_ino
+        return os.stat_result(fields)
+
+    return lstat
+
+
+@pytest.fixture
+def host_tree(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A delete root with a tree to delete (`a/b/c` and a file), and a home beside it."""
+    top = Path(os.path.realpath(tmp_path))
+    root, home = top / "checkout" / ".demo", top / "home" / "ann"
+    (root / "a" / "b" / "c").mkdir(parents=True)
+    (root / "a" / "b" / "file").write_text("x")
+    home.mkdir(parents=True)
+    return root, root / "a", home
+
+
+def test_check_tree_accepts_a_plain_tree_and_nothing(host_tree):
+    root, tree, home = host_tree
+    check_tree(str(tree), home=str(home))
+    check_tree(str(root / "absent"), home=str(home))
+    check_tree(str(tree / "b" / "file"), home=str(home))
+
+
+def test_a_mount_point_in_the_tree_is_refused(host_tree, monkeypatch: pytest.MonkeyPatch):
+    root, tree, home = host_tree
+    mounted = str(tree / "b" / "c")
+    lstat = lstat_with({mounted: (os.lstat(mounted).st_dev + 1, os.lstat(mounted).st_ino)})
+    with pytest.raises(UnsafeDelete, match=f"{mounted!r} is on another device \\(a mount point\\)"):
+        check_tree(str(tree), home=str(home), lstat=lstat)
+    monkeypatch.setattr(os, "lstat", lstat)
+    remover = Recorder()
+    with pytest.raises(UnsafeDelete, match="a mount point"):
+        guarded_delete(str(tree), str(root), remover, home=str(home))
+    assert remover.calls == []
+
+
+@pytest.mark.parametrize("which", ["home", "parent"])
+def test_the_home_under_another_path_in_the_tree_is_refused(
+    host_tree, monkeypatch: pytest.MonkeyPatch, which: str
+):
+    root, tree, home = host_tree
+    protected = os.lstat(home if which == "home" else home.parent)
+    bound = str(tree / "b")  # a bind mount of the home (or its parent) here
+    lstat = lstat_with({bound: (protected.st_dev, protected.st_ino)})
+    with pytest.raises(UnsafeDelete, match=f"{bound!r} is the home folder .*\\(a bind mount\\)"):
+        check_tree(str(tree), home=str(home), lstat=lstat)
+    monkeypatch.setattr(os, "lstat", lstat)
+    remover = Recorder()
+    with pytest.raises(UnsafeDelete, match="a bind mount"):
+        guarded_delete(str(tree), str(root), remover, home=str(home))
+    assert remover.calls == []
+
+
+def test_check_tree_refuses_a_tree_that_holds_the_real_home(tmp_path: Path):
+    top = Path(os.path.realpath(tmp_path))
+    home = top / "x" / "home" / "ann"
+    home.mkdir(parents=True)
+    for path in (top / "x", top / "x" / "home"):
+        with pytest.raises(UnsafeDelete, match="the home folder or a folder above it"):
+            check_tree(str(path), home=str(home))
+    with pytest.raises(UnsafeDelete, match="it is the home folder"):
+        check_tree(str(home), home=str(home))
+
+
+def test_check_tree_follows_no_symlink(host_tree):
+    root, tree, home = host_tree
+    (tree / "b" / "to-home").symlink_to(home)
+    (tree / "b" / "to-top").symlink_to("/")
+    check_tree(str(tree), home=str(home))  # a link is deleted as a link, never followed
+
+
+def lstat_refusing(refused: str):
+    """os.lstat, but PermissionError for `refused`."""
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if os.fspath(path) == refused:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    return lstat
+
+
+@pytest.mark.parametrize("which", ["path", "home", "home's parent"])
+def test_a_path_or_home_that_cannot_be_looked_at_is_refused(
+    host_tree, monkeypatch: pytest.MonkeyPatch, which: str
+):
+    root, tree, home = host_tree
+    refused = {"path": tree, "home": home, "home's parent": home.parent}[which]
+    lstat = lstat_refusing(str(refused))
+    with pytest.raises(UnsafeDelete, match="could not be looked at: Permission denied"):
+        check_tree(str(tree), home=str(home), lstat=lstat)
+    monkeypatch.setattr(os, "lstat", lstat)
+    remover = Recorder()
+    with pytest.raises(UnsafeDelete, match="could not be looked at"):
+        guarded_delete(str(tree), str(root), remover, home=str(home))
+    assert remover.calls == []
+
+
+def test_a_tree_that_cannot_be_read_through_is_refused(host_tree):
+    root, tree, home = host_tree
+    closed = tree / "b" / "c"
+    closed.chmod(0)
+    try:
+        if os.access(closed, os.R_OK):
+            pytest.skip("this user reads any folder (root)")
+        with pytest.raises(UnsafeDelete, match="could not be looked through"):
+            check_tree(str(tree), home=str(home))
+    finally:
+        closed.chmod(0o755)
+
+
+# The host's mount table: a stubbed reader, nothing mounted.
+
+
+def table_of(*mount_points: str) -> Callable[[], bytes]:
+    """A reader of a mount table with `/` and `mount_points` mounted."""
+    data = (ROOT_MOUNT + "".join(mountinfo_line(point) for point in mount_points)).encode()
+    return lambda: data
+
+
+@pytest.mark.parametrize(
+    ("name", "below"),
+    [
+        ("app", ""),
+        ("app", "/data"),
+        ("app", "/data/deeper"),
+        ("my app", "/cache"),
+        ("my app", ""),
+        ("a\\040b", "/c"),
+        ("t\tn\nx", "/c"),
+        ("a\rb", "/c"),
+        ("a\vb\fc", ""),
+    ],
+)
+def test_check_mounts_refuses_a_mount_point_at_or_below_the_path(
+    tmp_path: Path, name: str, below: str
+):
+    path = f"{os.path.realpath(tmp_path)}/{name}"
+    with pytest.raises(UnsafeDelete, match=f"{MOUNT_INSIDE} \\(.*\\)$"):
+        check_mounts(path, read=table_of("/elsewhere", path + below))
+
+
+@pytest.mark.parametrize(
+    ("name", "mount_points"),
+    [
+        ("app", []),
+        ("app", ["{top}/app-data", "{top}/apps", "{top}/ap", "{top}", "/"]),
+        ("my app", ["{top}/my", "{top}/my app2", "{top}/my\tapp"]),
+        ("a\\040b", ["{top}/a b/c"]),
+        ("a\rb", ["{top}/a\rbc", "{top}/a"]),
+    ],
+)
+def test_check_mounts_accepts_mounts_beside_or_above_the_path(
+    tmp_path: Path, name: str, mount_points: list[str]
+):
+    top = os.path.realpath(tmp_path)
+    check_mounts(f"{top}/{name}", read=table_of(*(p.format(top=top) for p in mount_points)))
+
+
+def test_check_mounts_compares_the_resolved_path(tmp_path: Path):
+    top = Path(os.path.realpath(tmp_path))
+    (top / "real" / "x").mkdir(parents=True)
+    (top / "link").symlink_to(top / "real")
+    with pytest.raises(UnsafeDelete, match=MOUNT_INSIDE):
+        check_mounts(str(top / "link" / "x"), read=table_of(f"{top}/real/x/y"))
+
+
+def unreadable() -> bytes:
+    raise PermissionError(13, "Permission denied")
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        unreadable,
+        lambda: b"",
+        lambda: (ROOT_MOUNT + "garbage\n").encode(),
+        lambda: (ROOT_MOUNT + mountinfo_line("/x").replace("/x", "/x\\999")).encode(),
+    ],
+)
+def test_a_mount_table_that_cannot_be_read_is_refused(host_tree, read):
+    root, tree, home = host_tree
+    with pytest.raises(UnsafeDelete, match="its mounts could not be read .*: not deleting"):
+        check_mounts(str(tree), read=read)
+
+
+@pytest.mark.parametrize("read", ["mount", unreadable])
+def test_guarded_delete_reads_the_mount_table_before_the_remover(
+    host_tree, monkeypatch: pytest.MonkeyPatch, read
+):
+    root, tree, home = host_tree
+    if read == "mount":
+        read = table_of(f"{tree}/b")
+    monkeypatch.setattr(safety, "read_mountinfo", read)
+    remover = Recorder()
+    with pytest.raises(UnsafeDelete, match="not deleting"):
+        guarded_delete(str(tree), str(root), remover, home=str(home))
+    assert remover.calls == []
+    monkeypatch.setattr(safety, "read_mountinfo", table_of(f"{tree}-data"))
+    guarded_delete(str(tree), str(root), remover, home=str(home))
+    assert remover.calls == [str(tree)]  # the recorder deletes nothing
+
+
+@pytest.mark.skipif(not os.path.exists(MOUNTINFO), reason="no /proc/self/mountinfo here")
+def test_check_mounts_reads_this_machines_table(host_tree):
+    root, tree, home = host_tree
+    check_mounts(str(tree))  # nothing is mounted in tmp_path
+    with pytest.raises(UnsafeDelete, match=MOUNT_INSIDE):
+        check_mounts("/proc")  # a mount point itself (read only: nothing is deleted)

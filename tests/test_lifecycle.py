@@ -21,9 +21,19 @@ from pathlib import Path
 import pytest
 from fakes import UNREACHABLE, Call, FakeBoard
 
-from sima_demo import Context, Demo, Host, Problem, StepFailed
+from sima_demo import (
+    Command,
+    Context,
+    Demo,
+    Host,
+    Page,
+    PageHealth,
+    Part,
+    Problem,
+    StepFailed,
+)
 from sima_demo.boards import Board, BoardError
-from sima_demo.context import BASE_PACKAGE, NVME_PROBE
+from sima_demo.context import BASE_PACKAGE, NVME_PROBE, Layout
 from sima_demo.remote import (
     COPY_EXCLUDES,
     BoardUnreachable,
@@ -32,9 +42,15 @@ from sima_demo.remote import (
     copy_fingerprint,
 )
 from sima_demo.safety import UnsafeDelete, board_delete_command
-from sima_demo.state import PageCertificateError, PageCertificateMismatch, load_up
+from sima_demo.state import (
+    BoardRecord,
+    PageCertificateError,
+    PageCertificateMismatch,
+    StateError,
+    load_up,
+)
 from sima_demo.steps import ReportOnly
-from sima_demo.testing import Clock
+from sima_demo.testing import Clock, make_context
 
 BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
 OTHER_IP = "192.0.2.99"
@@ -1481,6 +1497,103 @@ def test_copy_mode_logs_come_from_the_board_also_after_down(world: World):
     assert missing.code == 1 and "no app log yet" in missing.err
 
 
+# --- a demo without its checkout on the board -----------------------------------------------------
+
+
+def board_command_demo(**options) -> Demo:
+    """A demo of one part: a command on the board that serves the page; no board app."""
+    return Demo(
+        "demo-template",
+        parts=[Part("app", "board", Command("serve --port 8090"), ready=(PageHealth(),))],
+        page=Page("app", 8090),
+        steps=[Pairing()],
+        **options,
+    )
+
+
+def test_checkout_false_copies_nothing_and_probes_nothing(world: World):
+    (world.checkout / "demo.py").write_text("# the demo\n")
+    demo = board_command_demo(checkout=False)
+    assert world.run(demo, "setup").code == 0
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    texts = [call.text for call in world.fake.calls]
+    assert not [text for text in texts if text.startswith("test -f")]  # no probe
+    copies = [text for text in texts if text.startswith(("rsync -a", "bash -o pipefail"))]
+    assert copies == []  # neither the checkout nor the board-side base, which nothing reads
+    made = next(
+        i for i, text in enumerate(texts) if text.startswith(f"mkdir -p -- {BOARD_FOLDER} ")
+    )
+    assert made < next(i for i, text in enumerate(texts) if "setsid -f nohup" in text)
+    assert not (world.checkout / ".demo" / "board-lib").exists()
+    [started] = world.started()
+    assert f"; cd {BOARD_FOLDER}/state || exit 1;" in started
+    assert f"DEMO_STATE_DIR={BOARD_FOLDER}/state " in started
+    assert f">> {BOARD_FOLDER}/state/logs/app.log 2>&1" in started
+    board = load_up(world.up_file).boards["board"]
+    assert (board.mode, board.board_dir, board.state_dir, board.transport, board.pushed) == (
+        "none",
+        None,
+        f"{BOARD_FOLDER}/state",
+        None,
+        None,
+    )
+    assert world.run(demo, "status").lines[1] == (
+        f"checkout   not on the board (folder {BOARD_FOLDER})"
+    )
+    world.fake.on(f"tail -n 50 -- {BOARD_FOLDER}/state/logs/app.log", stdout="from the board\n")
+    assert world.run(demo, "logs").out == "from the board\n"
+    world.clear_calls()
+    assert world.run(demo, "down").code == 0
+    assert world.app is None
+    assert not [text for text in world.fake.remote_commands if text.startswith("test -f")]
+
+
+def test_a_record_without_the_checkout_on_the_board_gives_its_layout_back():
+    board = Board(host=BOARD_IP)
+    record = BoardRecord(board, "none", None, f"{BOARD_FOLDER}/state", None, None)
+    assert Layout.of_record(record, boards=1) == Layout.none(BOARD_FOLDER)
+    assert Layout.none(BOARD_FOLDER) == Layout(
+        "none", None, f"{BOARD_FOLDER}/state", f"{BOARD_FOLDER}/lib", BOARD_FOLDER
+    )
+    damaged = BoardRecord(board, "none", None, f"{BOARD_FOLDER}/elsewhere", None, None)
+    with pytest.raises(StateError, match="do not fit its none checkout"):
+        Layout.of_record(damaged, boards=1)
+
+
+def test_checkout_false_fails_before_the_start_when_its_board_folder_is_no_real_folder(
+    world: World,
+):
+    (world.checkout / "demo.py").write_text("# the demo\n")
+    demo = board_command_demo(checkout=False)
+    ready(world, demo)
+    world.fake.on(
+        f"mkdir -p -- {BOARD_FOLDER} ",
+        returncode=1,
+        stderr=f"sima-demo: the board folder {BOARD_FOLDER} is a symlink or inside one\n",
+    )
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert f"could not make the demo's board folder {BOARD_FOLDER}: " in result.err
+    assert "is a symlink or inside one" in result.err
+    assert world.started() == [] and not world.up_file.exists()
+
+
+@pytest.mark.parametrize("checkout", [True, False])
+def test_a_checkout_without_demo_py_is_refused_for_a_demo_without_a_board_app(
+    world: World, checkout: bool
+):
+    demo = board_command_demo(checkout=checkout)
+    for verb in ("setup", "up", "down", "status", "logs"):
+        result = world.run(demo, verb)
+        assert result.code == 1, verb
+        assert result.err == (
+            f"demo.py: {world.checkout} is not the checkout of demo-template: it has no demo.py "
+            "(run the demo's own ./demo.py)\n"
+        )
+    assert world.fake.calls == [] and not (world.checkout / ".demo").exists()
+
+
 # --- the context's deletes ------------------------------------------------------------------------
 
 
@@ -1514,6 +1627,226 @@ def test_the_context_deletes_only_inside_its_roots(world: World):
     assert world.fake.remote_commands[-1] == expected
     with pytest.raises(UnsafeDelete):
         ctx.delete_board(BOARD_FOLDER)
+
+
+NVME_STACK = "/media/nvme/stack"  # a folder the demo declares on the board
+
+
+def stack_folders(ctx: Context) -> list[str]:
+    return [ctx.settings["stack_dir"]]
+
+
+def declared_context(world: World, **options) -> Context:
+    """The context of a demo without its checkout on the board that declares the board folder
+    `stack_dir` (by default NVME_STACK); its board is the FakeBoard, which runs nothing."""
+    demo = board_command_demo(
+        checkout=False,
+        board_folders=stack_folders,
+        settings={"stack_dir": NVME_STACK},
+        **options,
+    )
+    return Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, demo.settings)
+
+
+def test_board_folder_root_is_accepted_for_deletes(world: World):
+    ctx = declared_context(world)
+    assert ctx.board_roots == (BOARD_FOLDER, NVME_STACK)
+    ctx.delete_board(f"{NVME_STACK}/build")
+    expected = board_delete_command(f"{NVME_STACK}/build", NVME_STACK, home="/home/sima")
+    assert world.fake.remote_commands[-1] == expected
+    ctx.delete_board(f"{BOARD_FOLDER}/state/cache")
+    expected = board_delete_command(f"{BOARD_FOLDER}/state/cache", BOARD_FOLDER, home="/home/sima")
+    assert world.fake.remote_commands[-1] == expected
+    sent = list(world.fake.remote_commands)
+    for outside in (NVME_STACK, BOARD_FOLDER, "/media/nvme/other", "/home/sima/x", "/"):
+        with pytest.raises(UnsafeDelete, match="refusing to delete"):
+            ctx.delete_board(outside)
+    assert world.fake.remote_commands == sent  # nothing refused reaches the board
+
+
+@pytest.mark.parametrize(
+    ("folder", "why"),
+    [
+        *[
+            (folder, f"{folder!r} cannot be a demo's board folder: refusing")
+            for folder in (
+                "/home/sima",
+                "/home/sima/",
+                "/home",
+                "/",
+                "~",
+                "~/stack",
+                "",
+                "stack",
+                "/media/../home/sima",
+                "/workspace-rsync",  # one folder below /: too shallow before the mirror check
+            )
+        ],
+        *[
+            (folder, f"the board folder {shown} is under /workspace-rsync, which the SDK mirrors")
+            for folder, shown in (
+                ("/workspace-rsync/x", "/workspace-rsync/x"),
+                ("/workspace-rsync//x/y/", "/workspace-rsync/x/y"),
+            )
+        ],
+        *[
+            (folder, f"refusing to delete under {folder!r}: it is or contains {BOARD_FOLDER}")
+            for folder in (BOARD_FOLDER, "/home/sima/sima-demo")
+        ],
+    ],
+)
+def test_declared_board_folder_that_is_the_home_is_refused(world: World, folder: str, why: str):
+    ctx = declared_context(world)
+    ctx.settings["stack_dir"] = folder
+    with pytest.raises(UnsafeDelete) as refused:
+        _ = ctx.board_roots
+    assert str(refused.value).startswith(f"the demo's board_folders: {why}")
+    with pytest.raises(UnsafeDelete):
+        ctx.delete_board(f"{BOARD_FOLDER}/state/cache")  # no delete while a root is refused
+    assert world.fake.remote_commands == ['printf %s "$HOME"']  # the board's home, asked once
+
+
+@pytest.mark.parametrize("verb", [["setup", "--check"], ["setup"], ["up"]])
+def test_a_declared_board_folder_is_checked_before_any_step_runs(world: World, verb: list[str]):
+    (world.checkout / "demo.py").write_text("# the demo\n")
+    checked: list[str] = []
+    demo = board_command_demo(
+        checkout=False, board_folders=stack_folders, settings={"stack_dir": NVME_STACK}
+    )
+
+    @demo.step("seen", readme="Seen").check
+    def seen(ctx: Context) -> None:
+        checked.append("seen")
+
+    @demo.step("seen").fix
+    def never(ctx: Context) -> None:
+        raise AssertionError("nothing to fix")
+
+    result = world.run(demo, *verb, "--set", "stack_dir=/home/sima")
+    assert result.code == 1 and result.out == "" and checked == []
+    assert result.err == (
+        "demo.py: the demo's board_folders: '/home/sima' cannot be a demo's board folder: refusing "
+        "to delete under '/home/sima': it is or contains '/home/sima'\n"
+    )
+    assert not [text for text in world.fake.remote_commands if "rm -rf" in text]
+    assert world.run(demo, *verb).code == 0  # the default folder is one
+    assert checked
+
+
+@pytest.mark.parametrize(
+    ("inside", "why"),
+    [
+        (".", "it is or contains {checkout}/.demo, the demo's own folder"),
+        ("..", "it is or contains {checkout}/.demo, the demo's own folder"),
+        (".demo", "it is or contains {checkout}/.demo, the demo's own folder"),
+        ("src", "it is, contains or lies in the checkout {checkout}, which the board sees"),
+        (
+            "board/models",
+            "it is, contains or lies in the checkout {checkout}, which the board sees",
+        ),
+    ],
+)
+def test_a_declared_board_folder_in_or_around_the_checkout_in_nfs_mode_is_refused(
+    world: World, inside: str, why: str
+):
+    declared = os.path.normpath(world.checkout / inside)
+    demo = board_command_demo(board_folders=lambda ctx: [declared])
+    ctx = Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, {})
+    assert ctx.mode == "nfs"
+    with pytest.raises(UnsafeDelete) as refused:
+        _ = ctx.board_roots
+    assert str(refused.value) == (
+        f"the demo's board_folders: refusing to delete under {declared!r}: "
+        + why.format(checkout=world.checkout)
+    )
+    assert not [text for text in world.fake.remote_commands if "rm -rf" in text]
+
+
+def test_a_layout_root_the_board_home_makes_unusable_names_the_demos_board_folder(world: World):
+    world.fake.home = f"{world.checkout}/.demo/home"  # a home inside the nfs root
+    ctx = Context(board_command_demo(), world.host(), {"board": Board(host=BOARD_IP)}, {})
+    with pytest.raises(UnsafeDelete) as refused:
+        _ = ctx.board_roots
+    assert str(refused.value).startswith(
+        f"the demo's board folder '{world.checkout}/.demo': refusing to delete under "
+    )
+
+
+def test_a_board_folders_function_that_deletes_on_the_board_is_refused(world: World):
+    def deleting(ctx: Context) -> list[str]:
+        ctx.delete_board(f"{NVME_STACK}/x")
+        return [NVME_STACK]
+
+    demo = board_command_demo(checkout=False, board_folders=deleting)
+    ctx = Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, {})
+    with pytest.raises(StepFailed, match="board_folders cannot delete on the board"):
+        ctx.delete_board(f"{NVME_STACK}/x")
+    assert not [text for text in world.fake.remote_commands if "rm -rf" in text]
+
+
+@pytest.mark.parametrize("given", ["/media/nvme/stack", [None], 42])
+def test_board_folders_gives_a_list_of_folders(world: World, given):
+    demo = board_command_demo(checkout=False, board_folders=lambda ctx: given)
+    ctx = Context(demo, world.host(), {"board": Board(host=BOARD_IP)}, {})
+    with pytest.raises(StepFailed, match="the demo's board_folders gave .*, not a list"):
+        _ = ctx.board_roots
+    with pytest.raises(ValueError, match="board_folders is a function"):
+        board_command_demo(board_folders=["/media/nvme/stack"])
+
+
+@pytest.mark.parametrize(
+    "folders",
+    [
+        "build",
+        ["/abs/build"],
+        ["../build"],
+        ["a/../../build"],
+        ["."],
+        ["./"],
+        [""],
+        [None],
+        ["a\0b"],
+    ],
+)
+def test_host_folder_outside_the_checkout_is_refused(folders):
+    with pytest.raises(ValueError, match="host_folders|the host folder"):
+        board_command_demo(host_folders=folders)
+
+
+@pytest.mark.parametrize(
+    "target", ["elsewhere", "workspace/demo-template", "workspace/demo-template/.demo/app"]
+)
+def test_a_host_folder_that_a_symlink_leads_elsewhere_is_refused(tmp_path: Path, target: str):
+    checkout = tmp_path / "workspace" / "demo-template"
+    for folder in (tmp_path / "elsewhere", checkout / ".demo" / "app"):
+        (folder / "build").mkdir(parents=True)
+    ctx = make_context(board_command_demo(host_folders=["out/logs", "out"]), checkout)
+    (checkout / "out").symlink_to(tmp_path / target)
+    with pytest.raises(UnsafeDelete, match="'out/logs': it resolves to .*inside the checkout"):
+        _ = ctx.host_roots
+    with pytest.raises(UnsafeDelete):
+        ctx.delete_host(checkout / "out" / "build")
+    assert ctx.host.remover.removed == []
+    assert (tmp_path / "elsewhere" / "build").is_dir()
+    assert (checkout / ".demo" / "app" / "build").is_dir()
+
+
+def test_host_delete_inside_a_declared_host_folder(tmp_path: Path):
+    checkout = tmp_path / "workspace" / "demo-template"
+    ctx = make_context(board_command_demo(host_folders=["build/", "./cache"]), checkout)
+    assert ctx.host_roots == (checkout / ".demo", checkout / "build", checkout / "cache")
+    (checkout / "build" / "obj").mkdir(parents=True)
+    (checkout / "build" / "obj" / "x.o").write_text("x")
+    (checkout / "src").mkdir()
+    ctx.delete_host(checkout / "build" / "obj")
+    ctx.delete_host_if_present(checkout / "cache" / "absent")
+    assert ctx.host.remover.removed == [str(checkout / "build" / "obj")]
+    assert (checkout / "build").is_dir() and not (checkout / "build" / "obj").exists()
+    for refused in (checkout / "build", checkout / "src", checkout, checkout / ".demo" / "app"):
+        with pytest.raises(UnsafeDelete):
+            ctx.delete_host(refused)
+    assert ctx.host.remover.removed == [str(checkout / "build" / "obj")]
+    assert (checkout / "src").is_dir()
 
 
 # --- the board-side base --------------------------------------------------------------------------

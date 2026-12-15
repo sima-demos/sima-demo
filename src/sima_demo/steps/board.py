@@ -58,26 +58,36 @@ class _Checkout:
             return Problem(str(error), self.readme)
         if state == "ready":
             return None
-        copied = f"the board does not see this checkout, and the folder it is copied to, {folder},"
+        if ctx.mode == "copy":
+            what = (
+                f"the board does not see this checkout, and the folder it is copied to, {folder},"
+            )
+        else:
+            what = f"the demo's board folder, {folder},"
         if state == "missing":
-            return Problem(f"{copied} does not exist yet", self.readme)
+            return Problem(f"{what} does not exist yet", self.readme)
         return Problem(
-            f"{copied} is not a folder this user can write to (or a symlink, or inside one): set "
+            f"{what} is not a folder this user can write to (or a symlink, or inside one): set "
             "another folder for this board in the boards file",
             self.readme,
         )
 
     def fix(self, ctx: Context) -> None:
-        if ctx.mode == "copy":
+        if ctx.mode != "nfs":
             make_board_folder(ctx.remote, ctx.layout.root)
 
     def detail(self, ctx: Context) -> str:
-        return "nfs" if ctx.mode == "nfs" else f"copy to {ctx.layout.root}"
+        if ctx.mode == "nfs":
+            return "nfs"
+        if ctx.mode == "copy":
+            return f"copy to {ctx.layout.root}"
+        return f"not on the board, folder {ctx.layout.root}"
 
 
 def checkout():
     """The board runs the checkout: it sees it at the host's path (nfs), or up copies it into the
-    demo's board folder (copy), which this step's fix makes. It never copies anything itself."""
+    demo's board folder (copy), which this step's fix makes; for a demo without its checkout on
+    the board (none) the fix makes that folder alone. It never copies anything itself."""
     return _Checkout()
 
 

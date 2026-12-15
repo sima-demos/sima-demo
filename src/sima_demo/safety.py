@@ -1,18 +1,28 @@
 """The one way the library deletes a computed path: strictly inside a checked root, or not at all.
 
+A demo may have several roots (its folder and the folders it declares); `choose_delete_root`
+picks the one a path lies in, against which the path is then checked in full.
+
 On the host, `guarded_delete` checks the path (`check_delete_path`, which also looks for symlinks
-on the host) and hands it to the remover, `shutil.rmtree`. On the board, the command from
-`board_delete_command` is run over ssh: the same path checks, then the symlink and home checks
-again on the board itself. No other module deletes a path it computed.
+on the host), the tree at it (`check_tree`: no folder on another device, no home folder under
+another path) and the mount table (`check_mounts`: no mount point at the path or below it) and
+hands it to the remover, `shutil.rmtree`. On the board, the command from `board_delete_command`
+is run over ssh: the same path checks, then the symlink, home, mount-table and bind-mount checks
+again on the board itself, and `rm --one-file-system`. No other module deletes a path it computed.
 """
 
 from __future__ import annotations
 
 import os
 import shlex
+import stat
 from collections.abc import Callable, Sequence
 
 MIN_ROOT_DEPTH = 2  # a root has at least this many folders below `/`: /home/x, never /home
+# The mount table of the process that reads it, on the host and on the board.
+MOUNTINFO = "/proc/self/mountinfo"
+# What the kernel escapes in a mountinfo path, as a backslash and three octal digits.
+MOUNTINFO_ESCAPES = {b"040": b" ", b"011": b"\t", b"012": b"\n", b"134": b"\\"}
 
 
 class UnsafeDelete(Exception):
@@ -63,6 +73,22 @@ def check_delete_root(root: str, *, homes: Sequence[str]) -> str:
     return _join(_root_parts(root, homes))
 
 
+def choose_delete_root(path: str, roots: Sequence[str], *, home: str) -> str:
+    """The first of `roots` that `path` lies strictly inside, by the checks on strings alone, for
+    a delete that then checks `path` against it in full. A path that is no absolute path without
+    `..`, any root the root checks refuse (with `home`) and a path strictly inside none of the
+    roots raise UnsafeDelete."""
+    if isinstance(roots, str):
+        raise TypeError("roots is a sequence of roots, not one string")
+    parts = _parts(path, "path")
+    checked = [(root, _root_parts(root, [home])) for root in roots]  # every root, before any use
+    for root, root_parts in checked:
+        if len(parts) > len(root_parts) and parts[: len(root_parts)] == root_parts:
+            return root
+    where = " or ".join(repr(root) for root in roots) or "any root (none given)"
+    raise UnsafeDelete(f"refusing to delete {path!r}: not strictly inside {where}")
+
+
 def _checked_parts(path: str, root: str, home: str) -> tuple[list[str], list[str]]:
     """The folders of `path` and of `root`, when `path` is strictly inside a valid root."""
     root_parts = _root_parts(root, [home])
@@ -89,15 +115,173 @@ def check_delete_path(path: str, root: str, *, home: str) -> str:
     return _join(parts)
 
 
+def _home_folders(home: str, lstat: Callable[[str], os.stat_result]) -> set[tuple[int, int]]:
+    """The (device, inode) of the resolved `home` and each folder above it but `/`, those that
+    exist."""
+    folders = set()
+    parts = _parts(os.path.realpath(home), "home folder")
+    for depth in range(len(parts), 0, -1):
+        try:
+            info = lstat(_join(parts[:depth]))
+        except FileNotFoundError:
+            continue
+        folders.add((info.st_dev, info.st_ino))
+    return folders
+
+
+def check_tree(
+    path: str, *, home: str, lstat: Callable[[str], os.stat_result] | None = None
+) -> None:
+    """Raise UnsafeDelete when the tree at `path` (read with `os.scandir`, never following a
+    symlink) holds a folder on another device than `path` (a mount point, which a delete would
+    reach into) or a folder that is `home` or a folder above it but `/` under another path (same
+    device and inode: a bind mount). A tree it cannot read through, or a path or home folder it
+    cannot look at, is refused too (any OSError but a missing path). Nothing at `path`: nothing
+    to check. Only reads; `lstat` (by default `os.lstat`) gives each folder's device and inode."""
+    lstat = lstat or os.lstat
+    try:
+        top = lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise UnsafeDelete(
+            f"refusing to delete {path!r}: it could not be looked at: {error.strerror}"
+        ) from error
+    try:
+        protected = _home_folders(home, lstat)
+    except OSError as error:
+        raise UnsafeDelete(
+            f"refusing to delete {path!r}: the home folder {home!r} or a folder above it could "
+            f"not be looked at: {error.strerror}"
+        ) from error
+    if (top.st_dev, top.st_ino) in protected:
+        raise UnsafeDelete(
+            f"refusing to delete {path!r}: it is the home folder or a folder above it"
+        )
+    if not stat.S_ISDIR(top.st_mode):
+        return
+    folders = [path]
+    while folders:
+        folder = folders.pop()
+        try:
+            with os.scandir(folder) as entries:
+                inside = [entry.path for entry in entries if entry.is_dir(follow_symlinks=False)]
+            for below in inside:
+                info = lstat(below)
+                if info.st_dev != top.st_dev:
+                    raise UnsafeDelete(
+                        f"refusing to delete {path!r}: {below!r} is on another device (a mount "
+                        "point)"
+                    )
+                if (info.st_dev, info.st_ino) in protected:
+                    raise UnsafeDelete(
+                        f"refusing to delete {path!r}: {below!r} is the home folder or a folder "
+                        "above it under another path (a bind mount)"
+                    )
+                folders.append(below)
+        except OSError as error:
+            raise UnsafeDelete(
+                f"refusing to delete {path!r}: {folder!r} could not be looked through: "
+                f"{error.strerror}"
+            ) from error
+
+
+def read_mountinfo() -> bytes:
+    """This process's mount table (`MOUNTINFO`), as the kernel writes it."""
+    with open(MOUNTINFO, "rb") as file:
+        return file.read()
+
+
+def _mount_point(line: bytes) -> str:
+    """The mount point of a mountinfo line (its fifth field), with the kernel's escapes decoded.
+    Raises ValueError for a line without one or with an escape the kernel does not write."""
+    fields = line.split(b" ")
+    if len(fields) < 5 or not fields[4]:
+        raise ValueError(f"no mount point in {line!r}")
+    first, *escaped = fields[4].split(b"\\")
+    decoded = [first]
+    for piece in escaped:
+        if piece[:3] not in MOUNTINFO_ESCAPES:
+            raise ValueError(f"an unknown escape in {line!r}")
+        decoded += [MOUNTINFO_ESCAPES[piece[:3]], piece[3:]]
+    return os.fsdecode(b"".join(decoded))
+
+
+def check_mounts(path: str, *, read: Callable[[], bytes] | None = None) -> None:
+    """Raise UnsafeDelete when the mount table lists a mount point at `path` (resolved) or below
+    it, as a whole folder: `/a/b` lies below `/a`, `/ab` does not. This sees every mount, a bind
+    mount from the same filesystem too, which no comparison of devices can. A table that cannot
+    be read, or holds a line it cannot read, is refused too. `read` (by default `read_mountinfo`,
+    looked up at call time) gives the table."""
+    target = os.path.realpath(path)
+    try:
+        # Lines end only at `\n`, which the kernel escapes in a path (`\r` it does not).
+        lines = (read or read_mountinfo)().split(b"\n")
+        if lines[-1] == b"":
+            lines.pop()
+        if not lines:
+            raise ValueError("it is empty")
+        mounts = [_mount_point(line) for line in lines]
+    except (OSError, ValueError) as error:
+        reason = error.strerror if isinstance(error, OSError) else str(error)
+        raise UnsafeDelete(
+            f"refusing to delete {path!r}: its mounts could not be read ({MOUNTINFO}: {reason}): "
+            "not deleting"
+        ) from error
+    for mount in mounts:
+        if mount == target or mount.startswith(target.rstrip("/") + "/"):
+            raise UnsafeDelete(
+                f"refusing to delete {path!r}: a mount point lies inside it: not deleting "
+                f"({mount!r})"
+            )
+
+
 def guarded_delete(path: str, root: str, remover: Callable[[str], None], *, home: str) -> None:
-    """Hand `remover` the normalised `path`, only if `check_delete_path` accepts it."""
-    remover(check_delete_path(path, root, home=home))
+    """Hand `remover` the normalised `path`, only if `check_delete_path` accepts it, the tree at
+    it holds no folder on another device and no home folder under another path (`check_tree`),
+    and the mount table lists no mount point at it or below it (`check_mounts`)."""
+    checked = check_delete_path(path, root, home=home)
+    check_tree(checked, home=home)
+    check_mounts(checked)
+    remover(checked)
 
 
 def check_board_path(path: str, root: str, *, home: str) -> str:
     """`path` normalised, when it passes `board_delete_command`'s checks on strings."""
     parts, _ = _checked_parts(path, root, home)
     return _join(parts)
+
+
+# The board's mount-table check, an awk program (POSIX awk, its items ended by `;`, run with
+# LC_ALL=C: bytes) over `MOUNTINFO`. Fields are split at each single space, as the kernel writes
+# them: the default FS (`" "`) also splits at tabs, and busybox awk at CR, VT and FF too, which
+# the kernel leaves unescaped in a path. It decodes each line's mount point (field 5) as
+# `_mount_point` does and prints `mount` when one is the folder in `$sima_demo_target` or lies
+# below it, `bad` for a line it cannot read, and `ok` only when it read at least one line and
+# found neither. An empty target matches every mount point, so it is refused too.
+BOARD_MOUNTS_AWK = " ".join(
+    [
+        "function decode(s,  out, i, code) {",
+        'out = "";',
+        r'while ((i = index(s, "\\")) > 0) {',
+        "code = substr(s, i + 1, 3); out = out substr(s, 1, i - 1);",
+        'if (code == "040") { out = out " " }',
+        r'else if (code == "011") { out = out "\t" }',
+        r'else if (code == "012") { out = out "\n" }',
+        r'else if (code == "134") { out = out "\\" }',
+        "else { bad = 1 };",
+        "s = substr(s, i + 4)",
+        "};",
+        "return out s",
+        "};",
+        'BEGIN { FS = "[ ]"; t = ENVIRON["sima_demo_target"]; n = length(t) };',
+        'NF < 5 || $5 == "" { bad = 1; exit };',
+        "{ m = decode($5); if (bad) { exit };",
+        'if (m == t || substr(m, 1, n + 1) == t "/") { found = 1; exit } };',
+        'END { if (bad) { print "bad" } else if (found) { print "mount" }',
+        'else if (NR > 0) { print "ok" } }',
+    ]
+)
 
 
 def board_delete_command(path: str, root: str, *, home: str) -> str:
@@ -107,28 +291,101 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
     user's home folder. On the board the command does nothing if `path` does not exist, and
     deletes it only after all of these succeeded: `path` is not a symlink, its parent folder
     resolves to exactly its own name (no symlink anywhere above it), `$HOME` is an absolute path
-    that resolves, and neither `$HOME` nor its resolved form is `path` or inside it. `cd` runs
-    with an empty `CDPATH`, so it prints nothing a comparison could trip over. Anything else,
-    including a test that errors, ends in a refusal on stderr and a failing exit status.
+    that resolves to a folder below `/`, `root` resolves to one too, and
+
+    - no folder from the resolved `$HOME` up to `/` is the same folder (`-ef`: device and inode)
+      as `path` or as `root`: this sees through symlinks and through bind mounts, which no
+      comparison of paths can. A shell whose `test` cannot tell (`[ / -ef / ]` fails) deletes
+      nothing;
+    - the board's mount table (`MOUNTINFO`, read with awk) lists no mount point at `path` or below
+      it. In that branch `path` is its own resolved form: it is no symlink and its parent
+      resolves to its own name. A table that cannot be read, or an awk that fails, deletes
+      nothing;
+    - one `find` (GNU: `-xdev`, `-samefile`, `-printf`, `-quit`) over the tree at `path`, on its
+      own filesystem, finds none of those folders but `/` (no bind mount of them inside it) and
+      one device only (no mount point inside it). A `find` or `sort` that fails deletes nothing.
+      `rm` then also stays on that filesystem (`--one-file-system`);
+    - neither `$HOME` nor its resolved form is `path` or inside it, and neither is `root` (once
+      resolved) or inside it.
+
+    `cd` runs with an empty `CDPATH`, so it prints nothing a comparison could trip over. Anything
+    else, including a test that errors, ends in a refusal on stderr and a failing exit status.
     """
-    normalised = check_board_path(path, root, home=home)
+    parts, root_parts = _checked_parts(path, root, home)
+    normalised, root = _join(parts), _join(root_parts)
     target = shlex.quote(normalised)
     parent = shlex.quote(normalised.rsplit("/", 1)[0])
+    quoted_root = shlex.quote(root)
 
     def refuse(reason: str) -> str:
         message = shlex.quote(f"sima-demo: refusing to delete {normalised} on the board: {reason}")
         return f"printf '%s\\n' {message} >&2; false"
 
     contains_home = refuse("it is or contains $HOME")
+    same_as_home = refuse("it is or contains $HOME (the same folder under another path)")
+    root_same = refuse(
+        f"its root {root} is $HOME or a folder above it (the same folder under another path)"
+    )
+    in_root = '"${sima_demo_root%/}"/*'
+    home_in_root = refuse(f"its root {root} resolves to $HOME or a folder above it")
+    # From the resolved home up to `/`, each folder compared by device and inode with the path
+    # and the root; the first match is kept. Each turn shortens `sima_demo_up` or empties it.
+    # The walk also gathers find's tests: `-samefile` for each of those folders but `/`, joined
+    # with `-o`, as the positional parameters.
+    walk = (
+        'sima_demo_seen=; sima_demo_up="$sima_demo_home"; set --; '
+        'while [ -n "$sima_demo_up" ] && [ -z "$sima_demo_seen" ]; do '
+        f'if [ "$sima_demo_up" -ef {target} ]; then sima_demo_seen=path; '
+        f'elif [ "$sima_demo_up" -ef {quoted_root} ]; then sima_demo_seen=root; fi; '
+        'case "$sima_demo_up" in /) ;; *) if [ "$#" -gt 0 ]; then set -- "$@" -o; fi; '
+        'set -- "$@" -samefile "$sima_demo_up";; esac; '
+        'case "$sima_demo_up" in /) sima_demo_up=;; '
+        '*/?*) sima_demo_up="${sima_demo_up%/*}"; sima_demo_up="${sima_demo_up:-/}";; '
+        "*) sima_demo_up=;; esac; done; "
+    )
+    # Last, one find over the tree at the path, on its own filesystem: `home` when it holds one
+    # of those folders (a bind mount of $HOME or above it), else each entry's device, which
+    # `-xdev` still gives for a mount point itself. `sort -u` leaves one line per device, so
+    # anything but one device number is a mount inside (a newline is no digit). A find that
+    # fails (or lacks -samefile or -printf) adds `failed`; no output at all (no sort) fails too.
+    holds_home = refuse("the folder holds $HOME under another path (a bind mount): not deleting")
+    mount_inside = refuse("a mount point lies inside it: not deleting")
+    find_failed = refuse(
+        "it could not be searched for $HOME and mounts (find failed): not deleting"
+    )
+    find_and_delete = (
+        f'sima_demo_found="$({{ find {target} -xdev \\( \\( "$@" \\) -printf \'home\\n\' -quit '
+        f"\\) -o -printf '%D\\n' 2>/dev/null || echo failed; }} | sort -u)\"; "
+        f'case "$sima_demo_found" in "") {find_failed};; *failed*) {find_failed};; '
+        f"*home*) {holds_home};; *[!0-9]*) {mount_inside};; "
+        f"*) rm -rf --one-file-system -- {target};; esac"
+    )
+    # Before the find: the mount table, which sees a bind mount from the same filesystem that
+    # neither find's device numbers nor `rm --one-file-system` can. Only `ok` goes on; an awk
+    # that fails or is missing adds `failed`.
+    mounts_unread = refuse(f"its mounts could not be read ({MOUNTINFO}): not deleting")
+    delete = (
+        f'sima_demo_mounts="$(sima_demo_target={target} LC_ALL=C awk '
+        f'{shlex.quote(BOARD_MOUNTS_AWK)} {MOUNTINFO} 2>/dev/null || echo failed)"; '
+        f'case "$sima_demo_mounts" in ok) {find_and_delete};; mount) {mount_inside};; '
+        f"*) {mounts_unread};; esac"
+    )
     return (
         f"if [ ! -e {target} ] && [ ! -L {target} ]; then true; "
         f"elif [ ! -L {target} ] "
         f'&& [ "$(CDPATH= cd -P {parent} 2>/dev/null && pwd -P)" = {parent} ] '
         f'&& case "$HOME" in /*) true;; *) false;; esac; then '
-        f'case "$HOME/" in {target}/*) {contains_home};; '
-        f'*) case "$(CDPATH= cd -P "$HOME" 2>/dev/null && pwd -P)/" in '
-        f"{target}/*) {contains_home};; "
-        f"/?*/) rm -rf -- {target};; "
-        f"*) {refuse('$HOME does not resolve to a folder below /')};; esac;; esac; "
+        f'sima_demo_home="$(CDPATH= cd -P "$HOME" 2>/dev/null && pwd -P)"; '
+        f'sima_demo_root="$(CDPATH= cd -P {quoted_root} 2>/dev/null && pwd -P)"; '
+        f'case "$sima_demo_root/" in /?*/) if [ / -ef / ]; then {walk}'
+        f'case "$sima_demo_seen" in path) {same_as_home};; root) {root_same};; '
+        f'*) case "$HOME/" in {target}/*) {contains_home};; '
+        f'*) case "$sima_demo_home/" in {target}/*) {contains_home};; '
+        f'/?*/) case "$sima_demo_home/" in {in_root}) {home_in_root};; '
+        f'*) case "$HOME/" in {in_root}) {home_in_root};; '
+        f"*) {delete};; esac;; esac;; "
+        f"*) {refuse('$HOME does not resolve to a folder below /')};; esac;; esac;; esac; "
+        f"else {refuse('this shell cannot compare folders (test -ef): not deleting')}; fi;; "
+        f"*) {refuse(f'its root {root} does not resolve to a folder below /')};; esac; "
         f"else {refuse('it or a folder above it is a symlink, or $HOME is not absolute')}; fi"
     )
