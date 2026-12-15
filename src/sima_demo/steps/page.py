@@ -15,14 +15,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sima_demo.steps import Problem, StepFailed
-from sima_demo.steps._files import (
-    SHA256,
-    checkout_file,
-    hash_files,
-    read_value,
-    sha256_of,
-    write_value,
-)
+from sima_demo.steps._files import SHA256, checkout_file
+from sima_demo.steps.stamp import HostStamp, hash_files, sha256_of
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -141,7 +135,7 @@ def deps_hash(ui: Path) -> str:
     return hash_files(ui, [ui / "package-lock.json", *ui.glob("vendor/*.tgz")])
 
 
-def inputs_hash(ui: Path) -> str:
+def build_inputs(ui: Path) -> str:
     """What the page's build depends on: a change means building again."""
     sources = [path for folder in ("src", "public") for path in (ui / folder).rglob("*")]
     configs = [ui / "package.json", ui / "package-lock.json", ui / "angular.json"]
@@ -167,7 +161,7 @@ class _Page:
             return Problem(self._missing(), self.readme)
         dist = ui / "dist"
         built = dist.is_dir() and any(dist.rglob("index.html"))
-        if built and read_value(ctx.host_state / PAGE_HASH) == inputs_hash(ui):
+        if built and HostStamp(ctx.host_state / PAGE_HASH).read() == build_inputs(ui):
             return None
         return Problem("the page is not built, or its sources changed since", self.readme)
 
@@ -179,17 +173,20 @@ class _Page:
         bin = nodes[0].bin(ctx) if nodes else container_node(ctx)
         if bin is None:
             raise StepFailed(f"no {NEEDED_NODE} for the page's build")
-        deps, inputs = deps_hash(ui), inputs_hash(ui)
-        npm_hash, page_hash = ctx.host_state / NPM_HASH, ctx.host_state / PAGE_HASH
+        deps, inputs = deps_hash(ui), build_inputs(ui)
+        npm_stamp, page_stamp = (
+            HostStamp(ctx.host_state / NPM_HASH),
+            HostStamp(ctx.host_state / PAGE_HASH),
+        )
         env = {"PATH": f"{bin}{os.pathsep}{ctx.host.environ.get('PATH', os.defpath)}"}
         ctx.say("  building the page")
-        if read_value(npm_hash) != deps or not (ui / "node_modules").is_dir():
-            ctx.delete_host_if_present(npm_hash)  # a failed install installs again
+        if npm_stamp.read() != deps or not (ui / "node_modules").is_dir():
+            ctx.delete_host_if_present(npm_stamp.path)  # a failed install installs again
             ctx.run_logged(["npm", "ci", "--no-audit", "--no-fund"], cwd=ui, env=env)
-            write_value(npm_hash, deps)
-        ctx.delete_host_if_present(page_hash)  # a failed build builds again
+            npm_stamp.write(deps)
+        ctx.delete_host_if_present(page_stamp.path)  # a failed build builds again
         ctx.run_logged(["npm", "run", "build"], cwd=ui, env=env)
-        write_value(page_hash, inputs)
+        page_stamp.write(inputs)
 
 
 def page(build_dir: str = "ui"):

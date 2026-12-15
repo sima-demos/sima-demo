@@ -29,6 +29,11 @@ class UnsafeDelete(Exception):
     """A delete was refused; the message says which path and why."""
 
 
+class UnsafeBoardPath(UnsafeDelete):
+    """A board path a step may not use (a stamp's file): a delete's checks, applied to a path that
+    is not deleted."""
+
+
 def _parts(path: str, what: str) -> list[str]:
     """An absolute path's folders, without empty and `.` parts; `..` is refused, not resolved."""
     if not isinstance(path, str) or not path:

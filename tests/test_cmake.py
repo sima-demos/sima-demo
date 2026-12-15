@@ -362,3 +362,40 @@ def test_a_real_cmake_build_with_the_compiler_the_environment_names(tmp_path: Pa
     binary = checkout / "board" / "build" / TARGET
     ran = subprocess.run([binary], capture_output=True, text=True, check=True)
     assert ran.stdout == "hello 42\n"
+
+
+def old_inputs_hash(rig: Rig) -> str:
+    """The inputs hash as the code before the stamps computed it, written out again here."""
+    import hashlib
+
+    from sima_demo.steps.cmake import BUILD_ENV
+
+    folder = rig.checkout
+    files = sorted(p for p in (folder / SOURCE).rglob("*") if p.is_file())
+    inner = hashlib.sha256()
+    for path in files:
+        content = hashlib.sha256(path.read_bytes()).hexdigest()
+        inner.update(f"{path.relative_to(folder).as_posix()}\0{content}\n".encode())
+    digest = hashlib.sha256(inner.hexdigest().encode())
+    environ = {**rig.base_environ, **CROSS_ENV}
+    for name in BUILD_ENV:
+        digest.update(f"{name}={environ.get(name, '')}\0".encode())
+    digest.update(b"compiler=g++ 12.2\n\0")
+    return digest.hexdigest()
+
+
+def test_a_checkout_converged_by_the_old_code_does_not_build_again(rig: Rig):
+    build(rig)
+    stamp = rig.checkout / ".demo" / "cmake" / f"{TARGET}.hash"
+    stamp.write_text(old_inputs_hash(rig) + "\n")  # as the code before the stamps wrote it
+    rig.clear_calls()
+    assert rig.step.check(rig.context()) is None
+    assert rig.calls() == []
+    (rig.checkout / SOURCE / "main.cpp").write_text("int main() { return 1; }\n")
+    assert rig.step.check(rig.context()) is not None
+
+
+def test_the_fix_writes_the_hash_the_old_code_wrote(rig: Rig):
+    build(rig)
+    stamp = rig.checkout / ".demo" / "cmake" / f"{TARGET}.hash"
+    assert stamp.read_text() == old_inputs_hash(rig) + "\n"

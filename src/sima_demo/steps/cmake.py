@@ -20,7 +20,8 @@ from typing import TYPE_CHECKING
 
 from sima_demo.context import HOST_STATE
 from sima_demo.steps import Problem, StepFailed
-from sima_demo.steps._files import checkout_file, hash_files, read_value, write_value
+from sima_demo.steps._files import checkout_file
+from sima_demo.steps.stamp import HostStamp, hash_files
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -73,8 +74,8 @@ class _CMakeCross:
     def _tree(self, ctx: Context) -> Path:
         return ctx.host_state / CMAKE / TREES / self.target
 
-    def _hash_file(self, ctx: Context) -> Path:
-        return ctx.host_state / CMAKE / f"{self.target}.hash"
+    def _stamp(self, ctx: Context) -> HostStamp:
+        return HostStamp(ctx.host_state / CMAKE / f"{self.target}.hash")
 
     def _program(self, ctx: Context) -> Path:
         return ctx.checkout / self.build_dir / self.target
@@ -94,7 +95,7 @@ class _CMakeCross:
         result = ctx.host.runner([*compiler, "--version"], env=ctx.host.environ)
         return result.stdout if result.returncode == 0 else ""
 
-    def _inputs_hash(self, ctx: Context) -> str:
+    def _build_inputs(self, ctx: Context) -> str:
         """What the program depends on: the source folder's files, the toolchain file, the build
         environment and the compiler's version. Not covered: the sysroot's contents (a changed
         `SYSROOT` path is)."""
@@ -110,9 +111,9 @@ class _CMakeCross:
     def check(self, ctx: Context) -> Problem | None:
         if missing := self._missing(ctx):
             return Problem(missing, self.readme)
-        program, hash_file = self._program(ctx), self._hash_file(ctx)
+        program = self._program(ctx)
         built = program.is_file() and os.access(program, os.X_OK)
-        if built and read_value(hash_file) == self._inputs_hash(ctx):
+        if built and self._stamp(ctx).read() == self._build_inputs(ctx):
             return None
         return Problem(
             f"{self.target} is not built, or its sources or build environment changed since",
@@ -130,9 +131,9 @@ class _CMakeCross:
         cmake = shutil.which("cmake", path=ctx.host.environ.get("PATH", os.defpath))
         if cmake is None:
             raise StepFailed("cmake is not on the PATH (the Neat SDK container has it)")
-        tree, hash_file, program = self._tree(ctx), self._hash_file(ctx), self._program(ctx)
-        inputs = self._inputs_hash(ctx)
-        ctx.delete_host_if_present(hash_file)  # a failed build builds again
+        tree, stamp, program = self._tree(ctx), self._stamp(ctx), self._program(ctx)
+        inputs = self._build_inputs(ctx)
+        ctx.delete_host_if_present(stamp.path)  # a failed build builds again
         ctx.delete_host_if_present(tree)  # CMake keeps the environment of its first configure
         ctx.say(f"  building {self.target}")
         configure = ["cmake", "-S", str(ctx.checkout / self.source), "-B", str(tree)]
@@ -153,7 +154,7 @@ class _CMakeCross:
         partial = program.with_name(f"{program.name}.partial")
         shutil.copy2(built, partial)
         os.replace(partial, program)
-        write_value(hash_file, inputs)
+        stamp.write(inputs)
 
 
 def cmake_cross(

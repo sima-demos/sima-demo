@@ -1,0 +1,179 @@
+"""Stamped outputs: an output records what it was built from.
+
+A step gives the inputs of an output (files, trees, strings); `inputs_hash` turns them into one
+value, and a stamp keeps that value in a sidecar file on the host (`HostStamp`) or on the board
+(`BoardStamp`). The output is up to date when the stamp equals the inputs' hash. A fix builds the
+new output beside the old one (in `<out>.tmp`) and puts it in place with `swap_in`, so an
+interrupted build or swap leaves the old output (or `<out>.old`) usable.
+
+Two ways to hash inputs, for different inputs. `tree_hash` is for a whole tree (paths, modes,
+contents, symlinks by target). `hash_files` is for a chosen set of files (paths relative to a
+folder and contents, missing files left out); its entry format `<relative path>\0<sha256>\n` is
+frozen, because the hash files of already built checkouts hold values made with it. `inputs_hash`
+mixes named inputs of either kind with text.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shlex
+import stat
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
+
+from sima_demo.safety import UnsafeBoardPath, UnsafeDelete, check_board_path, choose_delete_root
+
+if TYPE_CHECKING:
+    from sima_demo.context import Context
+
+CHUNK = 1 << 20
+Rename = Callable[[Path, Path], None]
+OLD = ".old"  # swap_in's suffix for the output it replaces, until that is deleted
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        while chunk := file.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def hash_files(folder: Path, paths: Iterable[Path]) -> str:
+    """One hash of the files' paths (inside `folder`) and contents; missing files are left out."""
+    digest = hashlib.sha256()
+    for path in sorted({path for path in paths if path.is_file()}):
+        entry = f"{path.relative_to(folder).as_posix()}\0{sha256_of(path)}\n"
+        digest.update(entry.encode("utf-8", errors="surrogateescape"))
+    return digest.hexdigest()
+
+
+def tree_hash(root: Path, *, skip: Sequence[str] = ("__pycache__",)) -> str:
+    """One sha256 over the sorted relative paths, the file modes and the contents of the tree at
+    `root`. A symlink counts by its target text and is never followed. An entry whose name is in
+    `skip` (a folder with everything in it, or a file) is left out."""
+    entries: list[str] = []
+
+    def walk(folder: Path, prefix: str) -> None:
+        for entry in sorted(os.scandir(folder), key=lambda entry: entry.name):
+            if entry.name in skip:
+                continue
+            relative = f"{prefix}{entry.name}"
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                entries.append(f"link\0{relative}\0{os.readlink(entry.path)}")
+            elif stat.S_ISDIR(info.st_mode):
+                entries.append(f"dir\0{relative}")
+                walk(Path(entry.path), f"{relative}/")
+            else:
+                mode = stat.S_IMODE(info.st_mode)
+                entries.append(f"file\0{relative}\0{mode:o}\0{sha256_of(Path(entry.path))}")
+
+    walk(root, "")
+    digest = hashlib.sha256()
+    for entry in entries:
+        digest.update(entry.encode("utf-8", errors="surrogateescape") + b"\n")
+    return digest.hexdigest()
+
+
+def inputs_hash(inputs: Mapping[str, str | Path | Sequence[Path]]) -> str:
+    """One sha256 over named inputs: a `str` counts as text, a `Path` as a file (its contents), a
+    tree (by `tree_hash`) or a symlink (its target text, not followed), a sequence of `Path` as a
+    file set (by `hash_files`, relative to the paths' common folder; missing files left out)."""
+    described: dict[str, list[str]] = {}
+    for name, value in inputs.items():
+        if isinstance(value, Path):
+            if value.is_symlink():
+                described[name] = ["link", os.readlink(value)]
+            elif value.is_dir():
+                described[name] = ["tree", tree_hash(value)]
+            else:
+                described[name] = ["file", sha256_of(value)]
+        elif isinstance(value, str):
+            described[name] = ["text", value]
+        else:
+            paths = list(value)
+            folder = (
+                Path(os.path.commonpath([path.parent for path in paths])) if paths else Path("/")
+            )
+            described[name] = ["files", hash_files(folder, paths)]
+    return hashlib.sha256(json.dumps(described, sort_keys=True).encode()).hexdigest()
+
+
+class HostStamp:
+    """The value an output was built from, kept in the file `path` on the host."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def read(self) -> str | None:
+        """The stamp, None when there is none."""
+        return self.path.read_text().strip() if self.path.is_file() else None
+
+    def write(self, value: str) -> None:
+        """Replace the stamp (atomically: a reader sees the old or the new)."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        partial = self.path.with_name(f"{self.path.name}.partial")
+        partial.write_text(value + "\n")
+        os.replace(partial, self.path)
+
+
+class BoardStamp:
+    """The value an output on the board was built from, kept in the file `path` there. The path
+    must lie strictly inside one of the context's `board_roots`, as for a delete."""
+
+    def __init__(self, ctx: Context, path: str):
+        self.ctx = ctx
+        self.path = path
+
+    def _checked(self) -> str:
+        home = self.ctx.remote.home()
+        roots = self.ctx.board_roots
+        try:
+            root = choose_delete_root(self.path, roots, home=home)
+            return check_board_path(self.path, root, home=home)
+        except UnsafeDelete as error:
+            raise UnsafeBoardPath(
+                f"refusing to use {self.path!r}: not inside {', '.join(roots)} ({error})"
+            ) from error
+
+    def read(self) -> str | None:
+        """The stamp, None when there is none."""
+        path = shlex.quote(self._checked())
+        result = self.ctx.remote.run(f"cat -- {path}", check=False)
+        return result.stdout.strip() or None if result.returncode == 0 else None
+
+    def write(self, value: str) -> None:
+        """Replace the stamp (a partial file moved over it); the value goes on stdin."""
+        path = self._checked()
+        target, partial = shlex.quote(path), shlex.quote(f"{path}.partial")
+        folder = shlex.quote(str(PurePosixPath(path).parent))
+        self.ctx.remote.run(
+            f"mkdir -p -- {folder} && cat > {partial} && mv -f -- {partial} {target}",
+            input=f"{value}\n".encode(),
+        )
+
+
+def swap_in(ctx: Context, built: Path, out: Path, *, rename: Rename = os.rename) -> None:
+    """Put `built` (made beside `out`, on the same filesystem) in place of `out`.
+
+    The old `out` moves to `<out>.old` first and is deleted (`ctx.delete_host`: only inside a host
+    root) once `built` is in place, so a swap stopped anywhere leaves `out` or `<out>.old` whole.
+    A `<out>.old` left by a stopped swap is deleted first when `out` is there, and is the output
+    when it is not. A stop between the two renames leaves only `<out>.old`: the next swap, or a
+    manual rename back, restores it. `rename` is the test seam for the two renames.
+
+    For a single file the board may be running, use `os.replace` as `cmake_cross` does: it never
+    leaves a moment without the file."""
+    old = out.with_name(f"{out.name}{OLD}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(out):
+        if os.path.lexists(old):
+            ctx.delete_host(old)
+        rename(out, old)
+    rename(built, out)
+    if os.path.lexists(old):
+        ctx.delete_host(old)
