@@ -377,7 +377,7 @@ def test_setup_reports_what_it_cannot_fix(rig: Rig):
     rig.fake.unreachable = True
     rig.insight_up = False
     result = rig.run(make_demo(), "setup")
-    assert result.code == 1
+    assert result.code == 4
     assert (
         f"  missing   pairing: the board does not answer at sima@{BOARD_IP}:22: pair the SDK "
         "with it (sima-cli sdk setup --devkit <address>) or name another board with --board "
@@ -1052,7 +1052,7 @@ def test_setup_asks_a_dead_board_once_and_reports_the_other_board_steps_as_not_c
     for args in (("setup", "--check"), ("setup",)):
         rig.clear_calls()
         result = rig.run(make_demo(), *args)
-        assert result.code == 1
+        assert result.code == 4
         assert rig.fake.remote_commands == ["true"]
         assert "  missing   pairing: the board does not answer at " in result.out
         for step in ("checkout", "neat"):

@@ -613,7 +613,7 @@ def test_up_says_how_long_it_waits_and_what_the_app_reports(world: World):
     world.health_after = 20
     world.health_state = "failing"
     result = world.run(demo, "up")
-    assert result.code == 1
+    assert result.code == 5
     assert [line for line in result.lines if "waiting" in line] == [
         "  waiting for the first results (15 s)",
         "  waiting for the first results (30 s); the app says: the pipeline stopped: no frame",
@@ -667,7 +667,7 @@ def test_an_app_that_dies_while_starting(world: World):
     log.parent.mkdir(parents=True)  # as the board's start makes it
     log.write_text("".join(f"line {i}\n" for i in range(30)) + "Traceback: no model\n")
     result = world.run(demo, "up")
-    assert result.code == 1 and "the app ended while starting" in result.err
+    assert result.code == 5 and "the app ended while starting" in result.err
     assert "Traceback: no model" in result.err and "line 9\n" not in result.err  # its last 20
     assert "up failed (./demo.py logs app)" in result.err
     assert not world.up_file.exists()
@@ -679,7 +679,7 @@ def test_up_gives_up_after_its_timeout(world: World):
     ready(world, demo)
     world.health_state = "starting"
     result = world.run(demo, "up")
-    assert result.code == 1 and "gave no result in 3 s" in result.err
+    assert result.code == 5 and "gave no result in 3 s" in result.err
     assert world.clock.slept == 3
     assert world.up_file.exists()  # still starting: down stops it
     assert world.run(demo, "down").code == 0 and world.app is None
@@ -728,7 +728,7 @@ def test_down_stops_an_app_whose_start_lost_its_connection(world: World):
     ready(world, demo)
     world.launch_drops = True
     result = world.run(demo, "up")
-    assert result.code == 1 and "could not start the app" in result.err
+    assert result.code == 4 and "could not start the app" in result.err
     assert world.app is not None
     assert world.run(demo, "down").code == 0 and world.app is None
 
@@ -740,7 +740,7 @@ def test_up_keeps_its_record_while_the_recorded_board_does_not_answer(world: Wor
     world.fake.on("grep -lzx", respond=lambda call: UNREACHABLE)  # silent since setup's checks
     world.clear_calls()
     result = world.run(demo, "up")
-    assert result.code == 1
+    assert result.code == 4
     assert result.err == (
         f"demo.py: the board does not answer at {TARGET}:22: the demo may still run there; "
         "./demo.py status, or ./demo.py down when it answers\n"
@@ -981,7 +981,7 @@ def test_down_keeps_its_record_while_the_board_is_unreachable(world: World):
     world.run(demo, "up")
     world.fake.unreachable = True
     result = world.run(demo, "down")
-    assert result.code == 1
+    assert result.code == 4
     assert "the demo may still run there; run ./demo.py down again" in result.err
     assert world.up_file.exists()
 
@@ -998,7 +998,7 @@ def test_down_keeps_its_record_when_the_board_stops_answering_while_it_stops(wor
 
     world.fake.on("kill -TERM", respond=term_then_silence)
     result = world.run(demo, "down")
-    assert result.code == 1
+    assert result.code == 4
     assert "the demo may still run there; run ./demo.py down again" in result.err
     assert world.up_file.exists()
 
@@ -1802,7 +1802,7 @@ def test_up_as_root_fails_before_the_start_when_the_board_stops_answering(world:
     world.euid = 0
     world.fake.on("id -u", returncode=255, stderr="ssh: connect to host: No route to host\n")
     result = world.run(demo, "up")
-    assert result.code == 1 and "could not give the board's user" in result.err
+    assert result.code == 4 and "could not give the board's user" in result.err
     assert world.given == [] and world.started() == [] and not world.up_file.exists()
 
 
@@ -2031,4 +2031,71 @@ def test_the_librarys_own_files_in_the_demo_folder_are_never_written_through_a_s
     result = world.run(demo, "up")
     assert result.code == 1 and "symbolic links" in result.err
     assert target.read_text() == "root's file\n"
+    assert world.started() == []
+
+
+def test_down_on_an_unreachable_board_exits_4(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.fake.unreachable = True
+    result = world.run(demo, "down")
+    assert result.code == 4
+    assert result.err == (
+        f"demo.py: the board does not answer at {TARGET}:22: the demo may still run there; run "
+        "./demo.py down again\n"
+    )
+
+
+def test_up_that_times_out_exits_5(world: World):
+    demo, _ = make_demo(world, up_timeout_s=3)
+    ready(world, demo)
+    world.health_state = "starting"
+    result = world.run(demo, "up")
+    assert result.code == 5
+    assert result.err.endswith(
+        "demo.py: the demo gave no result in 3 s: ./demo.py logs app, ./demo.py status, "
+        "./demo.py down\n"
+    )
+
+
+def test_up_whose_app_ends_while_starting_exits_5(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.health_state = "none"
+    world.dies = True
+    result = world.run(demo, "up")
+    assert result.code == 5
+    assert result.err.endswith("demo.py: up failed (./demo.py logs app)\n")
+
+
+def test_status_on_an_unreachable_board_still_exits_1(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.fake.unreachable = True
+    result = world.run(demo, "status")
+    assert result.code == 1
+    assert result.lines[2] == "app        DOWN (the board does not answer)"
+
+
+def test_logs_on_an_unreachable_board_exits_4(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.run(demo, "up")
+    world.fake.unreachable = True
+    result = world.run(demo, "logs")
+    assert result.code == 4
+    assert result.err.startswith(f"demo.py: the board does not answer at {BOARD_IP}: the app's log")
+
+
+def test_up_exits_4_when_the_copy_hits_an_unreachable_board(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    copy_mode(world)
+    world.fake.on("rsync -a", respond=lambda call: UNREACHABLE)
+    result = world.run(demo, "up")
+    assert result.code == 4
+    assert "could not copy the checkout to the board" in result.err
     assert world.started() == []

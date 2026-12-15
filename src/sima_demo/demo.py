@@ -27,7 +27,18 @@ from sima_demo.boards import (
     default_boards_file,
     resolve_board,
 )
-from sima_demo.cli import USAGE, Args, UsageError, parse
+from sima_demo.cli import (
+    EXIT_DOCKER,
+    EXIT_FAILED,
+    EXIT_NOT_UP,
+    EXIT_OK,
+    EXIT_UNREACHABLE,
+    EXIT_USAGE,
+    USAGE,
+    Args,
+    UsageError,
+    parse,
+)
 from sima_demo.context import (
     HOST_STATE,
     Context,
@@ -89,6 +100,23 @@ class _NotChecked(Problem):
 
 class Failed(Exception):
     """The verb failed; the message says why and what to do (exit 1)."""
+
+
+class Unreachable(Failed):
+    """A board the verb acts on does not answer (exit 4)."""
+
+
+class NotUp(Failed):
+    """A part of the demo did not come up (exit 5)."""
+
+
+class DockerUnavailable(Failed):
+    """Docker is not usable on this host (exit 6)."""
+
+
+def _failure(error: Exception) -> type[Failed]:
+    """The exception for a failed board action: Unreachable when the board did not answer."""
+    return Unreachable if isinstance(error, BoardUnreachable) else Failed
 
 
 def describe(board: Board) -> str:
@@ -204,14 +232,14 @@ class Demo:
         raise SystemExit(self.run(argv, host=host))
 
     def run(self, argv: list[str] | None = None, *, host: Host | None = None) -> int:
-        """Run the command line `argv`; returns the exit code (0, 1 failed, 2 usage error)."""
+        """Run the command line `argv`; returns the exit code (see the exit codes in USAGE)."""
         host = host or Host()
         argv = list(sys.argv[1:] if argv is None else argv)
         try:
             args = parse(argv)
             if args is None:
                 print(USAGE, end="", file=host.out)
-                return 0
+                return EXIT_OK
             self._check_steps()
             self._check_checkout(host.checkout)
             return _Session(self, host, args).run()
@@ -219,18 +247,26 @@ class Demo:
             if not argv:
                 print(USAGE, end="", file=host.err)
             print(f"demo.py: {error} (./demo.py --help)", file=host.err)
-            return 2
+            return EXIT_USAGE
+        except (Unreachable, BoardUnreachable) as error:
+            print(f"demo.py: {error}", file=host.err)
+            return EXIT_UNREACHABLE
+        except NotUp as error:
+            print(f"demo.py: {error}", file=host.err)
+            return EXIT_NOT_UP
+        except DockerUnavailable as error:
+            print(f"demo.py: {error}", file=host.err)
+            return EXIT_DOCKER
         except (
             Failed,
             BoardError,
-            BoardUnreachable,
             CommandFailed,
             StateError,
             UnsafeDelete,
             OSError,  # on the host: a read-only or full disk, a .demo that is no folder
         ) as error:
             print(f"demo.py: {error}", file=host.err)
-            return 1
+            return EXIT_FAILED
         except KeyboardInterrupt:
             print("\ndemo.py: interrupted", file=host.err)
             return 130
@@ -258,6 +294,7 @@ class _Session:
         self.last_up_file = self.state / "last-up.json"
         self.explicit = self._explicit_settings()
         self.settings = {**self.demo.settings, **self.explicit}
+        self.board_silent = False  # a step found the board not answering: setup ends with 4
 
     def _explicit_settings(self) -> dict[str, str]:
         """The values given in this run: `SIMA_DEMO_<KEY>` in the environment, then `--set`."""
@@ -323,14 +360,14 @@ class _Session:
             ctx = self._context(board, self._settings_over(load_up(self.up_file)))
             self.host.say(f"setup --check on {describe(board)}:")
             if self._run_setup(ctx, fix=False):
-                return 1
+                return EXIT_UNREACHABLE if self.board_silent else EXIT_FAILED
             self.host.say("ready")
             return 0
         refuse_a_given_demo_folder(self.host)
         with checkout_lock(self.state):
             ctx = self._context(board, self._settings_over(load_up(self.up_file)))
             if self._run_setup(ctx, fix=True):
-                raise Failed("setup is not complete: fix what is listed above, then run it again")
+                raise self._incomplete("fix what is listed above, then run it again")
         self.host.say("setup done: ./demo.py up starts the demo")
         return 0
 
@@ -364,10 +401,16 @@ class _Session:
             left = True
         return left
 
+    def _incomplete(self, what_to_do: str) -> Failed:
+        """Setup left something: exit 4 when a step found the board not answering, else 1."""
+        error = Unreachable if self.board_silent else Failed
+        return error(f"setup is not complete: {what_to_do}")
+
     def _check(self, ctx: Context, step: Step) -> Problem | None:
         try:
             return step.check(ctx)
         except BoardUnreachable as error:
+            self.board_silent = True
             if str(error) == NOT_CHECKED:
                 return _NotChecked(NOT_CHECKED, "Pairing")
             return Problem(str(error), "Pairing")
@@ -379,6 +422,7 @@ class _Session:
         try:
             step.fix(ctx)
         except (StepFailed, CommandFailed, BoardUnreachable, OSError, UnsafeDelete) as error:
+            self.board_silent = self.board_silent or isinstance(error, BoardUnreachable)
             reason, readme = str(error), problem.readme
         else:
             after = self._check(ctx, step)
@@ -400,9 +444,7 @@ class _Session:
                 raise Failed(f"the demo is up on {describe(record.board)}: ./demo.py down first")
             ctx = self._context(board, self._settings_over(record))
             if self._run_setup(ctx, fix=True):
-                raise Failed(
-                    "setup is not complete: fix what is listed above, then run ./demo.py up again"
-                )
+                raise self._incomplete("fix what is listed above, then run ./demo.py up again")
             self._python(ctx)  # a demo's mistake fails before anything changes
             own_env = None
             if record is not None:
@@ -410,7 +452,7 @@ class _Session:
                 try:
                     pids = app_pids(recorded.remote, record.instance)
                 except BoardUnreachable:
-                    raise Failed(
+                    raise Unreachable(
                         f"the board does not answer at {describe(record.board)}: the demo may "
                         "still run there; ./demo.py status, or ./demo.py down when it answers"
                     ) from None
@@ -459,18 +501,20 @@ class _Session:
             pushed = copy_fingerprint(self.host.checkout, COPY_EXCLUDES)
             try:
                 transport = ctx.push()
-            except (BoardUnreachable, CommandFailed) as error:
+            except BoardUnreachable as error:
+                raise Unreachable(f"could not copy the checkout to the board: {error}") from error
+            except CommandFailed as error:
                 raise Failed(f"could not copy the checkout to the board: {error}") from error
         try:
             ctx.give_app_folder_to_board()
         except PREPARE_ERRORS as error:
-            raise Failed(
+            raise _failure(error)(
                 f"could not give the board's user the app's folder {ctx.app_folder}: {error}"
             ) from error
         try:
             ctx.place_base()
         except PREPARE_ERRORS as error:
-            raise Failed(
+            raise _failure(error)(
                 f"could not place the board-side base in {ctx.base_dir}: {error}"
             ) from error
         record = UpRecord(
@@ -488,7 +532,7 @@ class _Session:
         try:
             ctx.remote.run(self._start_command(ctx, record, own_env))
         except (BoardUnreachable, CommandFailed) as error:
-            raise Failed(
+            raise _failure(error)(
                 f"could not start the app on the board ({error}): ./demo.py down cleans up "
                 "whatever did start"
             ) from error
@@ -552,7 +596,7 @@ class _Session:
                         self.host.err.write(self._app_log(record, APP_LOG_TAIL))
                     except Failed as error:
                         self.host.warn(f"  ({error})")
-                    raise Failed("up failed (./demo.py logs app)")
+                    raise NotUp("up failed (./demo.py logs app)")
                 state = ctx.page_health(record.instance)
                 if state == "ready":
                     self.host.say(f"the demo is up: {ctx.page_url}")
@@ -564,7 +608,7 @@ class _Session:
                     )
                 waited = int(self.host.clock() - started)
                 if waited >= self.demo.up_timeout_s:
-                    raise Failed(
+                    raise NotUp(
                         f"the demo gave no result in {self.demo.up_timeout_s} s: ./demo.py logs "
                         "app, ./demo.py status, ./demo.py down"
                     )
@@ -596,8 +640,8 @@ class _Session:
         self.host.say("down")
         return 0
 
-    def _unreachable(self, board: Board) -> Failed:
-        return Failed(
+    def _unreachable(self, board: Board) -> Unreachable:
+        return Unreachable(
             f"the board does not answer at {describe(board)}: the demo may still run there; run "
             "./demo.py down again"
         )
@@ -700,7 +744,7 @@ class _Session:
         try:
             result = ctx.remote.run(f"tail -n {lines} -- {shlex.quote(path)}", check=False)
         except BoardUnreachable:
-            raise Failed(
+            raise Unreachable(
                 f"the board does not answer at {record.board.host}: the app's log is there, in "
                 f"{path}"
             ) from None

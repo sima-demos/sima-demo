@@ -37,8 +37,16 @@ Usage: ./demo.py setup [--check] [--board BOARD] [--set KEY=VALUE]...
                    with). down, status and logs act on the board up used.
   --set KEY=VALUE  Overrides one of the demo's settings for this run (as SIMA_DEMO_<KEY> does).
 
-Exit codes: 0 done, 1 failed (the message says why and what to do), 2 usage error.
+Exit codes: 0 done, 1 failed or not ready (the message says why and what to do), 2 usage or
+configuration error, 4 a board does not answer, 5 the demo did not come up, 6 Docker is not usable.
 """
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_UNREACHABLE = 4
+EXIT_NOT_UP = 5
+EXIT_DOCKER = 6
 
 VERBS = ("setup", "up", "down", "status", "logs")
 TAKES_BOARD = ("setup", "up")

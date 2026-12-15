@@ -86,7 +86,8 @@ step that needed it.
 | `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`) and the page's address; exit 0 when all are `OK`. |
 | `./demo.py logs [app\|setup]` | The last lines of a log (`DEMO_LOG_LINES=200` for more). |
 
-Exit codes: 0 done, 1 failed (the message says why and what to do), 2 usage error.
+Exit codes: 0 done, 1 failed or not ready (the message says why and what to do), 2 usage or
+configuration error, 4 a board does not answer, 5 the demo did not come up, 6 Docker is not usable.
 
 `setup` and `up` take `--set KEY=VALUE`, which overrides a setting for this run (see
 [Settings](#settings)). Only one `setup`, `up` or `down` runs in a checkout at a time; a second

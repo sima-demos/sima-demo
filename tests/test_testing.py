@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from sima_demo import Demo, StepFailed
+from sima_demo.demo import DockerUnavailable
 from sima_demo.safety import UnsafeDelete
 from sima_demo.testing import (
     BOARD_ADDRESS,
@@ -117,7 +118,7 @@ def test_up_and_down_of_an_app_that_never_answers_end_after_their_timeouts(tmp_p
     ctx = make(tmp_path, fake)
     board = ["--board", f"sima@{BOARD_ADDRESS}"]
 
-    assert ctx.demo.run(["up", *board], host=ctx.host) == 1
+    assert ctx.demo.run(["up", *board], host=ctx.host) == 5
     assert ctx.demo.run(["down"], host=ctx.host) == 1
 
     errors = ctx.host.stderr.getvalue()
@@ -190,3 +191,18 @@ def test_a_test_host_made_root_records_what_give_to_board_gives_and_changes_no_o
     key = key_step(ctx)
     assert ctx.host.chown.given == [(str(key), 1000, 1000)]
     assert key.stat().st_uid == os.geteuid()
+
+
+def test_a_step_that_raises_docker_unavailable_exits_6(tmp_path):
+    demo = Demo("cat-demo", "cat_app", steps=[])
+
+    @demo.step("docker", readme="Docker", fixable=False).check
+    def docker_usable(ctx):
+        raise DockerUnavailable("Docker is not usable: start it, then run ./demo.py again")
+
+    ctx = make_context(demo, tmp_path / "checkout")
+
+    code = ctx.demo.run(["setup", "--check", "--board", f"sima@{BOARD_ADDRESS}"], host=ctx.host)
+
+    assert code == 6
+    assert "demo.py: Docker is not usable" in ctx.host.stderr.getvalue()
