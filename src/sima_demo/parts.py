@@ -42,6 +42,8 @@ __all__ = [
     "Shell",
     "Stop",
     "kill_targets",
+    "marked_search_command",
+    "parse_part_pids",
     "part_log",
     "part_pids",
     "part_state_dir",
@@ -88,9 +90,9 @@ def _url_path(path: object, what: str) -> None:
         raise ValueError(f"{what} is a URL path starting with '/', not {path!r}")
 
 
-def _regex(pattern: object, what: str) -> None:
+def _regex(pattern: object, what: str) -> re.Pattern[str]:
     try:
-        re.compile(pattern)
+        return re.compile(pattern)
     except (re.error, TypeError) as error:
         raise ValueError(f"{what} {pattern!r} is not a regex: {error}") from None
 
@@ -183,18 +185,22 @@ class Http:
 
 @dataclass(frozen=True)
 class Node:
-    """One process a `LogLines` part watches: `process` matches its start line, `ready` the line
-    that says it is ready (both regexes)."""
+    """One process a `LogLines` part watches: `process` matches its command line (a regex), `ready`
+    the log line that says it is ready (a regex on the line's text after the epoch prefix)."""
 
     name: str
     process: str
     ready: str
+    process_re: re.Pattern[str] = field(init=False, repr=False, compare=False)
+    ready_re: re.Pattern[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not (isinstance(self.name, str) and self.name):
             raise ValueError(f"a node's name is text, not {self.name!r}")
-        _regex(self.process, f"the node {self.name}'s process")
-        _regex(self.ready, f"the node {self.name}'s ready")
+        object.__setattr__(
+            self, "process_re", _regex(self.process, f"the node {self.name}'s process")
+        )
+        object.__setattr__(self, "ready_re", _regex(self.ready, f"the node {self.name}'s ready"))
 
 
 @dataclass(frozen=True)
@@ -210,6 +216,8 @@ class LogLines:
     window_s: float = 60
     started: str = r"process started with pid \[(\d+)\]"
     died: str = r"process has died"
+    started_re: re.Pattern[str] = field(init=False, repr=False, compare=False)
+    died_re: re.Pattern[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _tuple(self, "nodes")
@@ -219,8 +227,14 @@ class LogLines:
         if isinstance(self.deaths, bool) or not isinstance(self.deaths, int) or self.deaths < 0:
             raise ValueError(f"LogLines' deaths is a whole number, not {self.deaths!r}")
         _number(self.window_s, "LogLines' window_s", positive=True)
-        _regex(self.started, "LogLines' started")
-        _regex(self.died, "LogLines' died")
+        started = _regex(self.started, "LogLines' started")
+        if started.groups != 1:
+            raise ValueError(
+                f"LogLines' started {self.started!r} has {started.groups} groups; "
+                "it needs exactly one, the pid"
+            )
+        object.__setattr__(self, "started_re", started)
+        object.__setattr__(self, "died_re", _regex(self.died, "LogLines' died"))
 
 
 @dataclass(frozen=True)
@@ -402,17 +416,21 @@ def _serves_page(ctx: Context, part: Part) -> bool:
 _FOUND = re.compile(r"/proc/(\d+)/environ:(DEMO_INSTANCE|DEMO_PART)=(.*)")
 
 
-def part_pids(shell: Shell, instance: str, part: str) -> list[int]:
-    """The processes of `part` that `up` marked with `instance`: both are in their environment.
-    The app that sima-demo v0.2 started has no DEMO_PART, so for the part `app` a process with the
-    mark and no part counts too. Raises BoardUnreachable when the board does not answer."""
-    mark = check_instance(instance)
+def marked_search_command(instance: str) -> str:
+    """The shell text that lists the environment marks of every process `up` marked with
+    `instance` (what `parse_part_pids` reads)."""
+    return (
+        f"grep -Hzx -e DEMO_INSTANCE={check_instance(instance)} -e 'DEMO_PART=[a-z0-9_-]*' "
+        "/proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n'"
+    )
+
+
+def parse_part_pids(found: str, part: str) -> list[int]:
+    """The processes of `part` in the output of `marked_search_command`. The app that
+    sima-demo v0.2 started has no DEMO_PART, so for the part `app` a process with the mark and
+    no part counts too."""
     if not PART_NAME.fullmatch(part):
         raise ValueError(f"{part!r} is not a part name")
-    found = shell.run(
-        f"grep -Hzx -e DEMO_INSTANCE={mark} -e 'DEMO_PART=[a-z0-9_-]*' "
-        "/proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n'"
-    ).stdout
     marked: set[int] = set()
     parts: dict[int, set[str]] = {}
     for line in found.splitlines():
@@ -431,6 +449,15 @@ def part_pids(shell: Shell, instance: str, part: str) -> list[int]:
         for pid in marked
         if part in parts.get(pid, ()) or (part == APP_PART and pid not in parts)
     )
+
+
+def part_pids(shell: Shell, instance: str, part: str) -> list[int]:
+    """The processes of `part` that `up` marked with `instance`: both are in their environment.
+    The app that sima-demo v0.2 started has no DEMO_PART, so for the part `app` a process with the
+    mark and no part counts too. Raises BoardUnreachable when the board does not answer."""
+    if not PART_NAME.fullmatch(part):
+        raise ValueError(f"{part!r} is not a part name")
+    return parse_part_pids(shell.run(marked_search_command(instance)).stdout, part)
 
 
 # A process's id and what /proc/<pid>/stat has after its name: state, parent, process group.
