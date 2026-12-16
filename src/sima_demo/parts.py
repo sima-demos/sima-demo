@@ -82,7 +82,8 @@ MARKS = ("DEMO_INSTANCE", "DEMO_PART", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPAT
 HOST_ADDRESS_ENV = "DEMO_HOST_ADDRESS"  # this host's address as the part's board reaches it
 LIBRARY_ENV = ("DEMO_SETUP", HOST_ADDRESS_ENV)
 LIBRARY_ENV_PREFIXES = ("DEMO_BOARD_", "DEMO_HOST_")  # DEMO_BOARD_<ROLE>_ADDRESS and kin
-# The mark of a long board command (`Context.run_long`): `DEMO_LONG=<demo>:<name>`.
+# The mark of a long board command (`Context.run_long`): `DEMO_LONG=<demo>:<name>:<hash>`, the
+# hash that of its state folder (sima_demo.long_commands).
 LONG_MARK = "DEMO_LONG"
 # What the demo's env and a part's cannot set.
 RESERVED_ENV = (*MARKS, *LIBRARY_ENV, LONG_MARK)

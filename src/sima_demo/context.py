@@ -202,7 +202,9 @@ class Layout:
     to the checkout's `.demo/app` (an up before v0.2.5 recorded `.demo` itself). copy: the demo's
     board folder holds the copy (`checkout`), what the board writes (`state`) and the board-side
     base (`lib`); it is the root of board deletes. none: the demo's board folder holds `state`
-    only, nothing of the checkout and no base (no part reads it: `base_dir` stays empty).
+    only, nothing of the checkout and no base: `base_dir` names `lib` there as in copy, but `up`
+    never places the base and no part reads it (a demo without its checkout on the board has no
+    PythonApp).
     """
 
     mode: CheckoutMode
