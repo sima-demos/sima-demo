@@ -13,6 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from sima_demo.names import PART_NAME
+
 if TYPE_CHECKING:
     from sima_demo.context import Context
 
@@ -60,6 +62,14 @@ class Step(Protocol):
     def fix(self, ctx: Context) -> None:
         """Make the part ready; raises StepFailed when it cannot."""
         ...
+
+
+def long_command_name(name: str, kind: str) -> str:
+    """`name`, when it can name a step of `kind` (`Debian packages`) and its long board command
+    as well (`ctx.run_long`'s rule)."""
+    if not (isinstance(name, str) and PART_NAME.fullmatch(name)):
+        raise ValueError(f"{name!r} is not a step name for {kind} (a-z, 0-9, '_', '-')")
+    return name
 
 
 class ReportOnly:

@@ -30,9 +30,8 @@ from importlib import resources
 from typing import TYPE_CHECKING
 
 from sima_demo.context import demo_code
-from sima_demo.names import PART_NAME
 from sima_demo.safety import board_delete_command
-from sima_demo.steps import Problem, StepFailed
+from sima_demo.steps import Problem, StepFailed, long_command_name
 from sima_demo.steps.board import deb_name, deb_version, deb_versions_command, key_values
 from sima_demo.steps.downloads import Pinned
 from sima_demo.steps.stamp import inputs_hash
@@ -75,13 +74,6 @@ def _debs(debs: object) -> list[Pinned]:
     return list(debs)
 
 
-def _step_name(name: str) -> str:
-    """`name`, when it can name the step's long board command as well."""
-    if not (isinstance(name, str) and PART_NAME.fullmatch(name)):
-        raise ValueError(f"{name!r} is not a step name for Debian packages (a-z, 0-9, '_', '-')")
-    return name
-
-
 def _pins(name: str, debs: Debs, ctx: Context) -> list[Pinned]:
     """The step's pins: as given, or what its function gives for `ctx`, checked."""
     if not callable(debs):
@@ -112,7 +104,7 @@ class _DebsInstalled:
         readme: str,
         role: str | None,
     ):
-        self.name = self.long_command = _step_name(name)
+        self.name = self.long_command = long_command_name(name, "Debian packages")
         self.debs = debs if callable(debs) else _debs(debs)
         if not isinstance(packages, Mapping) or not packages:
             raise ValueError(
@@ -205,7 +197,7 @@ class _DebsUnpacked(BoardFolder):
     kind = "debs_unpacked"
 
     def __init__(self, name: str, debs: Debs, into: str, readme: str, role: str | None, in_up: str):
-        super().__init__(_step_name(name), into, readme, role, in_up)
+        super().__init__(long_command_name(name, "Debian packages"), into, readme, role, in_up)
         self.long_command = self.name
         self.debs = debs if callable(debs) else _debs(debs)
 

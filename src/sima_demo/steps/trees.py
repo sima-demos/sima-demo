@@ -18,7 +18,8 @@ the roots, and a board path that is a symlink is refused before anything is made
 copy brings without write permission for their owner (a read-only folder in a source) get it in
 `.new`, before the swap, so that the guarded delete can empty them once they are replaced.
 
-All of this but the copy is `BoardFolder`'s, which `debs.debs_unpacked` shares.
+All of this but the copy is `BoardFolder`'s, which `debs.debs_unpacked` shares;
+`ros.colcon_build` shares its board path, its stamp and its place among the board folders.
 """
 
 from __future__ import annotations
@@ -94,8 +95,9 @@ def _sources(sources: str | Mapping[str, str]) -> dict[str, str]:
     return {subfolder: _host_folder(path) for subfolder, path in sources.items()}
 
 
-def _board_path(path: str) -> str:
-    """`path`, when it is relative to the demo's board folder or absolute, without `..`."""
+def given_board_path(path: str) -> str:
+    """`path`, when it is a board path as `board_tree` takes it: relative (to the demo's board
+    folder's `trees`) or absolute, without `..`."""
     parts = PurePosixPath(path).parts if isinstance(path, str) else ()
     if not parts or ".." in parts or "\0" in path or path in ("/", "."):
         raise ValueError(f"{path!r} is not a board path without '..'")
@@ -157,6 +159,27 @@ def _skip(skip: Sequence[str]) -> tuple[str, ...]:
     return tuple(skip)
 
 
+def demo_board_path(ctx: Context, path: str) -> tuple[str, str]:
+    """The board path `path` (`given_board_path`), absolute and checked, and the root it lies
+    in: a relative one in the demo's board folder's `trees`, an absolute one strictly inside one
+    of the demo's `board_folders` (not in its board folder); else UnsafeBoardPath."""
+    own = ctx.layout.root
+    if not path.startswith("/"):
+        return board_path(ctx, posixpath.join(own, TREES, path))
+    out, root = board_path(ctx, path)
+    if PurePosixPath(out).is_relative_to(own):
+        raise UnsafeBoardPath(
+            f"refusing to use {path!r}: an absolute board path lies in one of the demo's "
+            f"board_folders, not in its board folder {own} (give it relative to {own}/{TREES})"
+        )
+    return out, root
+
+
+def step_stamp(ctx: Context, name: str) -> BoardStamp:
+    """The stamp of the step `name` on the board: `<demo's board folder>/.stamps/<name>.sha256`."""
+    return BoardStamp(ctx, f"{ctx.layout.root}/{STAMPS}/{name}.sha256")
+
+
 @dataclass(frozen=True)
 class Target:
     """Where a board folder's fix works: the folder (`out`), the board root it lies in, the
@@ -171,12 +194,15 @@ class Target:
 class BoardFolder:
     """What the steps that fill one folder on the board share (`board_tree`, `debs_unpacked`):
     the folder's board path, where it lies, its stamp, the check of both, the making of
-    `<board path>.new` and the fix's end (swap it in, write the stamp). A subclass names its
-    function in `kind`, for messages."""
+    `<board path>.new` and the fix's end (swap it in, write the stamp). `colcon_build`, which
+    builds in its folder, uses the board path, the stamp and the nfs refusal only. A subclass
+    names its function in `kind`, for messages."""
 
     kind: str
     fixable = True
     optional = False
+    depends_on: tuple[str, ...] = ()  # the steps whose stamps it is built from (colcon_build)
+    underlays: tuple[str, ...] = ()  # board paths of the board folders it builds on
 
     def __init__(self, name: str, board_path: str, readme: str, role: str | None, in_up: str):
         if not (isinstance(name, str) and NAME.fullmatch(name)):
@@ -184,7 +210,7 @@ class BoardFolder:
         if in_up not in IN_UP:
             raise ValueError(f"the step {name!r}: in_up is 'fix' or 'check', not {in_up!r}")
         self.name = name
-        self.board_path = _board_path(board_path)
+        self.board_path = given_board_path(board_path)
         self.readme = readme
         self.role = role
         self.in_up = in_up
@@ -195,23 +221,11 @@ class BoardFolder:
             raise StepFailed(NFS.format(kind=self.kind))
 
     def _out(self, ctx: Context) -> tuple[str, str]:
-        """The board path, absolute and checked, and the root it lies in: a relative one in the
-        demo's board folder's `trees`, an absolute one strictly inside one of the demo's
-        `board_folders` (not in its board folder)."""
-        own = ctx.layout.root
-        if not self.board_path.startswith("/"):
-            return board_path(ctx, posixpath.join(own, TREES, self.board_path))
-        out, root = board_path(ctx, self.board_path)
-        if PurePosixPath(out).is_relative_to(own):
-            raise UnsafeBoardPath(
-                f"refusing to use {self.board_path!r}: an absolute board path lies in one of the "
-                f"demo's board_folders, not in its board folder {own} (give it relative to "
-                f"{own}/{TREES})"
-            )
-        return out, root
+        """The board path, absolute and checked, and the root it lies in (`demo_board_path`)."""
+        return demo_board_path(ctx, self.board_path)
 
     def _stamp(self, ctx: Context) -> BoardStamp:
-        return BoardStamp(ctx, f"{ctx.layout.root}/{STAMPS}/{self.name}.sha256")
+        return step_stamp(ctx, self.name)
 
     def _compare(self, ctx: Context, wanted: str, outdated: str) -> Problem | None:
         """None when the folder is on the board and its stamp is `wanted`; else the problem,
@@ -394,20 +408,24 @@ def board_tree(
     return _BoardTree(name, sources, board_path, readme, role, skip)
 
 
+def _normal(path: str) -> str:
+    """The board path normalised, absolute or relative as given."""
+    normal = posixpath.normpath(path).lstrip("/")
+    return f"/{normal}" if path.startswith("/") else normal
+
+
 def _folders_used(path: str) -> list[str]:
     """The board path, normalised, with the `.new` and `.old` beside it that a fix uses."""
-    absolute = path.startswith("/")
-    normal = posixpath.normpath(path).lstrip("/")
-    normal = f"/{normal}" if absolute else normal
+    normal = _normal(path)
     return [normal, f"{normal}{NEW}", f"{normal}.old"]
 
 
 def check_board_trees(steps: Sequence[Step], first_role: str) -> None:
     """ValueError naming both steps when two board folder steps (`board_tree`,
-    `debs_unpacked`) for the same role's board would use the same folders: one's board path (or
-    its `.new` or `.old`) is, lies in or holds the other's. Relative board paths are compared
-    with relative ones (all in the demo's `trees`), absolute with absolute (never in the demo's
-    folder)."""
+    `debs_unpacked`, `colcon_build`) for the same role's board would use the same folders: one's
+    board path (or its `.new` or `.old`) is, lies in or holds the other's. Relative board paths
+    are compared with relative ones (all in the demo's `trees`), absolute with absolute (never in
+    the demo's folder)."""
     trees = [step for step in steps if isinstance(step, BoardFolder)]
     for index, first in enumerate(trees):
         for second in trees[index + 1 :]:
@@ -423,3 +441,45 @@ def check_board_trees(steps: Sequence[Step], first_role: str) -> None:
                     f"folders on the board ({first.board_path!r} and {second.board_path!r}, "
                     "with their .new and .old): give them board paths apart"
                 )
+
+
+def check_build_dependencies(steps: Sequence[Step], first_role: str) -> None:
+    """ValueError naming the step when a board folder step's `depends_on` (`colcon_build`)
+    names a step that is no board folder step (`board_tree`, `debs_unpacked`,
+    `colcon_build`), one of another role's board, or one listed after it; or when one of its
+    `underlays` is the board path of a board folder step of its board that `depends_on` does
+    not name (its stamp would not count)."""
+    folders = [step for step in steps if isinstance(step, BoardFolder)]
+    named = {known.name: (where, known) for where, known in enumerate(folders)}
+    for index, step in enumerate(folders):
+        role = step.role or first_role
+        kind = f"the {step.kind} step {step.name!r}"
+        for dependency in step.depends_on:
+            where, known = named.get(dependency, (None, None))
+            if known is None:
+                raise ValueError(
+                    f"{kind} depends on {dependency!r}, which is no board_tree, debs_unpacked "
+                    "or colcon_build step of the demo: name the step that makes its stamp"
+                )
+            if (known.role or first_role) != role:
+                raise ValueError(
+                    f"{kind} depends on {dependency!r}, which works on the board of the role "
+                    f"{known.role or first_role!r}, not {role!r}: name a step of the same board"
+                )
+            if where > index:
+                raise ValueError(
+                    f"{kind} depends on {dependency!r}, which comes after it: list "
+                    f"{dependency!r} before {step.name!r}"
+                )
+        for underlay in step.underlays:
+            for other in folders:
+                if (
+                    other is not step
+                    and (other.role or first_role) == role
+                    and _normal(other.board_path) == _normal(underlay)
+                    and other.name not in step.depends_on
+                ):
+                    raise ValueError(
+                        f"{kind} builds on {underlay!r}, the board folder of the step "
+                        f"{other.name!r}, which its depends_on does not name: add {other.name!r}"
+                    )
