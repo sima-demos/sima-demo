@@ -23,6 +23,7 @@ from sima_demo.host_parts import (
     container_logs,
     container_name,
     container_state,
+    docker_available,
     start_container,
     stop_container,
 )
@@ -167,8 +168,10 @@ class Placed:
 
     def log(self, lines: int) -> str:
         """Its last `lines` log lines: its container's output, its log file on this host (a host
-        part, or a board part whose board sees the checkout) or on its board."""
+        part, or a board part whose board sees the checkout) or on its board. A container's
+        with Docker not usable raises DockerUnavailable (exit 6), as `up` and `down` do."""
         if self.is_container:
+            docker_available(self.ctx)
             try:
                 return container_logs(self.ctx, self.name, lines)
             except StepFailed as error:

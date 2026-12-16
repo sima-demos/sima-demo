@@ -304,6 +304,19 @@ def test_down_with_docker_unusable_stops_the_board_part_and_keeps_the_container_
     assert world.recorded() == [("laptop", HOST, CONTAINER)]
 
 
+def test_logs_of_a_container_part_with_docker_unusable_exit_6(world: World):
+    demo = stack_demo()
+    assert world.run(demo, "up").code == 0
+    world.docker.daemon_error = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+    result = world.run(demo, "logs", "laptop")
+    assert result.code == 6, result.out + result.err
+    assert result.err.startswith("demo.py: Docker is not usable on this host (Cannot connect")
+    log = world.checkout / ".demo" / "app" / "logs" / "stack.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("1700000000 planner ready\n")
+    assert world.run(demo, "logs", "stack").code == 0  # a board part's log needs no Docker
+
+
 def test_a_part_the_demo_no_longer_declares_is_shown_logged_and_stopped(world: World):
     assert world.run(stack_demo(), "up").code == 0
     laptop_only = Demo(

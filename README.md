@@ -139,7 +139,7 @@ step that needed it.
 | `./demo.py up` | Runs setup, starts the demo's parts in order (the app, for `Demo(name, app)`), each once the one before is ready, and prints the page's address. Up again while the demo runs changes nothing; a part that is gone, or whose settings, copied checkout or configuration changed since, is stopped and started again, and so is every part after it. When a part does not come up, `up` stops the parts it started, the last first, and exits 5 (4 when a board stopped answering). |
 | `./demo.py down` | Stops what `up` started, the last part first. Nothing up is no error. When a board does not answer, `down` stops the other parts, keeps that board's parts in its record, says the demo may still run there and exits 4. |
 | `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`, and its restarts) and per node it watches, and the page's address; exit 0 when all are `OK`. |
-| `./demo.py logs [PART\|setup]` | The last lines of a part's log (default the first part; `DEMO_LOG_LINES=200` for more), or setup's. |
+| `./demo.py logs [PART\|setup]` | The last lines of a part's log (default the first part; `DEMO_LOG_LINES=200` for more), or setup's. A container part's log comes from `docker logs`: without a usable Docker, `logs` exits 6. |
 | `./demo.py selftest [--duration S]` | Runs `up`, then measures for `S` seconds (default 60): the demo's own checks and that every part stayed up. Prints a table of results and `selftest: PASS` or `FAIL`, writes `.demo/selftest.json` and leaves the demo running; exit 0 on pass, 1 on fail, and `up`'s own exit code when `up` failed (see [Selftest](#selftest)). |
 
 Exit codes: 0 done, 1 failed or not ready (the message says why and what to do), 2 usage or
