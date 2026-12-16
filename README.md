@@ -1,14 +1,16 @@
 # sima-demo
 
-A Python library that runs the SiMa demos on a DevKit. A demo is a folder with a `demo.py` that
-uses this library; `./demo.py setup`, `up`, `down`, `status` and `logs` do the rest: they check
-what the demo needs (the board, its Neat, Insight, a video source, models, the page's build), fix
-what they can, start the demo's app on the board, wait for its first results and stop it again.
+A Python library that runs the SiMa demos on SiMa boards (a Modalix DevKit, a PCIe card). A demo is
+a folder with a `demo.py` that uses this library; `./demo.py setup`, `up`, `down`, `status`, `logs`
+and `selftest` do the rest: they check what the demo needs (the board, its Neat, Insight, a video
+source, models, builds on the host and the board), fix what they can, start the demo's parts on
+the host and its boards, wait until they are ready, measure them and stop them again.
 
 The library has two parts:
 
 - `sima_demo` runs on the host (your machine or the Neat SDK container): the command line, the
-  boards, setup steps, the checkout's transfer to the board, the state of a running demo.
+  boards and setups, setup steps, the checkout's transfer to the board, the parts on the host and
+  the boards, the state of a running demo.
 - `sima_demo_board` runs on the board, standard library only (Python 3.13): the base of the demo's
   page server.
 
@@ -16,13 +18,58 @@ The library is a prototype: its interface can still change between versions, so 
 
 ## Requirements
 
+On the host:
+
 - [uv](https://docs.astral.sh/uv/). A demo's `demo.py` starts with a `uv run --script` shebang and
   uv fetches this library and its Python by itself. Install it with
   `curl -LsSf https://astral.sh/uv/install.sh | sh`.
-- The Neat SDK container (the host the demos run from), or a machine with `ssh` and, for a copy
-  checkout, `rsync` or `tar`.
-- A DevKit the SDK is paired with (`sima-cli sdk setup --devkit <address>`), or one you name with
-  `--board`.
+- The Neat SDK container (the host the demos run from), or a Linux machine with `ssh` and, for a
+  copy checkout, `rsync` or GNU `tar`. The library's deletes on the host read
+  `/proc/self/mountinfo` and delete nothing without it, so the host is Linux. GNU `tar` also
+  sends board trees and the downloads the host stages for an offline board.
+- Docker, for a demo with `Container` parts or a `docker_image` step (exit 6 when it is not
+  usable).
+- A DevKit the SDK is paired with (`sima-cli sdk setup --devkit <address>`), or the boards you
+  name with `--board` or a setup.
+
+On the board, the library's own commands need:
+
+- `bash`, GNU coreutils (`stat -c`, `sync FILE`), GNU `tar`, GNU `find` and `rm`, `sort` and
+  `awk`;
+- util-linux's `setsid` (with `-f`, to start every part) and `flock` (long board commands);
+- a readable `/proc/self/mountinfo` (the guarded deletes);
+- `curl` for the downloads a board with internet makes itself (`ctx.fetch_to_board`);
+- for `debs_unpacked`, `dpkg-deb` and a `python3` with `os.path.ALLOW_MISSING` (3.12.11, 3.13.4
+  or later); for `debs_installed`, `sudo` without a password (else it says what to run by hand).
+
+Nothing is installed on the board for the library: the board-side base needs only the board's
+Python.
+
+## What changed in 0.3
+
+A `demo.py` written for sima-demo 0.2 keeps working: `Demo(name, app, ...)` is a demo of one part,
+the board app. What a demo's author and its users notice:
+
+- **Exit codes.** A board that does not answer is 4 (it was 1), a part that did not come up (in
+  `up` or `selftest`) is 5 (it was 1), Docker not usable is 6. 0, 1, 2 and 130 keep their meaning
+  (see [The verbs](#the-verbs)).
+- **A failed `up` stops what it started.** 0.2 left an app that missed `up_timeout_s` running; now
+  `up` stops the parts it started in that run, the last first. An app whose first start (a model
+  load, a cold cache) comes close to its `up_timeout_s` needs a larger one.
+- **`SIMA_DEMO_*` variables are settings only.** Every `SIMA_DEMO_<KEY>` in the environment must
+  name one of the demo's settings; any other is a usage error (exit 2) naming the known ones
+  (0.2 ignored it). Settings may also declare what they accept, and removed ones say what replaces
+  them (see [Settings](#settings)).
+- **`demo.local.toml`** holds a machine's own settings and setup: add it to the demo's
+  `.gitignore` (see [Settings](#settings)).
+- **`logs PART`** names a part (`logs app` for a one-part demo, as before), or `setup`.
+- **`selftest`** is new in every demo: `up`, a window of measurements, and the library's own
+  check that every part stayed up (see [Selftest](#selftest)).
+- **Host deletes need Linux**: they read `/proc/self/mountinfo` and delete nothing without it.
+- New for demos of more than one app: [parts](#parts) on the host and the boards,
+  [roles and setups](#setups), a checkout kept off the board (`checkout=False`), and ready-made
+  steps for board trees, pinned downloads, Debian packages, colcon workspaces, Docker images and
+  long board commands (see [Writing a step](#writing-a-step)).
 
 ## A demo
 
@@ -30,7 +77,7 @@ The library is a prototype: its interface can still change between versions, so 
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.2.8"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.3.0"]
 # ///
 from sima_demo import Demo
 from sima_demo.steps.board import checkout, neat, pairing
@@ -63,15 +110,22 @@ the versions it names.
 
 | Option | Default | What it is |
 |---|---|---|
+| `parts` | none | Instead of `app`: what `up` starts, in start order (see [Parts](#parts)). A demo has `app` or `parts`. |
+| `page` | none | With `parts`: `Page(part, port, cert=None, path="/")`, the part that serves the demo's page. |
+| `roles` | `("board",)` | The demo's boards by role (see [Boards](#boards) and [Setups](#setups)). |
+| `checkout` | `True` | `False` keeps the checkout off the boards (see [Checkout modes](#checkout-modes)). |
+| `board_folders` | none | `ctx -> [path]`: folders on the board the demo owns, where its steps and the library may delete (see [Checkout modes](#checkout-modes)). |
+| `host_folders` | none | Folders in the checkout, relative to it, that the demo owns likewise. |
+| `selftest` | none | The demo's own checks, `fn(ctx, window) -> [Result]` (see [Selftest](#selftest)). |
 | `settings` | none | The demo's settings: a default, or a `Setting` with what it accepts (see [Settings](#settings)). |
 | `removed` | none | `{key: why}`: settings that no longer exist; giving one is an error with that text. |
 | `env` | none | `ctx -> {name: value}`: the variables the app gets beyond the ones `up` sets (see [The app's environment](#the-apps-environment)). |
-| `page_port` | `8090` | The port of the app's page on the board. `up` passes it as `DEMO_PORT` and waits on `http://<board>:<page_port>/api/health` (`https://` with `page_cert`). |
-| `page_cert` | none | The page's own certificate, a path in the checkout, outside `.demo` so that copy mode carries it (`tls/cert.pem`, git-ignored): the page is HTTPS, checked against exactly this certificate (see [An HTTPS page](#an-https-page)). |
-| `up_timeout_s` | `120` | How long `up` waits for the app's first results before it fails. An app that loads a model needs more (the template's tracker: 180). |
-| `stop_timeout_s` | `30` | How long `down` waits for the app to end after `TERM` before it kills it. |
+| `page_port` | `8090` | With `app`: the port of the app's page on the board. `up` passes it as `DEMO_PORT` and waits on `http://<board>:<page_port>/api/health` (`https://` with `page_cert`). |
+| `page_cert` | none | With `app`: the page's own certificate, a path in the checkout, outside `.demo` so that copy mode carries it (`tls/cert.pem`, git-ignored): the page is HTTPS, checked against exactly this certificate (see [An HTTPS page](#an-https-page)). |
+| `up_timeout_s` | `120` | With `app`: how long `up` waits for the app's first results before it stops the app and fails (exit 5). An app that loads a model needs more (the template's tracker: 180). A part has its own `timeout_s`. |
+| `stop_timeout_s` | `30` | With `app`: how long `down` waits for the app to end after `TERM` before it kills it. A part has its own `stop`. |
 | `python` | `~/pyneat/bin/python` | The board's Python the app runs with (absolute or `~/`), the one `neat()` checks. A function of the context for a path that depends on the board, evaluated per run: `python=lambda ctx: f"{ctx.board_data_dir}/genai-studio/venv/bin/python"`. Its result is checked like the string; steps read it as `ctx.python`. |
-| `status_parts` | the steps with a status | The parts `./demo.py status` shows beside the app. |
+| `status_parts` | the steps with a status | The steps with a line of their own in `./demo.py status`, beside the parts. |
 
 An exception in `env` or in a `python` function is one line naming it, not a traceback: `up`
 fails with `demo.py: the demo's env: KeyError: 'channel'`, and setup lists it as the problem of the
@@ -129,22 +183,28 @@ demo = Demo(
 )
 ```
 
-A part runs on the host (`HOST`) or on a role's board, and is a `PythonApp(module)` (a board app,
+`Part(name, where, run, ready=(), timeout_s=120, stop=Stop(), max_restarts=0)`: a part runs on
+the host (`HOST`) or on a role's board (`where`), and `run` is a `PythonApp(module)` (a board app,
 as `Demo(name, app)` has it), a `Command` (any long-running bash text, on the host or a board; its
 log lines carry the epoch second they were written at) or a `Container` (a Docker container on the
 host, named `<demo>-<part>` and labelled with the demo, the up and its configuration; its image
-must be on the host, which the demo's setup sees to). Every process of a part carries `up`'s mark
-and the part's name in its environment, which is how `down` and `status` find it; no pid file is
-trusted.
+must be on the host, which the demo's setup sees to, with a `docker_image` step for instance).
+`Command(shell, env=None)` and `Container(image, command, mounts=(), env=None, network="host",
+ipc=None, user=None)` take their texts, image, command and mounts as values or as functions of the
+context; a mount is `(host path, container path, read-only)` and `user="host"` runs the container
+as the host user's `uid:gid`. Every process of a part carries `up`'s mark and the part's name in
+its environment, which is how `down` and `status` find it; no pid file is trusted.
 
 A part is ready when all of its `ready` checks are: `PageHealth()` (the page's `/api/health`, only
-on the page's part), `Http(port, path, ok)` (a GET on the board's address, or `localhost` for a
-host part), `LogLines(nodes)` (each node's ready line after its last start in the part's log,
-staying so for `hold_s`; more than `deaths` process deaths in `window_s` is a crash loop, which
-fails `up` at once) and `ReadyCheck(fn)` (`fn(ctx)` is None, else what is missing). `up` waits up
-to the part's `timeout_s` and says every 15 s what it still waits for. A part stops with the
-signals of its `stop`, each followed by its wait, then `KILL`; a container with `docker stop -t`
-of the waits' sum, then it is removed.
+on the page's part), `Http(port, path="/", ok=(200,))` (a GET on the board's address, or
+`localhost` for a host part), `LogLines(nodes, hold_s=3, deaths=2, window_s=60, started=,
+died=)` (each `Node(name, process, ready)`'s ready line, a regex, after its last start in the
+part's log, staying so for `hold_s`; more than `deaths` process deaths in `window_s` is a crash
+loop, which fails `up` at once; `started` and `died` are the regexes of a start and a death,
+ROS 2 launch's by default) and `ReadyCheck(fn)` (`fn(ctx)` is None, else what is missing). `up`
+waits up to the part's `timeout_s` and says every 15 s what it still waits for. A part stops
+with the signals of its `stop` (`Stop(signals=(("TERM", 30),))`, each a signal and its wait),
+then `KILL`; a container with `docker stop -t` of the waits' sum, then it is removed.
 
 `up` keeps a running part whose fingerprint is unchanged: what it runs (its command, image and the
 image's id, mounts), its env, every setting and the copied checkout. A changed part is started
@@ -229,9 +289,10 @@ role's board and `ctx.for_role("stage1")` the context of another role. `--board 
 one role its board, and may be repeated; a plain `--board BOARD` is for a demo with one role.
 
 - Default: the setup's board for each role (see [Setups](#setups)); without a setup, for a demo
-  with one role, the board the SDK is paired with, from `~/.devkit-sync.rc` (`DEVKIT_SYNC_DEVKIT_IP`,
-  `DEVKIT_SYNC_DEVKIT_USER` (default `sima`), `DEVKIT_SYNC_DEVKIT_PORT` (default 22),
-  `CONTAINER_HOST_IP`). The file is read, never executed, and wins over the environment.
+  with one role, the board the SDK is paired with, from `~/.devkit-sync.rc`
+  (`DEVKIT_SYNC_DEVKIT_IP`, `DEVKIT_SYNC_DEVKIT_USER` (default `sima`), `DEVKIT_SYNC_DEVKIT_PORT`
+  (default 22), `CONTAINER_HOST_IP`). The file is read, never executed, and wins over the
+  environment.
 - `--board sima@192.0.2.10:2222`, `--board 192.0.2.10` or `--board my-ssh-host`. A user or port
   left out is the one your ssh config sets for that host (`ssh -G`), else `sima` and 22; ssh
   gets the name as given, so the rest of its config applies too, and the page's address is the
@@ -350,8 +411,8 @@ Beyond those folder rules, a delete on the board refuses, and deletes nothing, w
   above it (but `/`) inside it, on the path's own filesystem (a bind mount of them inside it).
 
 `rm` then runs with `--one-file-system`, so it does not delete into another filesystem mounted
-below the path (it fails there instead). The board needs GNU `find` and `rm`, `sort`, `awk` and
-a readable `/proc/self/mountinfo`, as a DevKit has.
+below the path (it fails there instead). What these checks need on the board is listed under
+[Requirements](#requirements).
 
 A delete on the host refuses, and deletes nothing, when the path or a folder above it within its
 root is a symlink, the root resolves to the home or above it, the tree at the path holds a folder
@@ -471,22 +532,35 @@ A step with a line of its own in `./demo.py status` needs a class: one with a `n
 (with `fixable`, `check` and `fix`) or in `status_parts`. The function steps of `demo.step` have
 no status.
 
-The `ctx` gives the board (`ctx.board`, `ctx.remote.run("...")`), the checkout and where the demo
-lives on the board (`ctx.mode`, `ctx.board_dir`, `ctx.state_dir`), the settings (`ctx.settings`),
-the host's address as the board reaches it (`ctx.host_address`, see
-[The app's environment](#the-apps-environment)), where big data goes on the board
-(`ctx.board_data_dir`, see [The board's data folder](#the-boards-data-folder)), the page's address
-(`ctx.page_url`), `ctx.run_logged(argv)` for host tools (output goes to `setup.log`), the
-guarded deletes `ctx.delete_host(path)` and `ctx.delete_board(path)`, and
-`ctx.give_to_board(path, ...)` for files the app reads from the checkout (see
-[Running as root in the SDK container](#running-as-root-in-the-sdk-container)), and
-`ctx.fetch_to_board(files, folder="downloads")` for files pinned by their sha256
-(`steps.downloads.Pinned(url, sha256, size=None, name=None)`, or `read_pins(path)` for lines
-`url sha256 [size]`): it returns their paths on the board, in `folder` (relative to the demo's board
-folder, or in one of its `board_folders`), each verified, with a sidecar `<name>.sha256` (its sum and
-size). A board with internet downloads what is missing itself (with curl); for a board marked
-`offline` the host downloads it into `.demo/board-downloads` (kept for the next board) and copies
-it over, which needs GNU tar on the host (Linux hosts only, as the library's deletes already do).
+The `ctx` a step gets has:
+
+| Name | What it is |
+|---|---|
+| `ctx.board`, `ctx.remote.run("...")` | The context's board and a command on it over ssh. |
+| `ctx.role`, `ctx.boards`, `ctx.for_role(role)` | The context's role, every role's board, another role's context (same host, settings and setup). |
+| `ctx.setup` | The run's setup (`name`, `label`, `options`, `host_address`), None without one (see [Setups](#setups)). |
+| `ctx.checkout`, `ctx.mode`, `ctx.board_dir`, `ctx.state_dir`, `ctx.layout` | The checkout on the host, and how and where the demo lives on the board (see [Checkout modes](#checkout-modes)). |
+| `ctx.settings`, `ctx.local.tables` | The run's settings, and the demo's own tables of `demo.local.toml` (see [Settings](#settings)). |
+| `ctx.python` | The board's Python the app runs with. |
+| `ctx.host_address` | The host's address as the board reaches it (see [The app's environment](#the-apps-environment)). |
+| `ctx.board_data_dir` | Where big data goes on the board (see [The board's data folder](#the-boards-data-folder)). |
+| `ctx.page_url` | The page's address. |
+| `ctx.say(text)`, `ctx.log_setup(text)`, `ctx.log_path(part)` | A line for the user, a line in `setup.log`, the host's log of a part (or `setup`). |
+| `ctx.run_logged(argv)` | A host tool, its output in `setup.log`; StepFailed when it fails. |
+| `ctx.delete_host(path)`, `ctx.delete_board(path)`, `ctx.host_roots`, `ctx.board_roots` | The guarded deletes, strictly inside the demo's folders (see [Checkout modes](#checkout-modes)). |
+| `ctx.give_to_board(path, ...)` | Files of the checkout the app reads, given to the board's user (see [Running as root in the SDK container](#running-as-root-in-the-sdk-container)). |
+| `ctx.fetch_to_board(files, folder="downloads")` | Pinned files on the board, verified; their board paths (below). |
+| `ctx.run_long(name, script, progress=None, poll_s=10, unreachable_s=600)` | A board command of hours that survives a dropped connection (below). |
+
+`ctx.fetch_to_board(files, folder="downloads")` takes files pinned by their sha256
+(`steps.downloads.Pinned(url, sha256, size=None, name=None)`, `https://` only, or
+`steps.downloads.read_pins(path)` for a file of lines `url sha256 [size]`) and returns each file's
+name with its path on the board, in `folder` (relative to the demo's board folder, or in one of
+its `board_folders`), each verified, with a sidecar `<name>.sha256` (its sum and size). A board
+with internet downloads what is missing itself (with curl); for a board marked `offline` the host
+downloads it into `.demo/board-downloads` (kept for the next board) and copies it over, which
+needs GNU tar on the host.
+
 `ctx.run_long(name, script, progress=None, poll_s=10, unreachable_s=600)` runs a bash text on the
 board that takes hours (a build) so that it survives a dropped ssh connection and Ctrl-C: it runs
 detached, its output in `<state_dir>/logs/<name>.log` (copied to `setup.log` as it arrives), and
@@ -505,7 +579,8 @@ Ready-made steps, in `sima_demo.steps`:
 |---|---|
 | `board.pairing()` | The board answers over ssh. |
 | `board.checkout()` | The board can run the checkout (nfs), or its folder for a copy (or, with `checkout=False`, the demo's board folder) exists. |
-| `board.neat(version)` | The board's `pyneat` has this version. |
+| `board.neat(version, python=None)` | The board's `pyneat` has this version, in `python` (default: the demo's, `ctx.python`). `baseline(neat=[version])` with the message the published demos know. |
+| `board.baseline(release=, python=, neat=, neat_python=, debs=, present_debs=(), min_free_mb=, free_path="/", clock_floor=, role=None)` | What the board has, read in one ssh call, every mismatch in one problem; each argument left out is not checked. `release`: the firmware release (`DISTRO_VERSION` in `/etc/buildinfo`); `python`: `major.minor` of the demo's Python (`neat_python`, else `ctx.python`); `neat`: the accepted `pyneat` versions, a list; `debs`: `{package: exact version}`; `present_debs`: packages in any version; `min_free_mb`: free megabytes on `free_path`; `clock_floor`: the board's date (`YYYY-MM-DD`) not before it. Reports only: it never flashes or installs. Its problem points to the README section `Board`. |
 | `insight.insight(channel)` | Insight answers and has the channel. |
 | `insight.source(slot, codecs=None)` | Insight's source `src<slot>` has a stream, and with `codecs` (names as Insight gives them, `("h264", "h265")`) one in one of them. |
 | `models.model_browser(id, variant, file)` | A model package from the Model Browser (`sima-cli models download`). |
@@ -517,6 +592,30 @@ Ready-made steps, in `sima_demo.steps`:
 | `trees.board_tree(name, sources, board_path, readme=, role=None, skip=("__pycache__",))` | A folder of the checkout (or `{subfolder: checkout or host folder}`) is on the board at `board_path` as it is now: stamped by a hash of paths, modes and contents, copied again as a tar stream when that changed, and swapped in. A relative `board_path` lies in the demo's board folder's `trees/`, an absolute one in one of the demo's `board_folders`. Needs the demo's folder on the board: not with a checkout the board sees over nfs (use `checkout=False` or a copy); that folder (made by `board.checkout()`) or the declared one must exist. Two board trees (or a board tree and a `debs_unpacked` folder) whose folders meet are refused. |
 | `debs.debs_installed(name, debs, packages=, hold=(), readme=, role=None)` | Pinned `.deb` files (a list of `downloads.Pinned`, or a function of the context giving one) are installed with apt: each package of `packages` in exactly its version (held or not), each one of `hold` held (`apt-mark showhold`). The fix fetches the files (`ctx.fetch_to_board`) and runs `sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --allow-change-held-packages -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold <files>` and `sudo -n apt-mark hold <hold>` as a long board command named after the step (`ctx.run_long`; no part may have that name). apt takes what the files depend on from the board's package sources, and `--allow-change-held-packages` lets it change any held package, not only the step's own. When the board user has no sudo without a password, it fails with the commands to run on the board by hand. |
 | `debs.debs_unpacked(name, debs, into, readme=, role=None, in_up="check")` | Pinned `.deb` files are unpacked into the board folder `into` without sudo (a sysroot), in their order, by a long board command named after the step that makes `<into>.new` afresh, fills it, swaps it in and writes the stamp last (so a run the next setup collects is finished whole): `dpkg-deb --fsys-tarfile` into the tarfile of the board's `python3`, which must have `os.path.ALLOW_MISSING` (3.12.11, 3.13.4 or later), absolute symlinks made relative to the same path in the folder, setuid and setgid bits and device files left out, the absolute variables of pkg-config files (`prefix=/usr`, `libdir = /usr/lib/...`) rewritten to `into`. Stamped by one hash of the files' sorted sha256s and of the unpacking script. `into` is a board path as `board_tree` takes it. A package that would write out of the folder (through a symlink, a hard link, its names or a path too long to resolve), or at a path that is a symlink already, is refused. `up` only checks it unless `in_up="fix"`. |
+| `ros.colcon_build(name, src, ws, sources=("/usr/local/ros2/setup.bash",), underlays=(), depends_on=(), packages_up_to=(), workers=None, extra_stamp=None, readme=, role=None, in_up="check")` | The ROS 2 packages in the board folder `src` (usually a `board_tree`'s) are built with `colcon build` into the workspace `ws` on the board, in place (colcon keeps what it built before). Stamped by one hash of the stamps of the steps in `depends_on` (the source tree's `board_tree`, the steps that build the `underlays`: board folder steps of the same board listed before it), of `extra_stamp(ctx)` (a value of the host's, such as a library version the build depends on) and of the build command. The fix is a long board command named after the step that sources `sources` and each underlay's `install/local_setup.bash`, runs colcon (`--packages-up-to`, `--parallel-workers` when given) and writes the stamp only when colcon succeeded and the stamps it depends on did not change meanwhile; setup prints colcon's `Starting`, `Finished`, `Failed` and `Aborted` lines. `src`, `ws` and the underlays are board paths as `board_tree` takes them; the workspace may not meet another board folder step's folder. `up` only checks it unless `in_up="fix"`. |
+| `docker.docker_image(name, tag, dockerfile=, context=".", inputs=, build_args=None, skip=("node_modules", "dist", ".angular", "__pycache__"), readme=, optional=False, in_up="check")` | The Docker image `tag` is on the host, built from `dockerfile` with the build context `context` (paths in the checkout, which they may not leave), and built again when the hash of its inputs differs from the image's label `sima-demo.inputs`: the Dockerfile, `inputs` (files and folders; `skip` names are left out of folders) and `build_args`. `tag` and `build_args` may be functions of the context. The context's contents count only through `inputs`, so they must cover everything the Dockerfile copies. A step of the host; without Docker it fails with exit 6. Build arguments show in `ps` and in setup.log: settings, never secrets. `up` only checks it unless `in_up="fix"`. |
+
+### Stamped outputs
+
+A step of your own whose output depends on inputs builds it with the helpers of
+`sima_demo.steps.stamp`, as `cmake_cross`, `page`, `board_tree`, `debs_unpacked` and
+`colcon_build` do: the output records the hash of what it was built from in a stamp file, is up
+to date when that equals the hash of the inputs now, and a fix builds the new output beside the
+old one and swaps it in, so an interrupted build leaves the old output usable.
+
+| Name | What it is |
+|---|---|
+| `inputs_hash({name: value})` | One sha256 over named inputs: a `str` as text, a `Path` as a file, a tree or a symlink's target, a list of `Path` as a file set. |
+| `tree_hash(root, skip=("__pycache__",))` | A tree's hash: its paths, modes, contents and symlinks by target, without the `skip` names. |
+| `hash_files(folder, paths)`, `sha256_of(path)` | A set of files' hash (paths relative to `folder`, missing files left out), one file's sha256. |
+| `HostStamp(path)` | A stamp file on the host: `read()` (None when there is none), `write(value)` (atomic). |
+| `BoardStamp(ctx, path)` | A stamp file on the board, strictly inside one of `ctx.board_roots`: `read()`, `write(value)`, and `write_command(value)` and `remove_command()` for a board script that writes it itself. |
+| `swap_in(ctx, built, out)` | Puts `built`, made beside `out` on the host, in place of `out` by way of `<out>.old`, which is deleted after (only inside `ctx.host_roots`). |
+| `board_swap_command(ctx, new, out)` | The board command that does the same on the board, inside one of `ctx.board_roots`. |
+
+For a Docker image of your own, `sima_demo.host_parts.image_label(ctx, image, label)` is the value
+of an image's label on the host (`""` when it has no such label, None when the host does not have
+the image), as `docker_image` reads its stamp.
 
 ### Insight's source and its codec
 
@@ -582,9 +681,9 @@ A demo without C++ leaves the step out and needs neither CMake nor the cross com
 ## Settings
 
 A demo declares settings with their defaults (`Demo(..., settings={"channel": "0"})`); their
-keys are lower case letters, digits and `_`. Override one with `--set channel=3` (on `setup` and
-`up`) or the environment variable `SIMA_DEMO_CHANNEL=3`, and read them in steps as
-`ctx.settings["channel"]`. `up` records the settings it started the app with; `down`, `status`
+keys are lower case letters, digits and `_`. Override one with `--set channel=3` (on `setup`,
+`up` and `selftest`) or the environment variable `SIMA_DEMO_CHANNEL=3`, and read them in steps as
+`ctx.settings["channel"]`. `up` records the settings it started the parts with; `down`, `status`
 and `logs` use those.
 
 A setting may say what it accepts, with `sima_demo.Setting`: `Setting("fast", choices=("fast",
@@ -624,10 +723,13 @@ the demo is up) and the values given in that run, else the defaults and those va
 The app does not get the settings by themselves: the demo's `env` passes the ones it needs
 (`Demo(env=lambda ctx: {"DEMO_CHANNEL": ctx.settings["channel"]})`).
 
-**Settings are recorded in `.demo/up.json` in plain text, and the `env` values travel to the board
-on ssh's command line (its process list shows them), so secrets go through neither.** `GH_TOKEN`
-(for a private release) comes from the environment only, is passed to tools on stdin or in their
-environment, never on a command line, and is never logged.
+**Secrets go through none of these.** Settings are recorded in `.demo/up.json` in plain text.
+The values of `env` (the demo's, a `Command`'s, a `Container`'s) are on the start's command line,
+which the board's or the host's process list shows; a container's travel in the docker client's
+environment rather than its arguments, but end up in the container's configuration, which
+`docker inspect` shows. A `docker_image` step's build arguments show in `ps` and in setup.log.
+`GH_TOKEN` (for a private release) comes from the environment only, is passed to tools on stdin or
+in their environment, never on a command line, and is never logged.
 
 ## An HTTPS page
 
@@ -724,8 +826,10 @@ The board's Python environment is never modified: the base needs nothing install
 
 `sima_demo.testing` lets a demo test its own steps without a board: a `FakeBoard` that records
 every ssh command and answers from rules (`fake.on("text", stdout="...")`, `unreachable=True`),
-`stub_executables` for host tools on a PATH of their own, and `make_context` for a `Context` in a
-temporary checkout.
+`stub_executables` for host tools on a PATH of their own, a `FakeDocker` that plays the host's
+`docker` (containers, images and their labels, builds; `missing=True` for a host without it), and
+`make_context` for a `Context` in a temporary checkout. No test talks to a real board or Docker
+daemon.
 
 ```python
 from sima_demo.testing import FakeBoard, make_context, stub_executables
@@ -743,7 +847,9 @@ def test_cats_fix(tmp_path):
     assert step.check(ctx) is None
 ```
 
-For a demo with `page_cert`, `make_context(..., fetch=...)` gets `fetch(url, cafile=<path>)`.
+For a demo with `page_cert`, `make_context(..., fetch=...)` gets `fetch(url, cafile=<path>)`;
+`make_context(..., docker=FakeDocker(...))` gives the host's docker, which the test reaches as
+`ctx.host.runner.docker` (its `calls`, `containers`, `images`, `image_labels`).
 `demo.run(["setup", "--check", "--board", "sima@192.0.2.10"], host=ctx.host)` runs a whole verb
 against the fake; its output is in `ctx.host.stdout`. Host time in such a context moves only when
 the code sleeps, so `up` and `down` reach their timeouts at once; deletes happen only inside the
