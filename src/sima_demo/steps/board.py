@@ -159,7 +159,8 @@ class _Baseline(ReportOnly):
         role: str | None,
     ):
         self.release = None if release is None else _wanted(release, "a firmware release")
-        self.python = None if python is None else _wanted(python, "a Python version")
+        # not `self.python`: on `neat()` that is the Python's path, as 0.2's step had it
+        self.python_version = None if python is None else _wanted(python, "a Python version")
         if isinstance(neat, str):
             raise ValueError("neat is a list of accepted versions, not a string")
         self.neat = None if neat is None else tuple(_wanted(v, "a Neat version") for v in neat)
@@ -189,9 +190,9 @@ class _Baseline(ReportOnly):
                 "echo \"release=$(sed -n 's/^DISTRO_VERSION[[:space:]]*=[[:space:]]*//p' "
                 f'{shlex.quote(self.buildinfo)} 2>/dev/null | head -n 1 | tr -d {STRIP_QUOTES})"'
             )
-        if self.python is not None or self.neat is not None:
+        if self.python_version is not None or self.neat is not None:
             python = shell_python(self.neat_python or ctx.python)
-        if self.python is not None:
+        if self.python_version is not None:
             parts.append(
                 f"{python} -c 'import sys; print(\"python=%d.%d\" % sys.version_info[:2])' "
                 "2>/dev/null"
@@ -216,8 +217,8 @@ class _Baseline(ReportOnly):
         found = []
         if self.release is not None and facts.get("release") != self.release:
             found.append(f"firmware {facts.get('release') or 'unknown'}, wanted {self.release}")
-        if self.python is not None and facts.get("python") != self.python:
-            found.append(f"python {facts.get('python') or 'unknown'}, wanted {self.python}")
+        if self.python_version is not None and facts.get("python") != self.python_version:
+            found.append(f"python {facts.get('python') or 'unknown'}, wanted {self.python_version}")
         if self.neat is not None and facts.get("neat") not in self.neat:
             found.append(
                 f"pyneat {facts.get('neat') or 'not installed'}, "
@@ -314,6 +315,7 @@ class _Neat(_Baseline):
             role=None,
         )
         self.version = version
+        self.python = self.neat_python  # 0.2's attributes: the version and the Python's path
 
     def check(self, ctx: Context) -> Problem | None:
         found = self._facts(ctx).get("neat") or "none"

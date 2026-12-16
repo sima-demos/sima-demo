@@ -1326,6 +1326,9 @@ def test_neat_shorthand_keeps_its_name_and_message(rig: Rig):
     assert (step.name, step.readme, step.fixable) == ("neat", "Neat", False)
     assert isinstance(step, type(baseline()))
     assert (step.neat, step.neat_python) == (("0.6.2",), "~/other/bin/python")
+    # what 0.2's step had, and a published demo's test reads: the version and the Python's path
+    assert (step.version, step.python) == ("0.6.2", "~/other/bin/python")
+    assert neat("0.6.2").python is None
     rig.fake.on("import pyneat", stdout="neat=0.5.0\n")
     assert step.check(rig.ctx()).message == (
         "the board's pyneat (~/other/bin/python) is 0.5.0, the demo is made for 0.6.2"
