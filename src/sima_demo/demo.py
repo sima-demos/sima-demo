@@ -754,8 +754,12 @@ class _Session:
         return error(f"setup is not complete: {what_to_do}")
 
     def _check(self, ctx: Context, step: Step) -> Problem | None:
+        """`step`'s check; a board that does not answer is noted (setup and up end with 4), also
+        when the check only found it so (`ctx.remote.answers()`, as the pairing step asks)."""
         try:
-            return step.check(ctx)
+            problem = step.check(ctx)
+            self.board_silent = self.board_silent or ctx.remote.gave_up
+            return problem
         except BoardUnreachable as error:
             self.board_silent = True
             if str(error) == NOT_CHECKED:

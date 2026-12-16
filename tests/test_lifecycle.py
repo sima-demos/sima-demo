@@ -471,7 +471,7 @@ def test_setup_reports_what_it_cannot_fix(world: World):
     parts.insight.up = False
     parts.download_fails = True
     result = world.run(demo, "setup")
-    assert result.code == 1
+    assert result.code == 4  # the board does not answer: pairing found it, no other step asks
     assert result.lines == [
         f"  missing   pairing: the board does not answer at {TARGET} "
         "[README.md, Requirements: Pairing]",
@@ -481,6 +481,21 @@ def test_setup_reports_what_it_cannot_fix(world: World):
         "(./demo.py logs setup) [README.md, Requirements: Model]",
     ]
     assert "setup is not complete" in result.err
+
+
+@pytest.mark.parametrize("verb", [("setup",), ("setup", "--check"), ("up",)])
+def test_a_silent_board_that_only_pairing_asks_exits_4(world: World, verb: tuple[str, ...]):
+    """Only the pairing step asks the board (the demo's other steps are on the host): the
+    session notices the board that gave up, so setup, setup --check and up exit 4, not 1."""
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.fake.unreachable = True
+    result = world.run(demo, *verb)
+    assert result.code == 4, result.out + result.err
+    assert f"  missing   pairing: the board does not answer at {TARGET} " in result.out
+    if verb != ("setup", "--check"):
+        assert "demo.py: setup is not complete: fix what is listed above" in result.err
+    assert world.started() == []
 
 
 class Cable(ReportOnly):

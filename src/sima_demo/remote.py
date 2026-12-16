@@ -185,6 +185,11 @@ class Remote:
         result = self._runner([*self.ssh_argv, cmd], input=input)
         return self.checked(result, f"`{_short(cmd)}` on {self.board.ssh_target}", check=check)
 
+    @property
+    def gave_up(self) -> bool:
+        """Whether `answers` found the board not answering, so this Remote asks it no more."""
+        return self._gave_up
+
     def answers(self) -> bool:
         """Whether the board runs a command. A board that does not answer at all is not asked
         again by this Remote: every later `run` raises BoardUnreachable at once, instead of each
