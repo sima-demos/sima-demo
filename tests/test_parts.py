@@ -39,7 +39,7 @@ from sima_demo.parts import (
     stop_part,
 )
 from sima_demo.remote import BoardUnreachable, Completed, Remote
-from sima_demo.safety import board_folder_command
+from sima_demo.safety import ON_THIS_HOST, board_folder_command
 from sima_demo.state import StateError
 from sima_demo.steps import StepFailed
 from sima_demo.testing import BOARD_ADDRESS, Clock, FakeBoard, make_context
@@ -399,26 +399,39 @@ def test_board_part_start_makes_logs_below_the_layout_root(tmp_path, mode: str):
     assert "mkdir -p" not in text
 
 
-def host_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
-    """A tmp home (the host user's, for the root checks) and a checkout in it."""
-    home = Path(os.path.realpath(tmp_path)) / "home"
-    checkout = home / "checkout"
-    checkout.mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(home))
-    return home, checkout
-
-
-def test_host_part_start_makes_logs_below_the_checkout(tmp_path, monkeypatch):
-    home, checkout = host_checkout(tmp_path, monkeypatch)
+def host_context(tmp_path: Path, *, home: str | None = None):
+    """A context of a demo with one host Command part (`echo started`), its checkout in
+    tmp_path with its `.demo` (as up makes it), and the host's home `home` (by default
+    make_context's, the checkout)."""
+    checkout = Path(os.path.realpath(tmp_path)) / "checkout"
+    (checkout / ".demo").mkdir(parents=True)
     demo = Demo("cats", parts=[Part("bag", HOST, Command("echo started"))], steps=[])
-    ctx = make_context(demo, checkout)
+    environ = None if home is None else {"PATH": "/usr/bin:/bin", "HOME": home}
+    return make_context(demo, checkout, environ=environ), demo.parts[0], checkout
+
+
+ON_THIS_HOST_SYMLINK = (
+    "on this host is a symlink or inside one: not writing into it; make it a real folder on "
+    "this host"
+)
+
+
+def test_host_part_start_makes_logs_below_the_checkouts_demo_folder(tmp_path):
+    ctx, part, checkout = host_context(tmp_path)
     logs = checkout / ".demo" / "host" / "logs"
     instance = local_instance()
 
-    text = start_command(ctx, demo.parts[0], instance, {}, started=STARTED)
+    text = start_command(ctx, part, instance, {}, started=STARTED)
 
-    made = board_folder_command(str(logs), str(checkout), home=str(home))
+    made = board_folder_command(
+        str(logs),
+        f"{checkout}/.demo",
+        home=str(checkout),
+        missing="run ./demo.py up again (it makes it)",
+        place=ON_THIS_HOST,
+    )
     assert text.startswith(f"{made} || exit 1; ")
+    assert "board" not in text  # its refusals name this host
     run_detached(text, tmp_path)
     [line] = wait_for(logs / "bag.log", 1)
     wait_gone(instance, "bag")
@@ -426,24 +439,68 @@ def test_host_part_start_makes_logs_below_the_checkout(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("linked", [".demo", ".demo/host"])
-def test_host_part_start_makes_nothing_through_a_symlinked_state_folder(
-    tmp_path, monkeypatch, linked: str
-):
-    """The start is refused before it starts anything: no process, nothing made outside."""
-    _, checkout = host_checkout(tmp_path, monkeypatch)
+def test_host_part_start_makes_nothing_through_a_symlinked_state_folder(tmp_path, linked: str):
+    """The start is refused before it starts anything: no process, nothing made outside, and
+    the message names this host."""
+    ctx, part, checkout = host_context(tmp_path)
     outside = Path(os.path.realpath(tmp_path)) / "outside"
     outside.mkdir()
-    (checkout / linked).parent.mkdir(parents=True, exist_ok=True)
+    if linked == ".demo":
+        (checkout / ".demo").rmdir()  # the test's own empty folder
     (checkout / linked).symlink_to(outside)
-    demo = Demo("cats", parts=[Part("bag", HOST, Command("echo started"))], steps=[])
-    ctx = make_context(demo, checkout)
 
-    text = start_command(ctx, demo.parts[0], local_instance(), {}, started=STARTED)
+    text = start_command(ctx, part, local_instance(), {}, started=STARTED)
     done = subprocess.run(["sh", "-c", text], capture_output=True, text=True, check=False)
 
     assert done.returncode == 1
-    assert f"sima-demo: {checkout}/{linked} on the board is a symlink or inside one" in done.stderr
+    assert done.stderr.splitlines()[-1] == f"sima-demo: {checkout}/{linked} {ON_THIS_HOST_SYMLINK}"
     assert os.listdir(outside) == []
+
+
+@pytest.mark.parametrize("at", ["host", "host/logs"])
+def test_host_part_start_refuses_a_file_in_the_way_on_this_host(tmp_path, at: str):
+    ctx, part, checkout = host_context(tmp_path)
+    (checkout / ".demo" / at).parent.mkdir(parents=True, exist_ok=True)
+    (checkout / ".demo" / at).write_text("a file\n")
+
+    text = start_command(ctx, part, local_instance(), {}, started=STARTED)
+    done = subprocess.run(["sh", "-c", text], capture_output=True, text=True, check=False)
+
+    assert done.returncode == 1
+    assert done.stderr.splitlines()[-1] == (
+        f"sima-demo: {checkout}/.demo/{at} on this host is not a folder: remove it: the "
+        "checkout's .demo holds sima-demo's files only"
+    )
+    assert (checkout / ".demo" / at).read_text() == "a file\n"
+
+
+def test_host_part_start_without_the_demo_folder_says_to_run_up_again(tmp_path):
+    ctx, part, checkout = host_context(tmp_path)
+    (checkout / ".demo").rmdir()
+
+    text = start_command(ctx, part, local_instance(), {}, started=STARTED)
+    done = subprocess.run(["sh", "-c", text], capture_output=True, text=True, check=False)
+
+    assert done.returncode == 1
+    assert done.stderr.splitlines()[-1] == (
+        f"sima-demo: {checkout}/.demo does not exist on this host: run ./demo.py up again (it "
+        "makes it)"
+    )
+    assert not (checkout / ".demo").exists()
+
+
+def test_a_host_part_whose_logs_root_is_the_home_folder_is_a_step_failure(tmp_path):
+    """The root checks refuse the checkout's .demo as the home folder: a start failure that
+    says what to do, before any text is made."""
+    checkout = Path(os.path.realpath(tmp_path)) / "checkout"
+    ctx, part, _ = host_context(tmp_path, home=f"{checkout}/.demo")
+    with pytest.raises(StepFailed) as failed:
+        start_command(ctx, part, INSTANCE, {}, started=STARTED)
+    assert str(failed.value) == (
+        f"cannot make the log folder {checkout}/.demo/host/logs of the part bag: its root "
+        f"{checkout}/.demo is too close to / or is the home folder {checkout}/.demo or a folder "
+        "above it: move the checkout into a folder of its own"
+    )
 
 
 def test_a_shell_function_that_gives_no_text_is_a_step_failure_naming_the_part(tmp_path):

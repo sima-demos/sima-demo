@@ -275,7 +275,7 @@ def test_present_and_verified_files_are_not_fetched(tmp_path: Path):
     # the folder is made below the demo's folder, which must exist; then each file counts when
     # it and its sidecar are files (no symlinks) and the sidecar holds the pinned sum
     assert f"{ROOT} does not exist on the board: run ./demo.py setup" in probe
-    assert folder_made(FOLDER, "choose another board folder") in probe
+    assert folder_made(FOLDER) in probe
     for file in (A, B):
         path, sidecar = f"{FOLDER}/{file.name}", f"{FOLDER}/{file.name}.sha256"
         assert (

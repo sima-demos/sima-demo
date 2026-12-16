@@ -516,7 +516,10 @@ def test_a_board_folder_that_is_not_a_real_folder_is_reported(rig: Rig):
     )
     result = rig.run(demo, "setup")
     assert result.code == 1
-    assert "  missing   checkout: checkout could not be made ready: `{ [ -e /home ] " in result.out
+    assert (
+        f"  missing   checkout: checkout could not be made ready: `: make "
+        f"{BOARD_FOLDER}" in result.out  # the error quotes the command's start: it names it
+    )
     assert "sima-demo: the board folder is a symlink or inside one" in result.out
 
 

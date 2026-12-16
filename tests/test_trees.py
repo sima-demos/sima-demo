@@ -206,7 +206,7 @@ def test_fix_streams_tar_and_swaps_with_guarded_deletes(tmp_path: Path):
     assert "mkdir -p" not in made and f"mkdir -- {ROOT} " not in made
     assert f"{ROOT} does not exist on the board: run ./demo.py setup" in made
     assert f"&& {{ [ ! -L {OUT} ] || {{ printf " in made
-    made_trees = folder_made(TREES, "choose another board folder")
+    made_trees = folder_made(TREES)
     assert f"&& {made_trees} && {{ {real(TREES)} || " in made
     assert made.endswith(f"; }}; }} && mkdir -- {NEW}")
     order = [real(ROOT), f"[ ! -L {OUT} ]", f"mkdir -- {TREES}", real(TREES), f"mkdir -- {NEW}"]

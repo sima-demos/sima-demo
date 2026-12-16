@@ -1100,7 +1100,9 @@ class _Session:
         name = placed.name
         try:
             placed.start(plan.envs[name], plan.fingerprints[name], started=started)
-        except (BoardUnreachable, CommandFailed, StepFailed) as error:
+        except (BoardUnreachable, CommandFailed, StepFailed, UnsafeDelete, ValueError) as error:
+            # UnsafeDelete, ValueError: a start command that could not be made; up still stops
+            # what it started before
             raise _failure(error)(
                 f"could not start {called(name)} on {placed.where} ({error})"
             ) from error

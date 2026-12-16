@@ -20,6 +20,7 @@ from typing import Literal, Protocol
 
 from sima_demo.boards import Board, BoardError, check_board
 from sima_demo.safety import (
+    Place,
     UnsafeDelete,
     board_delete_command,
     check_delete_root,
@@ -286,24 +287,36 @@ def shell_python(python: str) -> str:
     return shlex.quote(python)
 
 
+# What a file in the way of the demo's board folder (or a folder above it) asks.
+_BOARD_FOLDER_PLACE = Place(
+    "on the board", "remove it, or choose another folder for this board in the boards file"
+)
+
+
 def _make_folder(root: str) -> str:
     """A board command that makes the board folder `root` (an absolute path) and the folders
     above it that are missing, and fails when it is not a real folder (a symlink, or inside
     one). Each missing folder is made only in a parent that resolves to exactly itself, so
-    nothing is made through a symlink; a file in the way is refused, saying so. The folders
-    that are there are checked at once, by the last test of `root` itself."""
+    nothing is made through a symlink; a file in the way is refused, saying so. A parent the
+    board user cannot search is left to `mkdir`, which says so (and makes nothing in it). The
+    folders that are there are checked at once, by the last test of `root` itself. The command
+    starts with a no-op naming `root`, so the start of it that an error quotes names the
+    folder."""
     symlinked = refusal(
         f"sima-demo: the board folder {root} is a symlink or inside one: set its real path as "
         "this board's folder in the boards file"
     )
-    made, parent = [], "/"
+    made, parent = [f": make {shlex.quote(root)}"], "/"
     for part in PurePosixPath(root).parts[1:]:
         path = posixpath.join(parent, part)
         q = shlex.quote(path)
-        in_real_parent = f"[ -e {q} ] || [ -L {q} ] || {real_folder_test(parent)}"
+        in_real_parent = (
+            f"[ -e {q} ] || [ -L {q} ] || {real_folder_test(parent)} || "
+            f"[ ! -x {shlex.quote(parent)} ]"
+        )
         made += [
             f"{{ {in_real_parent} || {{ {symlinked}; }}; }}",
-            folder_made(path, "choose another folder for this board in the boards file"),
+            folder_made(path, _BOARD_FOLDER_PLACE),
         ]
         parent = path
     return f"{' && '.join(made)} && if {real_folder_test(root)}; then true; else {symlinked}; fi"

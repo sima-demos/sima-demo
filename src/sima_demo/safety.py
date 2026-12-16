@@ -25,6 +25,7 @@ import re
 import shlex
 import stat
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 MIN_ROOT_DEPTH = 2  # a root has at least this many folders below `/`: /home/x, never /home
@@ -278,44 +279,59 @@ def check_board_path(path: str, root: str, *, home: str) -> str:
     return _join(parts)
 
 
-def real_folder(folder: str) -> str:
-    """A board command: `folder` resolves to exactly itself, else a refusal that fails."""
+@dataclass(frozen=True)
+class Place:
+    """Where the shell text that makes and checks folders runs, as its refusals say it: `where`
+    ("on the board"), and `in_the_way`, what to do about a file where a folder belongs."""
+
+    where: str
+    in_the_way: str
+
+
+ON_THE_BOARD = Place("on the board", "remove it, or choose another board folder")
+# The checkout's `.demo` on the host, where a host part's state folder lies.
+ON_THIS_HOST = Place("on this host", "remove it: the checkout's .demo holds sima-demo's files only")
+
+
+def real_folder(folder: str, place: Place = ON_THE_BOARD) -> str:
+    """A command: `folder` resolves to exactly itself, else a refusal that fails."""
     refused = refusal(
-        f"sima-demo: {folder} on the board is a symlink or inside one: not writing into it; "
-        "make it a real folder on the board"
+        f"sima-demo: {folder} {place.where} is a symlink or inside one: not writing into it; "
+        f"make it a real folder {place.where}"
     )
     return f"{{ {real_folder_test(folder)} || {{ {refused}; }}; }}"
 
 
-def root_present(root: str, missing: str) -> list[str]:
-    """Board commands: `root` exists (else a refusal saying `missing`: what to do) and resolves
-    to exactly itself. Nothing is made at or above it."""
-    absent = refusal(f"sima-demo: {root} does not exist on the board: {missing}")
+def root_present(root: str, missing: str, place: Place = ON_THE_BOARD) -> list[str]:
+    """Commands: `root` exists (else a refusal saying `missing`: what to do) and resolves to
+    exactly itself. Nothing is made at or above it."""
+    absent = refusal(f"sima-demo: {root} does not exist {place.where}: {missing}")
     q = shlex.quote(root)
-    return [f"{{ [ -e {q} ] || [ -L {q} ] || {{ {absent}; }}; }}", real_folder(root)]
+    return [f"{{ [ -e {q} ] || [ -L {q} ] || {{ {absent}; }}; }}", real_folder(root, place)]
 
 
-def folder_made(path: str, instead: str) -> str:
-    """A board command that makes the folder `path` when it is missing (its parent must be
-    there). Anything else at `path` (a file, a symlink to no folder) ends in a refusal: remove
-    it, or `instead`. A folder another command made at the same moment is no failure; a `mkdir`
-    that fails for another reason (no permission, a full disk) runs once more to say why."""
+def folder_made(path: str, place: Place = ON_THE_BOARD) -> str:
+    """A command that makes the folder `path` when it is missing (its parent must be there).
+    Anything else at `path` (a file, a symlink to no folder) ends in a refusal saying
+    `place.in_the_way`. A folder another command made at the same moment is no failure; a
+    `mkdir` that fails for another reason (no permission, a full disk) runs once more to say
+    why."""
     q = shlex.quote(path)
-    in_the_way = refusal(f"sima-demo: {path} on the board is not a folder: remove it, or {instead}")
+    in_the_way = refusal(f"sima-demo: {path} {place.where} is not a folder: {place.in_the_way}")
     return (
         f"{{ [ -d {q} ] || mkdir -- {q} 2>/dev/null || [ -d {q} ] || "
         f"if [ -e {q} ] || [ -L {q} ]; then {in_the_way}; else mkdir -- {q}; fi; }}"
     )
 
 
-def folders_below(root: str, folder: str) -> list[str]:
-    """Board commands that make each folder below `root` down to `folder` (when `folder` lies
-    below it), each checked to resolve to exactly itself before anything is made in it
+def folders_below(root: str, folder: str, place: Place = ON_THE_BOARD) -> list[str]:
+    """Commands that make each folder below `root` down to `folder` (when `folder` lies below
+    it), each checked to resolve to exactly itself before anything is made in it
     (`folder_made`: a file in the way is refused, saying so)."""
     made, path = [], root
     for part in PurePosixPath(folder).relative_to(root).parts:
         path = f"{path}/{part}"
-        made += [folder_made(path, "choose another board folder"), real_folder(path)]
+        made += [folder_made(path, place), real_folder(path, place)]
     return made
 
 
@@ -334,22 +350,32 @@ def no_symlink(path: str) -> str:
     return f"{{ [ ! -L {shlex.quote(path)} ] || {{ {refused}; }}; }}"
 
 
-def _below_real_root(root: str, folder: str, missing: str = ROOT_MISSING) -> list[str]:
-    """Board commands: `root` exists (else a refusal saying `missing`: what to do) and resolves
-    to exactly itself, then each folder below it down to `folder` is made when missing, each
+def _below_real_root(
+    root: str, folder: str, missing: str = ROOT_MISSING, place: Place = ON_THE_BOARD
+) -> list[str]:
+    """Commands: `root` exists (else a refusal saying `missing`: what to do) and resolves to
+    exactly itself, then each folder below it down to `folder` is made when missing, each
     checked (`folders_below`)."""
-    return [*root_present(root, missing), *folders_below(root, folder)]
+    return [*root_present(root, missing, place), *folders_below(root, folder, place)]
 
 
-def board_folder_command(folder: str, root: str, *, home: str, missing: str = ROOT_MISSING) -> str:
+def board_folder_command(
+    folder: str,
+    root: str,
+    *,
+    home: str,
+    missing: str = ROOT_MISSING,
+    place: Place = ON_THE_BOARD,
+) -> str:
     """A POSIX shell command that makes the folder `folder` on the board, strictly inside `root`
     (the string checks of `check_board_path`, with `home` the board user's home; else
     UnsafeDelete, before any text is made). `root` must exist and resolve to exactly itself
     (else a refusal saying `missing`: what to do): nothing is made at or above it. Each folder
     below it down to `folder` is made when missing and checked to resolve to exactly itself
-    before anything is made in it (`folders_below`)."""
+    before anything is made in it (`folders_below`). Its refusals say where it runs: `place`
+    (on this host, for a host part's folder)."""
     folder, root = check_board_path(folder, root, home=home), check_delete_root(root, homes=[home])
-    return " && ".join(_below_real_root(root, folder, missing))
+    return " && ".join(_below_real_root(root, folder, missing, place))
 
 
 def board_write_file_command(

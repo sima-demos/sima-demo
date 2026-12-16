@@ -16,14 +16,20 @@ import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from sima_demo.boards import BoardError, describe
 from sima_demo.context import HOST_STATE, demo_code
 from sima_demo.names import PART_NAME
 from sima_demo.remote import Completed, shell_python
-from sima_demo.safety import board_folder_command, no_symlink
+from sima_demo.safety import (
+    ON_THE_BOARD,
+    ON_THIS_HOST,
+    ROOT_MISSING,
+    UnsafeDelete,
+    board_folder_command,
+    no_symlink,
+)
 from sima_demo.state import APP_PART, HOST, StateError, check_instance
 from sima_demo.steps import StepFailed
 from sima_demo.steps._files import checkout_file
@@ -564,16 +570,32 @@ def start_command(
 
 
 def _logs_folder_command(ctx: Context, part: Part) -> str:
-    """The shell text that makes the folder of `part`'s log (`board_folder_command`): below its
-    board's layout root (the root of board deletes), or below the checkout for a host part,
-    only through folders that resolve to exactly themselves. Raises UnsafeDelete when the
-    folder is not strictly inside that root, or the root is or holds the home folder of the
-    user it runs as."""
+    """The shell text that makes the folder of `part`'s log (`board_folder_command`), only
+    through folders that resolve to exactly themselves: below its board's layout root (the
+    root of board deletes), or for a host part below the checkout's `.demo` (the host's root of
+    deletes, which up made), its refusals then saying "on this host". A root the checks refuse
+    (too close to `/`, the home folder or above it) raises StepFailed saying what to do."""
     logs = f"{part_state_dir(ctx, part)}/logs"
     if part.where == HOST:
-        return board_folder_command(logs, str(ctx.checkout), home=str(Path.home()))
-    board = ctx.for_role(part.where)
-    return board_folder_command(logs, board.layout.root, home=board.remote.home())
+        root, home = str(ctx.checkout / HOST_STATE), ctx.host.home
+        instead = "move the checkout into a folder of its own"
+        missing, place = "run ./demo.py up again (it makes it)", ON_THIS_HOST
+    else:
+        board = ctx.for_role(part.where)
+        root, home = board.layout.root, board.remote.home()
+        instead = (
+            "move the checkout into a folder of its own"
+            if board.mode == "nfs"
+            else "choose another folder for this board in the boards file"
+        )
+        missing, place = ROOT_MISSING, ON_THE_BOARD
+    try:
+        return board_folder_command(logs, root, home=home, missing=missing, place=place)
+    except UnsafeDelete as error:
+        raise StepFailed(
+            f"cannot make the log folder {logs} of the part {part.name}: its root {root} is "
+            f"too close to / or is the home folder {home} or a folder above it: {instead}"
+        ) from error
 
 
 def detached_command(assignments: Sequence[str], text: str, log: str) -> str:

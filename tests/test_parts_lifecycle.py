@@ -23,8 +23,9 @@ from stack_world import (
     stack_demo,
 )
 
-from sima_demo import HOST, Command, Demo, LogLines, Page, Part, Stop
+from sima_demo import HOST, Command, Demo, LogLines, Page, Part, Stop, lifecycle
 from sima_demo.readiness import SECTION
+from sima_demo.safety import UnsafeDelete
 from sima_demo.state import load_up
 from sima_demo.testing import FakeContainer, make_context
 
@@ -183,6 +184,38 @@ def test_board_unreachable_after_the_container_started_rolls_back_exit_4(world: 
     down = world.run(demo, "down")
     assert down.code == 0 and down.lines == ["down"]
     assert world.processes == {} and not world.up_file.exists()
+
+
+def test_a_start_command_that_cannot_be_made_rolls_back_what_up_started(world: World):
+    """The stack's log folder cannot be made below its root (the checkout's .demo, here the
+    board user's home): up says what to do, stops the laptop it started and records
+    nothing."""
+    world.fake.home = str(world.checkout / ".demo")
+    result = world.run(stack_demo(), "up")
+    assert result.code == 5, result.out + result.err
+    assert (
+        f"could not start the part stack on {BOARD_IP} (cannot make the log folder "
+        f"{world.checkout}/.demo/app/logs of the part stack: its root {world.checkout}/.demo is "
+        "too close to /"
+    ) in result.err
+    assert "move the checkout into a folder of its own" in result.err
+    assert world.events == ["docker run", "docker stop"]
+    assert world.docker.containers == {} and not world.up_file.exists()
+
+
+@pytest.mark.parametrize("error", [UnsafeDelete("refusing x"), ValueError("no y")])
+def test_any_error_making_a_start_command_rolls_back(world: World, monkeypatch, error):
+    """Whatever making the start command raises of these, up stops what it started."""
+
+    def failing(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(lifecycle, "start_command", failing)
+    result = world.run(stack_demo(), "up")
+    assert result.code == 5, result.out + result.err
+    assert f"could not start the part stack on {BOARD_IP} ({error})" in result.err
+    assert world.events == ["docker run", "docker stop"]
+    assert world.docker.containers == {} and not world.up_file.exists()
 
 
 def test_board_silent_while_up_waits_for_the_stack_rolls_back_the_laptop_exit_4(world: World):

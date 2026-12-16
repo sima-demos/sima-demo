@@ -369,6 +369,25 @@ def test_make_folder_says_why_mkdir_failed(tmp_path: Path):
     assert "not a folder" not in done.stderr and not (home / "locked" / "a").exists()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may search any folder")
+def test_make_folder_in_a_parent_it_cannot_search_says_so(tmp_path: Path):
+    """No symlink is blamed: mkdir says why, and nothing is made."""
+    home = tmp_home(tmp_path)
+    (home / "closed").mkdir(mode=0o600)
+    try:
+        done = run_make_folder(home / "closed" / "demo")
+    finally:
+        (home / "closed").chmod(0o755)  # the test's own folder, so pytest can clean up
+    assert done.returncode != 0
+    assert "mkdir:" in done.stderr and "Permission denied" in done.stderr
+    assert "symlink" not in done.stderr and os.listdir(home / "closed") == []
+
+
+def test_make_folder_names_the_folder_first():
+    """An error quotes a command's start: it names the folder."""
+    assert _make_folder("/home/sima/my demo").startswith(": make '/home/sima/my demo' && ")
+
+
 # --- The copy -------------------------------------------------------------------------------------
 
 TRANSFERS = [RsyncTransfer, TarTransfer]
