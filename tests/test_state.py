@@ -1,8 +1,10 @@
 import json
 import os
+import socket
 import ssl
 import subprocess
 import threading
+import urllib.request
 from contextlib import contextmanager
 from dataclasses import fields, replace
 from functools import partial
@@ -11,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from sima_demo.boards import Board
+from sima_demo.boards import Board, url_host
 from sima_demo.context import Layout
 from sima_demo.setups import Setup
 from sima_demo.state import (
@@ -21,8 +23,11 @@ from sima_demo.state import (
     PartRecord,
     StateError,
     UpRecord,
+    _pinned_context,
+    _verified_name,
     checkout_lock,
     health,
+    http_status,
     load_up,
     save_own,
     save_up,
@@ -553,15 +558,51 @@ def make_cert(folder: Path, name: str) -> tuple[Path, Path]:
     return cert, key
 
 
+class _IPv6Server(HTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _scoped_loopback() -> str | None:
+    """`::1` with the loopback interface's index as its scope id (`::1%1`; glibc takes no
+    interface name on an address that is not link-local), None on a machine without `::1` or
+    an interface `lo`."""
+    try:
+        index = socket.if_nametoindex("lo")
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        return None
+    return f"::1%{index}"
+
+
+SCOPED_LOOPBACK = _scoped_loopback()
+needs_scoped_loopback = pytest.mark.skipif(
+    SCOPED_LOOPBACK is None, reason="no ::1 on an interface lo on this machine"
+)
+
+
+@pytest.fixture
+def no_proxy_env(monkeypatch):
+    """No proxy from the environment: no_proxy lists `::1` but cannot match `[::1%1]`, and
+    these tests are about the fetch, not a proxy. urlopen's opener, which read the proxies
+    when it was first made, is made again."""
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.setattr(urllib.request, "_opener", None)
+
+
 @contextmanager
-def serving_tls(cert: Path, key: Path, answer: tuple[int, str] = (200, "")):
-    """A local HTTPS page on 127.0.0.1 with this certificate, answering `answer`."""
-    server = HTTPServer(("127.0.0.1", 0), _Page)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(cert, key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+def serving(handler, answer: tuple[int, str] = (200, ""), *, host: str = "127.0.0.1", tls=None):
+    """A local page on `host` (an IPv4 or IPv6 address), answering `answer`; HTTPS with the
+    certificate and key `tls`."""
+    server = (_IPv6Server if ":" in host else HTTPServer)((host, 0), handler)
+    if tls is not None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*tls)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
     server.answer = answer
-    server.url = f"https://127.0.0.1:{server.server_port}"
+    server.url = f"{'http' if tls is None else 'https'}://{url_host(host)}:{server.server_port}"
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -570,6 +611,11 @@ def serving_tls(cert: Path, key: Path, answer: tuple[int, str] = (200, "")):
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def serving_tls(cert: Path, key: Path, answer: tuple[int, str] = (200, "")):
+    """A local HTTPS page on 127.0.0.1 with this certificate, answering `answer`."""
+    return serving(_Page, answer, tls=(cert, key))
 
 
 @pytest.fixture
@@ -656,6 +702,44 @@ def test_a_pinned_page_reached_by_another_name_than_its_certificates_is_refused(
     with serving_tls(cert, key) as page:
         with pytest.raises(PageCertificateError, match="192.0.2.10|127.0.0.1"):
             urlopen_fetch(f"{page.url}/api/health", cafile=str(cert))
+
+
+@needs_scoped_loopback
+def test_a_pinned_page_at_a_scoped_ipv6_address_is_checked_without_the_scope(
+    tmp_path: Path, no_proxy_env
+):
+    # The connection goes to ::1%1; the certificate, for ::1, is checked against ::1.
+    cert, key = make_cert(tmp_path / "page", "IP:::1")
+    answer = (200, reply(instance="i1", ready=True))
+    with serving(_Page, answer, host="::1", tls=(cert, key)) as page:
+        url = f"https://{url_host(SCOPED_LOOPBACK)}:{page.server_port}"
+        assert url.startswith("https://[::1%25")
+        assert health(url, "i1", partial(urlopen_fetch, cafile=str(cert))) == "ready"
+
+
+def test_the_name_a_pinned_certificate_is_checked_against_drops_the_scope(tmp_path: Path):
+    assert _verified_name("fe80::2%eth0") == "fe80::2"
+    assert [_verified_name(host) for host in ("::1", "devkit", "192.0.2.10")] == [
+        "::1",
+        "devkit",
+        "192.0.2.10",
+    ]
+    cert, _ = make_cert(tmp_path / "page", "IP:fe80::2")
+    context = _pinned_context("https://[fe80::2%25eth0]:8443", str(cert))
+    with socket.socket(socket.AF_INET6) as sock:
+        wrapped = context.wrap_socket(
+            sock, server_hostname="fe80::2%eth0", do_handshake_on_connect=False
+        )
+        assert wrapped.server_hostname == "fe80::2"
+
+
+@needs_scoped_loopback
+def test_a_url_host_url_with_a_scope_id_is_fetched(no_proxy_env):
+    with serving(_Page, (200, "answered"), host="::1") as page:
+        url = f"http://{url_host(SCOPED_LOOPBACK)}:{page.server_port}/"
+        assert url.startswith("http://[::1%25")
+        assert urlopen_fetch(url) == "answered"
+        assert http_status(url) == 200
 
 
 def test_a_pinned_page_without_its_certificate_file_says_so(tmp_path: Path):

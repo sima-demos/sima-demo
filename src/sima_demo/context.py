@@ -29,6 +29,7 @@ from sima_demo.boards import (
     check_address,
     container_host_ip,
     paired_board,
+    same_address,
     url_host,
 )
 from sima_demo.remote import (
@@ -417,20 +418,22 @@ class Context:
     @cached_property
     def host_address(self) -> str:
         """This host's address as the board reaches it, for what the app on the board asks the
-        host for (Insight's offer URL `https://<host_address>:9900/...`, an RTSP source
-        `rtsp://<host_address>:8554/src<n>`).
+        host for (Insight's offer URL `https://<url_host(host_address)>:9900/...`, an RTSP
+        source `rtsp://<url_host(host_address)>:8554/src<n>`). An IPv6 address comes without
+        brackets: `url_host` puts it in a URL.
 
         The setup's `host_address` when it sets one; else, on the board the SDK is paired with,
         the pairing's CONTAINER_HOST_IP; on any other, or without it, the address the board sees
         this host's ssh connection come from (the first field of its `$SSH_CLIENT`). Asked once
-        per context; a value commands or URLs could not carry as it is raises BoardError.
+        per context; a value that is no host name, IPv4 or IPv6 address (`check_address`)
+        raises BoardError.
         """
         if self.setup is not None and self.setup.host_address is not None:
             return self.setup.host_address
         paired = paired_board(self.host.pairing_file, self.host.environ)
         board = self.board
         if paired is not None and (
-            paired.host in (board.host, board.address)
+            any(same_address(paired.host, host) for host in (board.host, board.address))
             and (paired.user, paired.port) == (board.user, board.port)
         ):
             address = container_host_ip(self.host.pairing_file, self.host.environ)

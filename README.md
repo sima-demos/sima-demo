@@ -93,7 +93,9 @@ demo = Demo(
     # What the app gets beyond what up sets; settings are not passed by themselves.
     env=lambda ctx: {
         "DEMO_CHANNEL": ctx.settings["channel"],
-        "DEMO_OFFER_URL": f"https://{url_host(ctx.host_address)}:9900/api/channels/{{channel}}/offer",
+        "DEMO_OFFER_URL": (
+            f"https://{url_host(ctx.host_address)}:9900/api/channels/{{channel}}/offer"
+        ),
     },
 )
 
@@ -305,11 +307,13 @@ one role its board, and may be repeated; a plain `--board BOARD` is for a demo w
   left out is the one your ssh config sets for that host (`ssh -G`), else `sima` and 22; ssh
   gets the name as given, so the rest of its config applies too, and the page's address is the
   config's `HostName`.
-- An IPv6 address is written without brackets, with an interface's scope id where it needs one:
-  `--board sima@2001:db8::7` or `--board fe80::2%eth0`. Every `:` belongs to the address, so it
-  takes no `:port`: the port comes from the boards file's `port` or the ssh config. The same goes
-  for the boards file's `address` and `link_address`, the pairing's values and a setup's
-  `host_address`.
+- An IPv6 address, with an interface's scope id where it needs one: `--board sima@2001:db8::7`,
+  `--board fe80::2%eth0`, or in brackets with a port, `--board sima@[2001:db8::7]:2222`
+  (`[fe80::2%eth0]` without one). Without brackets every `:` belongs to the address, so the port
+  comes from the boards file's `port` or the ssh config. The boards file's `address` takes the
+  same forms; its `link_address`, the pairing's values and a setup's `host_address` are written
+  without brackets. One board written two ways (`2001:DB8::7`, `2001:db8:0::7`) is the same
+  board (`sima_demo.boards.same_address`; a scope id counts as written).
 - `--board NAME` for a board named in `~/.config/sima-demo/boards.toml`, which all demos share, or
   in a `boards.toml` committed in the demo's repo (same format); the user's entry wins on a
   name clash:
@@ -323,8 +327,7 @@ offline = true           # optional: the board has no internet; downloads are st
 link_address = "10.0.0.2"  # optional: the address other machines use for data traffic
 
 [boards.v6]
-address = "sima@2001:db8::7"  # an IPv6 address: without brackets, its port in `port`
-port = 2222
+address = "sima@[2001:db8::7]:2222"  # an IPv6 address; or "sima@2001:db8::7" and port = 2222
 ```
 
 Any other key in a board entry is refused, naming the file.
@@ -814,12 +817,18 @@ board sees this host's ssh connection come from (its `$SSH_CLIENT`).
 
 These addresses (`ctx.host_address`, `DEMO_HOST_ADDRESS`, `DEMO_BOARD_<ROLE>_ADDRESS`,
 `ctx.board.address`) may be IPv6 addresses, given as they are, without brackets (`2001:db8::7`,
-`fe80::1%eth0`). In a URL an IPv6 address goes in brackets: `sima_demo.boards.url_host(address)`
-gives `[2001:db8::7]` and `[fe80::1%25eth0]` (the scope id's `%` written `%25`), anything else as
-it is: `f"rtsp://{url_host(ctx.host_address)}:8554/src1"`. `rsync_host(address)` gives the form
-before rsync's or scp's `:path`, `[fe80::1%eth0]`, and `ctx.board.rsync_target` the board's
-`user@[fe80::1%eth0]`; `ctx.board.ssh_target`, for ssh, keeps the address bare. `ctx.page_url`
-and the library's own checks already put the board's address in brackets.
+`fe80::1%eth0`). A scope id names an interface of the machine that uses the address: the host's
+`fe80::2%enp1s0` for a board means nothing on another board, so a board whose
+`DEMO_BOARD_<ROLE>_ADDRESS` other boards use needs a `link_address` they can use as written (a
+global or unique-local address). In a URL an IPv6 address goes in brackets:
+`sima_demo.boards.url_host(address)` gives `[2001:db8::7]` and `[fe80::1%25eth0]` (the scope id's
+`%` written `%25`), anything else as it is: `f"rtsp://{url_host(ctx.host_address)}:8554/src1"`.
+`rsync_host(address)` gives the form before rsync's or scp's `:path`, `[fe80::1%eth0]`, and
+`ctx.board.rsync_target` the board's `user@[fe80::1%eth0]`; `ctx.board.ssh_target`, for ssh, keeps
+the address bare. `ctx.page_url` and the library's own checks already put the board's address in
+brackets; a page with its own certificate is checked against the address without its scope id.
+Browsers take no scope id in a URL, so a page you open in a browser needs a board address without
+one.
 
 ## The board side
 

@@ -28,6 +28,7 @@ from sima_demo.boards import (
     boards_files,
     describe,
     resolve_board,
+    same_address,
 )
 from sima_demo.cli import (
     EXIT_DOCKER,
@@ -212,9 +213,8 @@ def _with_setup(name: str | None) -> str:
 
 
 def same_board(one: Board, other: Board) -> bool:
-    return (one.user, one.host, one.port, one.folder) == (
+    return same_address(one.host, other.host) and (one.user, one.port, one.folder) == (
         other.user,
-        other.host,
         other.port,
         other.folder,
     )

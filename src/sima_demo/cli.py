@@ -50,11 +50,12 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
   --setup SETUP    One of the setups in the demo's setups.toml: which board each of its roles
                    runs on (default: setup in demo.local.toml, else the file's default).
   --board BOARD    Where the demo runs: a board named in ~/.config/sima-demo/boards.toml or the
-                   demo's boards.toml, user@address[:port] or an ssh host (default: the setup's
-                   board, else the board the SDK is paired with). ROLE=BOARD for one role of a
-                   demo with several; it wins over the setup's board for that role. down, status
-                   and logs act on the boards up used, and so does selftest without --setup and
-                   --board while the demo is up.
+                   demo's boards.toml, user@address[:port], an IPv6 address as user@2001:db8::7
+                   or user@[2001:db8::7]:port, or an ssh host (default: the setup's board, else
+                   the board the SDK is paired with). ROLE=BOARD for one role of a demo with
+                   several; it wins over the setup's board for that role. down, status and logs
+                   act on the boards up used, and so does selftest without --setup and --board
+                   while the demo is up.
   --set KEY=VALUE  Overrides one of the demo's settings for this run (as SIMA_DEMO_<KEY> does).
   --duration S     selftest: how long it measures, in seconds.
 

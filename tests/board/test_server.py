@@ -8,7 +8,7 @@ import threading
 import urllib.request
 
 import pytest
-from helpers import error_code, get, start
+from helpers import error_code, get, has_ipv6_loopback, start
 
 from sima_demo_board.server import ApiError, PageServer
 
@@ -60,6 +60,7 @@ def test_the_instance_defaults_to_the_environment(page_dir, monkeypatch):
         server.stop()
 
 
+@pytest.mark.skipif(not has_ipv6_loopback(), reason="no ::1 on this machine")
 def test_the_page_answers_on_ipv4_and_ipv6(page_dir):
     # A board given by an IPv6 address shows its page at https://[address]:port.
     server, _ = start(page_dir, health=lambda: {"ready": True})

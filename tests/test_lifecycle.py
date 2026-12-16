@@ -35,6 +35,7 @@ from sima_demo import (
 )
 from sima_demo.boards import Board, BoardError
 from sima_demo.context import BASE_PACKAGE, NVME_PROBE, Layout
+from sima_demo.demo import same_board
 from sima_demo.remote import (
     COPY_EXCLUDES,
     BoardUnreachable,
@@ -375,6 +376,7 @@ def test_usage(world: World):
     demo, _ = make_demo(world)
     help = world.run(demo, "--help")
     assert help.code == 0 and "Usage: ./demo.py setup" in help.out
+    assert "user@2001:db8::7" in help.out and "user@[2001:db8::7]:port" in help.out
     assert world.run(demo).code == 2
     for args in (
         ["start"],
@@ -765,6 +767,12 @@ def test_up_stops_waiting_on_ctrl_c_and_keeps_its_record(world: World):
     assert "up stopped waiting; the demo keeps starting (app)" in host.stderr.getvalue()
     assert world.up_file.exists() and world.app is not None
     assert world.run(demo, "down").code == 0 and world.app is None
+
+
+def test_one_board_written_two_ways_is_the_same_board():
+    assert same_board(Board(host="2001:DB8::7"), Board(host="2001:db8:0::7"))
+    assert not same_board(Board(host="fe80::2%eth0"), Board(host="fe80::2%eth1"))
+    assert not same_board(Board(host="2001:db8::7"), Board(host="2001:db8::7", port=2222))
 
 
 def test_up_on_another_board_is_refused(world: World):
@@ -1269,6 +1277,15 @@ def test_the_host_address_without_one_in_the_pairing_is_where_the_boards_ssh_com
     assert "DEMO_INSIGHT_HOST=192.0.2.77 " in world.started()[0]
     probes = [command for command in world.fake.remote_commands if "SSH_CLIENT" in command]
     assert probes == ['printf %s "${SSH_CLIENT%% *}"']
+
+
+def test_the_paired_board_written_another_way_still_takes_the_pairings_host_address(
+    world: World,
+):
+    world.pairing.write_text(PAIRING.replace(BOARD_IP, "2001:db8::7"))
+    demo, _ = make_demo(world)
+    paired = Context(demo, world.host(), {"board": Board(host="2001:DB8:0::7")}, {})
+    assert paired.host_address == HOST_IP
 
 
 def test_the_host_address_on_another_board_is_where_its_ssh_comes_from(world: World):

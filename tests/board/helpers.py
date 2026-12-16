@@ -1,6 +1,7 @@
 """What the board tests share: a fake Insight, a page server on a free port, a plain GET."""
 
 import json
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -60,3 +61,13 @@ def get(url, data=None, context=None):
 
 def error_code(body):
     return json.loads(body)["error"]["code"]
+
+
+def has_ipv6_loopback() -> bool:
+    """Whether this machine has `::1` (a container without IPv6 has not)."""
+    try:
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        return False
+    return True

@@ -14,6 +14,7 @@ from sima_demo.boards import (
     read_pairing,
     resolve_board,
     rsync_host,
+    same_address,
     url_host,
 )
 from sima_demo.remote import Completed
@@ -196,10 +197,49 @@ def test_an_ipv6_board_string_is_the_host_without_a_port(tmp_path):
     assert resolve("fe80::1:22", tmp_path) == Board(host="fe80::1:22")
 
 
-@pytest.mark.parametrize("arg", ["ann@[fe80::1]:22", "[2001:db8::7]", "2001:db8:::7", "::1%"])
-def test_an_ipv6_board_string_in_brackets_or_malformed_is_refused(tmp_path, arg):
-    with pytest.raises(BoardError, match="--board.*IPv6 address without brackets"):
+def test_an_ipv6_board_string_in_brackets_may_take_a_port(tmp_path):
+    assert resolve("ann@[fe80::1]:2222", tmp_path) == Board(host="fe80::1", user="ann", port=2222)
+    assert resolve("[2001:db8::7]:22", tmp_path) == Board(host="2001:db8::7")
+    assert resolve("[fe80::2%eth0]", tmp_path) == Board(host="fe80::2%eth0")
+    assert resolve("ann@[2001:db8::7]", tmp_path) == Board(host="2001:db8::7", user="ann")
+
+
+@pytest.mark.parametrize(
+    "arg",
+    ["[devkit]:22", "[192.0.2.10]", "ann@[::1", "[::1]x", "[::1]]:22", "x[::1]:22", "[[::1]]"],
+)
+def test_anything_but_an_ipv6_address_in_brackets_is_refused(tmp_path, arg):
+    with pytest.raises(BoardError, match="--board.*brackets hold an IPv6 address"):
         resolve(arg, tmp_path)
+
+
+@pytest.mark.parametrize("arg", ["[::1]:", "[::1]:abc", "[::1]:0", "ann@[::1]:70000"])
+def test_a_bracketed_ipv6_board_with_a_bad_port_is_refused(tmp_path, arg):
+    with pytest.raises(BoardError, match="--board.*not a port"):
+        resolve(arg, tmp_path)
+
+
+@pytest.mark.parametrize("arg", ["host:22:33", "ann@a:b:c", "2001:db8:::7", "::1%"])
+def test_a_host_with_several_colons_that_is_no_ipv6_address_is_refused(tmp_path, arg):
+    with pytest.raises(BoardError, match=r"--board.*not a valid board \(expected user@host"):
+        resolve(arg, tmp_path)
+
+
+def test_a_named_boards_address_may_be_bracketed_with_its_port(tmp_path):
+    text = '[boards.lab]\naddress = "ann@[2001:db8::7]:2022"\n'
+    assert resolve("lab", tmp_path, boards_text=text) == Board(
+        host="2001:db8::7", user="ann", port=2022, name="lab"
+    )
+
+
+def test_same_address_compares_ip_addresses_as_addresses():
+    assert same_address("2001:DB8::7", "2001:db8:0::7")
+    assert same_address("fe80::2%eth0", "FE80::2%eth0")
+    assert not same_address("fe80::2%eth0", "fe80::2%eth1")
+    assert not same_address("fe80::2%eth0", "fe80::2")
+    assert same_address("192.0.2.10", "192.0.2.10")
+    assert same_address("devkit", "devkit") and not same_address("devkit", "Devkit")
+    assert not same_address("devkit", "192.0.2.10")
 
 
 def test_a_named_board_at_an_ipv6_address_takes_its_port_from_the_boards_file(tmp_path):

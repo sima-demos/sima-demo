@@ -101,6 +101,19 @@ def rsync_host(address: str) -> str:
     return f"[{address}]" if _is_ipv6(address) else address
 
 
+def same_address(one: str, other: str) -> bool:
+    """Whether two hosts or addresses are the same: IP addresses compared as addresses
+    (`2001:DB8::7` is `2001:db8::7`; a scope id as written), anything else as written."""
+    return _address_key(one) == _address_key(other)
+
+
+def _address_key(address: str) -> object:
+    try:
+        return ipaddress.ip_address(address)
+    except ValueError:
+        return address
+
+
 def describe(board: Board) -> str:
     """The board as messages and logs name it: its name and ssh target, or the target alone."""
     target = f"{board.rsync_target}:{board.port}"
@@ -204,21 +217,35 @@ def check_board(board: Board, where: str = "board") -> Board:
     return board
 
 
+def _split_host_port(text: str, host_part: str, where: str) -> tuple[str, str, str]:
+    """`host_part` of a board string as (host, ":" or "", port text): `[IPv6]:port` and `[IPv6]`
+    in brackets, a bare IPv6 address (more than one `:`) without a port, else `host[:port]`."""
+    if "[" in host_part:
+        address, bracket, rest = host_part.removeprefix("[").partition("]")
+        if not (host_part.startswith("[") and bracket and _is_ipv6(address)) or (
+            rest and not rest.startswith(":")
+        ):
+            raise BoardError(
+                f"{where}: {text!r}: brackets hold an IPv6 address, as in sima@[2001:db8::7]:2222"
+            )
+        return address, rest[:1], rest[1:]
+    if host_part.count(":") > 1:
+        if not _is_ipv6(host_part):
+            raise BoardError(
+                f"{where}: {text!r} is not a valid board (expected user@host[:port], "
+                "user@IPv6-address or user@[IPv6-address]:port)"
+            )
+        return host_part, "", ""
+    return host_part.partition(":")
+
+
 def _parse_board_string(text: str, *, where: str) -> tuple[str, str | None, int | None]:
-    """The host, user and port in `user@host[:port]` or `host`; None for what it leaves out.
-    A host with more than one `:` is an IPv6 address, which takes no `:port`."""
+    """The host, user and port in `user@host[:port]`, `user@[IPv6]:port` or `host`, the user
+    and the port optional; None for what it leaves out. A bare IPv6 address takes no `:port`."""
     user_part, at, host_part = text.rpartition("@")
     if at and not user_part:
         raise BoardError(f"{where}: {text!r} has no user before the '@'")
-    if "[" in host_part or host_part.count(":") > 1:
-        if not _is_ipv6(host_part):
-            raise BoardError(
-                f"{where}: {text!r} is not a valid board: write an IPv6 address without "
-                "brackets and without a port (a port goes in the boards file or the ssh config)"
-            )
-        host, colon, port_text = host_part, "", ""
-    else:
-        host, colon, port_text = host_part.partition(":")
+    host, colon, port_text = _split_host_port(text, host_part, where)
     port = _port(port_text, where) if colon else None
     if not host:
         raise BoardError(f"{where}: {text!r} has no host (expected user@host[:port] or host)")
