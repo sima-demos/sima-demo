@@ -151,7 +151,7 @@ def read_pins(path: Path) -> list[Pinned]:
 
 def _pins(files: Sequence[Pinned]) -> list[Pinned]:
     """`files` without repeats; StepFailed for anything but pins, or two that would share a name
-    or a sum (the host's cache keeps one file a sum)."""
+    or a sum (one sum is one file, pinned once under one name)."""
     if isinstance(files, (str, Pinned)) or not isinstance(files, Sequence):
         raise StepFailed(f"fetch_to_board takes a list of Pinned files, not {files!r}")
     pins: dict[str, Pinned] = {}

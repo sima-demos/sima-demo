@@ -78,8 +78,9 @@ the board app. What a demo's author and its users notice:
 A patch release; everything 0.3.0 exports keeps its name and meaning.
 
 - **Board folders are made only under real folders.** A file or symlink where a folder belongs, and
-  a folder where a file belongs, end in a `sima-demo: ...` message saying what to remove (exit 1);
-  nothing is made through a symlinked parent. A board part's start makes its logs folder only below
+  a folder where a file belongs, end in a `sima-demo: ...` message saying what to remove (exit 1;
+  exit 5 when `up` had already started other parts and rolls them back); nothing is made through
+  a symlinked parent. A board part's start makes its logs folder only below
   its layout root, a host part's only below the checkout's `.demo`. The shell-text helpers behind
   it (`safety.folder_made`, `safety.Place` with `ON_THE_BOARD` and `ON_THIS_HOST`) are for the
   library's steps, not for demos.
@@ -298,10 +299,10 @@ restart count is shown); any other part must have the same processes.
 That check is `sima_demo.selftest.PartCheck`, one per part: `selftest` makes each (taking a first
 look at its part) before the window opens and calls `result()` for its row at the end. A demo's
 own checks are not given them: `result()` returns the row (`Result`) named `<part> stayed up`,
-whose detail says what went wrong (not running, replaced or changed processes, nodes not ready,
-a crash loop; "unknown" when the part could not be looked at), `placed` is the part as `up`
-placed it (its context included) and `silent` is true when its board did not answer, which makes
-`selftest` exit 4.
+whose value is "unknown" when the part could not be looked at (the detail then gives the reason)
+and whose detail otherwise says what went wrong (not running, replaced or changed processes, nodes
+not ready, a crash loop); `placed` is the part as `up` placed it (its context included) and
+`silent` is true when its board did not answer, which makes `selftest` exit 4.
 
 ```text
 selftest: measuring for 60 s
