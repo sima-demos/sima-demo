@@ -1343,6 +1343,21 @@ class _Session:
                 self._failed(report, one_line(error, kind=False))
                 raise
 
+    def _selftest_resolved(self) -> Resolved:
+        """The setup and boards selftest acts on. While the demo is up and neither `--setup` nor
+        `--board` is given: those `up` used, the setup read again from setups.toml by its name
+        when the file still has it, else as recorded. Otherwise as `up` resolves them, and `up`
+        refuses a setup or board other than the running one."""
+        record = load_up(self.up_file)
+        if record is None or self.args.setup is not None or self.args.boards:
+            return self._resolve()
+        setup = record.setup
+        if setup is not None:
+            setups = load_setups(self.host.checkout / SETUPS_FILE, self.demo.roles)
+            if setups is not None and setup.name in setups.setups:
+                setup = setups.setups[setup.name]
+        return Resolved(setup, {role: board.board for role, board in record.boards.items()})
+
     def _failed(self, report: Report, error: str) -> None:
         """Write `report` of a selftest that ended before its results; a failure to write it is
         said, after the error that ended selftest."""
@@ -1353,7 +1368,7 @@ class _Session:
 
     def _selftest(self, report: Report) -> int:
         try:
-            resolved = self._resolve()
+            resolved = self._selftest_resolved()
             report.setup = None if resolved.setup is None else resolved.setup.name
             ctx, record = self._up(resolved)
         except Exception as error:

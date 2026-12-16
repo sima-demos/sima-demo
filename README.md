@@ -228,8 +228,12 @@ page       http://localhost:8090
 ## Selftest
 
 `./demo.py selftest` runs `up` (which changes nothing when the demo already runs with the same
-settings), then measures over a window of `--duration` seconds (default 60). A demo adds its own
-checks as functions of the context and the window that return a list of results:
+settings), then measures over a window of `--duration` seconds (default 60). While the demo is up,
+a plain `selftest` acts on what `up` used: its setup (read again from `setups.toml` by its name, or
+as recorded when the file no longer has it) and its boards, as `down`, `status` and `logs` do.
+`--setup` and `--board` are taken as `up` takes them, so a setup or board other than the running
+one is refused until `down`. A demo adds its own checks as functions of the context and the window
+that return a list of results:
 
 ```python
 import time
@@ -282,7 +286,8 @@ why (it is null otherwise), so the file never shows an earlier run's pass.
 ## Boards
 
 `setup`, `up` and `selftest` take `--board` (and `--setup`, see [Setups](#setups)); `down`,
-`status` and `logs` act on the boards `up` used, as recorded in `.demo/up.json`.
+`status` and `logs` act on the boards `up` used, as recorded in `.demo/up.json`, and so does
+`selftest` without `--board` and `--setup` while the demo is up.
 
 A demo runs on one board unless it names roles: `Demo(..., roles=("stage0", "stage1"))` (role
 names are lower case letters, digits and `_`). A demo that names none has one role, `board`. The
@@ -348,7 +353,8 @@ role runs as before, on the paired board or the one `--board` names.
 Steps read the setup as `ctx.setup` (None without one): its `name`, `label`, `options` and
 `host_address`. A setup's `host_address` is the context's `ctx.host_address` on every board. `up`
 records the whole setup and each role's board; `down`, `status` and `logs` act on that record, so
-their `ctx.setup` is the one `up` used, whatever the setups file says by then. A demo started by
+their `ctx.setup` is the one `up` used, whatever the setups file says by then. A plain `selftest`
+runs `up` on that setup and those boards too (see [Selftest](#selftest)). A demo started by
 sima-demo v0.2 has no setup: `up` on a setup with the same board starts it again once.
 
 ## Checkout modes

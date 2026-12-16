@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 from fakes import Call
-from stack_world import CONTAINER, EPOCH, PAGE, Run, World, stack_demo
+from stack_world import CONTAINER, EPOCH, PAGE, TARGET, Run, World, stack_demo
 
 from sima_demo import Command, Context, Demo, Page, Part, Result, Window
 from sima_demo.cli import UsageError, parse
@@ -490,6 +490,78 @@ def test_window_board_start_none_when_the_clock_is_unreadable(world: World):
     result = world.run(stack_demo(selftest=[check]), "selftest", "--duration", "5")
     assert result.code == 0, result.out + result.err
     assert seen == [{"board": None}]
+
+
+# --- which setup and boards it acts on -----------------------------------------------------------
+
+SETUPS = f"""default = "lab"
+
+[setups.lab]
+label = "the lab"
+roles = {{ board = "{TARGET}" }}
+
+[setups.bench]
+label = "the bench, the same board"
+roles = {{ board = "{TARGET}" }}
+"""
+
+
+def up_on_bench(world: World) -> Path:
+    """The demo up with the setup bench, which is not the setups file's default."""
+    setups = world.checkout / "setups.toml"
+    setups.write_text(SETUPS)
+    assert world.run(stack_demo(), "up", "--setup", "bench").code == 0
+    world.events.clear()
+    return setups
+
+
+def test_plain_selftest_measures_the_setup_up_used(world: World):
+    up_on_bench(world)
+    result = world.run(stack_demo(selftest=[passing]), "selftest", "--duration", "5")
+    assert result.code == 0, result.out + result.err
+    assert world.events == []  # both parts kept: up on the recorded setup and board
+    assert selftest_json(world)["setup"] == "bench"
+    assert load_up(world.up_file).setup.name == "bench"
+
+
+def test_plain_selftest_takes_the_recorded_setup_when_setups_toml_no_longer_has_it(world: World):
+    setups = up_on_bench(world)
+    setups.write_text(SETUPS.replace("[setups.bench]", "[setups.desk]"))
+    result = world.run(stack_demo(selftest=[passing]), "selftest", "--duration", "5")
+    assert result.code == 0, result.out + result.err
+    assert world.events == [] and selftest_json(world)["setup"] == "bench"
+
+
+def test_plain_selftest_reads_the_recorded_setup_again_from_setups_toml(world: World):
+    setups = up_on_bench(world)
+    setups.write_text(SETUPS.replace("the bench, the same board", "the bench, rewired"))
+    result = world.run(stack_demo(selftest=[passing]), "selftest", "--duration", "5")
+    assert result.code == 0, result.out + result.err
+    assert load_up(world.up_file).setup.label == "the bench, rewired"
+
+
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        (("--setup", "lab"), "the demo is up with the setup bench: ./demo.py down first"),
+        (("--board", "sima@192.0.2.69"), f"the demo is up on {TARGET}:22: ./demo.py down first"),
+    ],
+)
+def test_selftest_with_a_setup_or_board_other_than_ups_is_refused_as_up(
+    world: World, args: tuple[str, ...], says: str
+):
+    up_on_bench(world)
+    result = world.run(stack_demo(selftest=[passing]), "selftest", "--duration", "5", *args)
+    assert result.code == 1, result.out + result.err
+    assert says in result.err and "selftest checked nothing" in result.err
+    assert world.events == []
+
+
+def test_selftest_with_ups_own_setup_given_runs(world: World):
+    up_on_bench(world)
+    result = world.run(stack_demo(selftest=[passing]), "selftest", "--setup", "bench")
+    assert result.code == 0, result.out + result.err
+    assert world.events == [] and selftest_json(world)["setup"] == "bench"
 
 
 # --- the command line and the demo's declaration --------------------------------------------------

@@ -43,6 +43,8 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
            and that every part stayed up (restarts within its limit, its nodes ready at the
            end). Prints a table of results and PASS or FAIL, writes .demo/selftest.json and
            leaves the demo running. Exit 0 on pass, 1 on fail; when up fails, up's exit code.
+           While the demo is up, it runs on the setup and boards up used; --setup and --board
+           are taken as up takes them, so others than the running ones are refused.
 
   --only STEP[,STEP]  setup: runs exactly those steps, optional ones included.
   --setup SETUP    One of the setups in the demo's setups.toml: which board each of its roles
@@ -51,7 +53,8 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
                    demo's boards.toml, user@address[:port] or an ssh host (default: the setup's
                    board, else the board the SDK is paired with). ROLE=BOARD for one role of a
                    demo with several; it wins over the setup's board for that role. down, status
-                   and logs act on the boards up used.
+                   and logs act on the boards up used, and so does selftest without --setup and
+                   --board while the demo is up.
   --set KEY=VALUE  Overrides one of the demo's settings for this run (as SIMA_DEMO_<KEY> does).
   --duration S     selftest: how long it measures, in seconds.
 
