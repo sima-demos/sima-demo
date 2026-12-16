@@ -580,11 +580,12 @@ def run_board_command(
             (stub_bin / name).chmod(0o755)
     if shell[0] == BUSYBOX:
         # busybox sh runs its own applets before anything on PATH; functions come before those.
+        # `rm` too: a bare `rm` in the command reaches the recording stub, never busybox's own.
         prelude += "".join(
             f'{name}() {{ {shlex.quote(str(stub_bin / name))} "$@"; }}; '
             if (stub_bin / name).exists()
             else f"{name}() {{ return 127; }}; "
-            for name in ("find", "awk", "sort")
+            for name in ("rm", "find", "awk", "sort")
         )
     table = own / "mountinfo"
     if mountinfo is not None:
@@ -773,29 +774,71 @@ def test_a_mount_point_inside_the_path_deletes_nothing_on_the_board(
     assert calls == [f"{root}/app"]  # one device, however many entries: the stubbed rm
 
 
-# GNU find on an overlay filesystem (a board's root): a folder reports the overlay's device, any
-# other file the device of the layer it lies in. The real find runs with %D read as %y.
-OVERLAY_FIND = (
-    "#!/bin/sh\n"
-    """for a; do shift; [ "$a" = '%D\\n' ] && a='%y\\n'; set -- "$@" "$a"; done\n"""
-    f"""{GNU_FIND} "$@" | /usr/bin/sed 's/^d$/25/; s/^[a-z]$/26/'\n"""
+# GNU find as on a board whose tree spans devices: the real find runs, with the device format
+# (`%D`) read as the entry's type and path (`%y %p`), which awk maps back to a device by entry: a
+# folder reports 25 (an overlay's), a folder named in `mounts` 27 (a mount point), any other file
+# 26 (the layer it lies in, as on an overlay root). Lines of find's other output (`home`) pass.
+DEVICES_AWK = (
+    'BEGIN { n = split(mounts, list, ":"); for (i = 1; i <= n; i++) mount[list[i]] = 1 } '
+    'substr($0, 2, 1) != " " { print; next } '
+    "{ type = substr($0, 1, 1); path = substr($0, 3) } "
+    'type == "d" { print ((path in mount) ? 27 : 25); next } '
+    "{ print 26 }"
 )
 
 
-@pytest.mark.parametrize("name", ["app", "app/file"])
-def test_a_tree_on_an_overlay_reaches_the_stubbed_rm(
-    tmp_path: Path, symlinked_home: Path, name: str
-):
+def devices_find(*mounts: Path) -> str:
+    """A `find` stub script: the real find, its devices mapped as `DEVICES_AWK` says, with the
+    folders `mounts` on another device."""
+    joined = ":".join(str(mount) for mount in mounts)
+    assert "\n" not in joined
+    return (
+        "#!/bin/sh\n"
+        """for a; do shift; [ "$a" = '%D\\n' ] && a='%y %p\\n'; set -- "$@" "$a"; done\n"""
+        f'{GNU_FIND} "$@" | {AWK} -v mounts={shlex.quote(joined)} {shlex.quote(DEVICES_AWK)}\n'
+    )
+
+
+@pytest.fixture
+def app_tree(symlinked_home: Path) -> tuple[Path, str, Path]:
+    """A demo's folder `app` on the board, with files at depth 1 and 3 and folders at depth 1
+    and 3 (`app/sub`, `app/sub/deep/end`). Returns the board's top folder, its home and the
+    demo's root."""
     top = symlinked_home
-    home, root = f"{top}/home/sima", f"{top}/var/home/sima/sima-demo/x"
-    (Path(root) / "app" / "sub").mkdir()
-    (Path(root) / "app" / "file").write_text("a file\n")
-    (Path(root) / "app" / "sub" / "other").write_text("another\n")
-    target = f"{root}/{name}"  # a folder holding files, or a file
-    command = board_delete_command(target, root, home=home)
-    calls, stderr = run_with_stubbed_rm(tmp_path, command, home, top, find=OVERLAY_FIND)
+    root = Path(f"{top}/var/home/sima/sima-demo/x")
+    (root / "app" / "sub" / "deep" / "end").mkdir(parents=True)
+    (root / "app" / "file").write_text("a file\n")
+    (root / "app" / "sub" / "deep" / "other").write_text("another\n")
+    return top, f"{top}/home/sima", root
+
+
+@pytest.mark.parametrize("mount", ["app/sub", "app/sub/deep/end"])
+def test_a_folder_on_another_device_inside_the_path_deletes_nothing(
+    tmp_path: Path, app_tree: tuple[Path, str, Path], mount: str
+):
+    """The real find expression sees a mount point at depth 1 and at depth 3, which the mount
+    table (only `/`) does not list."""
+    top, home, root = app_tree
+    command = board_delete_command(f"{root}/app", str(root), home=home)
+    find = devices_find(root / mount)
+    calls, stderr = run_with_stubbed_rm(tmp_path, command, home, top, find=find)
+    assert calls == []
+    assert "a mount point lies inside it: not deleting" in stderr
+
+
+@pytest.mark.parametrize("name", ["app", "app/file", "app/sub/deep/other"])
+def test_files_that_report_other_devices_reach_the_stubbed_rm(
+    tmp_path: Path, app_tree: tuple[Path, str, Path], name: str
+):
+    """Only the path and its folders count: a folder holding files of other devices (an
+    overlay's layers), and a file itself, found by `-samefile` (without it a file path would
+    give no device at all and be refused as a failed find)."""
+    top, home, root = app_tree
+    target = f"{root}/{name}"
+    command = board_delete_command(target, str(root), home=home)
+    calls, stderr = run_with_stubbed_rm(tmp_path, command, home, top, find=devices_find())
     assert (calls, stderr) == ([target], "")
-    assert (Path(root) / "app" / "file").is_file()  # the stub only recorded it
+    assert (root / "app" / "file").is_file()  # the stub only recorded it
 
 
 # The board's mount table: the command reads a fake one in place of /proc/self/mountinfo, so it
@@ -1295,10 +1338,11 @@ def test_board_remove_files_command_reads_names_once():
     assert f"rm -f -- {BOARD_FOLDER}/a.sha256 {BOARD_FOLDER}/a.part;" in command
 
 
+@pytest.mark.parametrize("shell", SHELLS)
 @pytest.mark.parametrize("linked", [False, True])
-def test_board_remove_files_command_run_in_tmp_path(tmp_path: Path, linked: bool):
-    """Run with `rm` recorded, not run: a folder that is its own resolved path gets the `rm`,
-    one under a symlink a refusal and no `rm`."""
+def test_board_remove_files_command_run_in_tmp_path(tmp_path: Path, linked: bool, shell: str):
+    """Run with `rm` recorded, not run, in every shell (busybox sh's own `rm` too): a folder that
+    is its own resolved path gets the `rm`, one under a symlink a refusal and no `rm`."""
     top = Path(os.path.realpath(tmp_path)) / "board"
     home, folder = top / "home" / "sima", top / "home" / "sima" / "sima-demo" / "d" / "downloads"
     folder.mkdir(parents=True)
@@ -1308,7 +1352,9 @@ def test_board_remove_files_command_run_in_tmp_path(tmp_path: Path, linked: bool
         given = top / "link" / "downloads"
     root = given.parent
     command = board_remove_files_command(str(given), ["a.part"], str(root), home=str(home))
-    status, calls, stderr = run_board_command(tmp_path, command, str(home), tmp_path, deletes=0)
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, shell=SHELLS[shell]
+    )
     if linked:
         assert (status, calls) == (1, [])
         assert f"refusing to remove files in {given} on the board: it is a symlink" in stderr
