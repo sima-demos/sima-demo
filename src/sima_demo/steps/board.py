@@ -11,7 +11,7 @@ import shlex
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
-from sima_demo.boards import BoardError
+from sima_demo.boards import BoardError, describe
 from sima_demo.remote import (
     board_folder_state,
     check_python,
@@ -39,7 +39,7 @@ class _Pairing(ReportOnly):
         if ctx.remote.answers():
             return None
         return Problem(
-            f"the board does not answer at {ctx.board.ssh_target}:{ctx.board.port}: pair the SDK "
+            f"the board does not answer at {describe(ctx.board)}: pair the SDK "
             "with it (sima-cli sdk setup --devkit <address>) or name another board with --board",
             self.readme,
         )

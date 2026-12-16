@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -29,6 +30,12 @@ PAIRING_NAMES = (PAIRING_IP, PAIRING_USER, PAIRING_PORT, PAIRING_CONTAINER_HOST)
 # Users and hosts as ssh, rsync and scp pass them on without a shell or option parser misreading
 # them: letters, digits, `.`, `_` and `-`, not starting with `-`.
 SSH_WORD = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]*")
+# An IPv6 address's scope id (`fe80::2%eth0`): an interface name or number.
+SCOPE_ID = re.compile(r"[A-Za-z0-9._-]+")
+HOST_RULE = (
+    "letters, digits, '.', '_' and '-' only, not starting with '-'; "
+    "or an IPv6 address without brackets"
+)
 SSH_CONFIG_KEYS = ("hostname", "user", "port")  # what `ssh -G` says that a board takes
 
 
@@ -49,7 +56,14 @@ class Board:
 
     @property
     def ssh_target(self) -> str:
+        """`user@host` as ssh takes it: an IPv6 host bare, its port given apart (`-p`)."""
         return f"{self.user}@{self.host}"
+
+    @property
+    def rsync_target(self) -> str:
+        """`user@host` before a `:` (rsync's `:path`, a message's `:port`): an IPv6 host in
+        brackets."""
+        return f"{self.user}@{rsync_host(self.host)}"
 
     @property
     def address(self) -> str:
@@ -62,9 +76,34 @@ class Board:
         return self.link_address or self.address
 
 
+def _is_ipv6(address: str) -> bool:
+    """Whether `address` is an IPv6 literal without brackets, with an optional scope id of
+    letters, digits, `.`, `_` and `-`."""
+    literal, percent, scope = address.partition("%")
+    if percent and not SCOPE_ID.fullmatch(scope):
+        return False
+    try:
+        ipaddress.IPv6Address(literal)
+    except ValueError:
+        return False
+    return True
+
+
+def url_host(address: str) -> str:
+    """`address` as a URL's host: an IPv6 literal in brackets, its scope id's `%` as `%25`
+    (RFC 6874), anything else as it is."""
+    return f"[{address.replace('%', '%25')}]" if _is_ipv6(address) else address
+
+
+def rsync_host(address: str) -> str:
+    """`address` before a `:` that follows it (rsync's `host:path`, a message's `host:port`): an
+    IPv6 literal in brackets, its scope id as it is, anything else as it is."""
+    return f"[{address}]" if _is_ipv6(address) else address
+
+
 def describe(board: Board) -> str:
     """The board as messages and logs name it: its name and ssh target, or the target alone."""
-    target = f"{board.ssh_target}:{board.port}"
+    target = f"{board.rsync_target}:{board.port}"
     return f"{board.name} ({target})" if board.name else target
 
 
@@ -117,8 +156,10 @@ def container_host_ip(pairing: Path, env: Mapping[str, str]) -> str | None:
 
 
 def check_address(value: str, where: str) -> str:
-    """`value`, when it is an address or host name commands and URLs can carry as it is."""
-    return _check_ssh_word(value, "address or host name", where)
+    """`value`, when it is a host name, an IPv4 address or an IPv6 address without brackets
+    (`url_host` and `rsync_host` put it in a URL or before a `:`); commands can carry it as it
+    is."""
+    return _check_host(value, "address or host name", where)
 
 
 def _port(text: str, where: str) -> int:
@@ -136,15 +177,23 @@ def _check_ssh_word(value: str, what: str, where: str) -> str:
     return value
 
 
+def _check_host(value: str, what: str, where: str) -> str:
+    """`value`, when it is a host name or address ssh, rsync and scp take as it is: an ssh word
+    or an IPv6 address without brackets."""
+    if not (SSH_WORD.fullmatch(value) or _is_ipv6(value)):
+        raise BoardError(f"{where}: {value!r} is not a valid {what} ({HOST_RULE})")
+    return value
+
+
 def check_board(board: Board, where: str = "board") -> Board:
     """`board`, when its user, host and port pass the checks `resolve_board` makes.
 
     For a Board built elsewhere, such as from a saved record, before it reaches a command.
     """
-    _check_ssh_word(board.host, "host", where)
+    _check_host(board.host, "host", where)
     _check_ssh_word(board.user, "user", where)
     if board.hostname is not None:
-        _check_ssh_word(board.hostname, "host", where)
+        _check_host(board.hostname, "host", where)
     if board.link_address is not None:
         check_address(board.link_address, f"{where}: link_address")
     if not isinstance(board.offline, bool):
@@ -156,17 +205,24 @@ def check_board(board: Board, where: str = "board") -> Board:
 
 
 def _parse_board_string(text: str, *, where: str) -> tuple[str, str | None, int | None]:
-    """The host, user and port in `user@host[:port]` or `host`; None for what it leaves out."""
+    """The host, user and port in `user@host[:port]` or `host`; None for what it leaves out.
+    A host with more than one `:` is an IPv6 address, which takes no `:port`."""
     user_part, at, host_part = text.rpartition("@")
     if at and not user_part:
         raise BoardError(f"{where}: {text!r} has no user before the '@'")
-    host, colon, port_text = host_part.partition(":")
-    if "[" in host_part or ":" in port_text:
-        raise BoardError(f"{where}: {text!r}: IPv6 addresses are not supported yet, use a name")
+    if "[" in host_part or host_part.count(":") > 1:
+        if not _is_ipv6(host_part):
+            raise BoardError(
+                f"{where}: {text!r} is not a valid board: write an IPv6 address without "
+                "brackets and without a port (a port goes in the boards file or the ssh config)"
+            )
+        host, colon, port_text = host_part, "", ""
+    else:
+        host, colon, port_text = host_part.partition(":")
     port = _port(port_text, where) if colon else None
     if not host:
         raise BoardError(f"{where}: {text!r} has no host (expected user@host[:port] or host)")
-    host = _check_ssh_word(host, "host", where)
+    host = _check_host(host, "host", where)
     user = _check_ssh_word(user_part, "user", where) if user_part else None
     return host, user, port
 
@@ -212,7 +268,7 @@ def _board_from_string(text: str, *, where: str, runner: Runner, port: int | Non
         user = _check_ssh_word(config.get("user", DEFAULT_USER), "user", from_config)
     hostname = config.get("hostname")
     if hostname is not None:
-        hostname = _check_ssh_word(hostname, "host", from_config)
+        hostname = _check_host(hostname, "host", from_config)
     return Board(host=host, user=user, port=port, hostname=hostname)
 
 
@@ -270,7 +326,7 @@ def paired_board(pairing: Path, env: Mapping[str, str]) -> Board | None:
     where = str(pairing)
     port = _port(values[PAIRING_PORT], where) if PAIRING_PORT in values else DEFAULT_PORT
     return Board(
-        host=_check_ssh_word(host, "host", where),
+        host=_check_host(host, "host", where),
         user=_check_ssh_word(values.get(PAIRING_USER, DEFAULT_USER), "user", where),
         port=port,
     )

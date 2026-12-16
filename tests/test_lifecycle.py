@@ -798,7 +798,7 @@ def test_up_stops_an_app_whose_start_lost_its_connection(world: World):
 
 def test_an_up_of_a_demo_that_needs_no_host_address_comes_up_without_one(world: World):
     world.pairing.write_text(PAIRING.replace(f"export CONTAINER_HOST_IP={HOST_IP}\n", ""))
-    world.fake.on("SSH_CLIENT", stdout="fe80::1")  # an address commands cannot carry
+    world.fake.on("SSH_CLIENT", stdout="fe80::1%e/th")  # an address commands cannot carry
     demo, _ = make_demo(world, env=lambda ctx: {"DEMO_CHANNEL": ctx.settings["channel"]})
     ready(world, demo)
     result = world.run(demo, "up")
@@ -1282,7 +1282,14 @@ def test_the_host_address_on_another_board_is_where_its_ssh_comes_from(world: Wo
     assert paired.host_address == HOST_IP
 
 
-@pytest.mark.parametrize("answer", ["", "-oProxyCommand=x", "fe80::1", "a;b"])
+def test_the_host_address_the_board_sees_may_be_ipv6(world: World):
+    demo, _ = make_demo(world)
+    world.fake.on("SSH_CLIENT", stdout="fe80::1%eth0")
+    other = Context(demo, world.host(), {"board": Board(host="fe80::2%eth0")}, {})
+    assert other.host_address == "fe80::1%eth0"
+
+
+@pytest.mark.parametrize("answer", ["", "-oProxyCommand=x", "fe80::1%e/th", "[::1]", "a;b"])
 def test_a_host_address_the_board_reports_that_commands_cannot_carry_is_refused(
     world: World, answer: str
 ):

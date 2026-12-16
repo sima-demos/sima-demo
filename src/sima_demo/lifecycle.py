@@ -15,7 +15,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from sima_demo.boards import describe
+from sima_demo.boards import describe, url_host
 from sima_demo.context import Context, demo_code
 from sima_demo.errors import Failed, NotUp, Unreachable
 from sima_demo.host_parts import (
@@ -193,7 +193,7 @@ class Placed:
     def http_url(self, check: Http) -> str:
         """Where `check` asks: the board's address for a board part, localhost for a host one."""
         address = "localhost" if self.on_host else self.ctx.board.address
-        return f"http://{address}:{check.port}{check.path}"
+        return f"http://{url_host(address)}:{check.port}{check.path}"
 
 
 # --- readiness ------------------------------------------------------------------------------------

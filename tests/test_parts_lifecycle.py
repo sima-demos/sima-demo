@@ -23,7 +23,8 @@ from stack_world import (
     stack_demo,
 )
 
-from sima_demo import HOST, Command, Demo, LogLines, Page, Part, Stop, lifecycle
+from sima_demo import HOST, Command, Demo, Http, LogLines, Page, Part, Stop, lifecycle
+from sima_demo.boards import Board
 from sima_demo.readiness import SECTION
 from sima_demo.safety import UnsafeDelete
 from sima_demo.state import load_up
@@ -497,3 +498,17 @@ def test_page_on_a_host_part_is_localhost(world: World, tmp_path: Path):
     assert make_context(on_board, tmp_path / "web").page_url == "http://192.0.2.10:8091/ui"
     assert world.run(demo, "up").lines[-1] == f"the demo is up: {PAGE}"
     assert f"page       {PAGE}" in world.run(demo, "status").lines
+
+
+def test_the_page_and_http_checks_of_an_ipv6_board_put_its_address_in_brackets(tmp_path: Path):
+    on_board = Demo(
+        "web",
+        parts=[Part("web", "board", Command("serve"), ready=(Http(8091, "/health"),))],
+        page=Page("web", 8443, cert="cert.pem"),
+        steps=[],
+    )
+    ctx = make_context(on_board, tmp_path / "web", board=Board(host="fe80::2%eth0"))
+    assert ctx.page_url == "https://[fe80::2%25eth0]:8443"
+    [check] = on_board.parts[0].ready
+    placed = lifecycle.Placed(on_board.parts[0], ctx, "instance")
+    assert placed.http_url(check) == "http://[fe80::2%25eth0]:8091/health"

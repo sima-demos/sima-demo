@@ -67,6 +67,13 @@ def test_load_setups_reads_every_setup(tmp_path: Path):
     assert setups.setups["cards"].options == {}
 
 
+def test_a_setups_host_address_may_be_ipv6(tmp_path: Path):
+    text = '[setups.one]\nlabel = "x"\nhost_address = "fe80::1%eth0"\nroles = { board = "a" }\n'
+    assert load_setups(write(tmp_path, text), ("board",)).setups["one"].host_address == (
+        "fe80::1%eth0"
+    )
+
+
 def test_no_setups_file_is_none(tmp_path: Path):
     assert load_setups(tmp_path / "setups.toml", ("board",)) is None
 

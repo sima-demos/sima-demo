@@ -4,7 +4,7 @@ import ssl
 import subprocess
 import threading
 from contextlib import contextmanager
-from dataclasses import fields
+from dataclasses import fields, replace
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -239,6 +239,20 @@ def test_v2_record_round_trip_with_two_roles(tmp_path: Path):
     save_up(path, two)
     assert json.loads(path.read_text())["version"] == 2
     assert load_up(path) == two
+
+
+def test_a_record_of_ipv6_boards_and_host_address_round_trips(tmp_path: Path):
+    path = tmp_path / "up.json"
+    on_board = BoardRecord(
+        Board(host="fe80::2%eth0", link_address="fd00::2"), "none", None, "/x/z", None, None
+    )
+    ipv6 = record(
+        setup=replace(CARDS, host_address="fe80::1%eth0"),
+        boards={"stage0": on_board, "stage1": on_board},
+        parts=[PartRecord("app", "stage0", fingerprint="f1")],
+    )
+    save_up(path, ipv6)
+    assert load_up(path) == ipv6
 
 
 V2_BOARD = {"host": "b", "user": "sima", "port": 22}

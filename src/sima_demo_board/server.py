@@ -22,6 +22,8 @@ returns `(status, body bytes, content type)` or a JSON-able value (answered with
 `ApiError` for an error the page should see, or answers itself with `request.stream(...)`.
 
 With an `ssl_context` the server speaks HTTPS (each handshake in its connection's own thread).
+It listens on every IPv4 and, where the board has IPv6, every IPv6 address, so the page answers
+whichever address the board was given by.
 """
 
 import http.client
@@ -29,6 +31,7 @@ import json
 import os
 import queue
 import re
+import socket
 import ssl
 import sys
 import threading
@@ -151,7 +154,11 @@ class PageServer(ThreadingHTTPServer):
         for method, path in BUILT_IN:
             if (method, path) in routes:
                 raise ValueError(f"{method} {path} is built in")
-        super().__init__(("0.0.0.0", port), _Handler)
+        if socket.has_dualstack_ipv6():  # one socket for both, IPv4 clients as ::ffff:a.b.c.d
+            self.address_family = socket.AF_INET6
+            super().__init__(("::", port), _Handler)
+        else:
+            super().__init__(("0.0.0.0", port), _Handler)
         self.page_dir = page_dir.resolve()
         self.offer_url = offer_url  # with {channel} for the channel's number
         self.config = config
@@ -229,6 +236,11 @@ class PageServer(ThreadingHTTPServer):
             thread.join(timeout=2)
         self.shutdown()
         self.server_close()
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
 
     def get_request(self):
         connection, address = super().get_request()

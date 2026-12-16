@@ -465,7 +465,7 @@ class RsyncTransfer(_StagedTransfer):
             *[f"--exclude=/{path}" for path in excludes],
             "--",
             f"{src}/",
-            f"{self._remote.board.ssh_target}:{staging.partial}/",
+            f"{self._remote.board.rsync_target}:{staging.partial}/",
         ]
 
 

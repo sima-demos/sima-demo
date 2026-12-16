@@ -459,6 +459,23 @@ def test_rsync_pushes_into_partial_without_delete_and_links_unchanged_files():
     assert argv[-3:] == ["--", f"{SRC}/", f"sima@board.local:{PARTIAL}/"]
 
 
+IPV6_BOARD = Board(host="fe80::2%eth0", user="sima", port=2222)
+
+
+def test_ssh_gets_an_ipv6_board_bare_with_its_port_apart():
+    fake = FakeBoard()
+    Remote(IPV6_BOARD, fake).run("true")
+    assert fake.calls[0].argv == [*SSH, "--", "sima@fe80::2%eth0", "true"]
+
+
+def test_rsync_puts_an_ipv6_board_in_brackets_before_the_path():
+    fake = FakeBoard()
+    RsyncTransfer(Remote(IPV6_BOARD, fake), fake).push(SRC, [], board_folder=ROOT)
+    argv = copy_call(fake).argv
+    assert argv[argv.index("-e") + 1] == f"ssh {SSH_OPTIONS} -p 2222"
+    assert argv[-1] == f"sima@[fe80::2%eth0]:{PARTIAL}/"
+
+
 def test_tar_streams_into_partial_over_ssh():
     fake = FakeBoard()
     push(fake, TarTransfer)

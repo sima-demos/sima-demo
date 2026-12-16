@@ -554,6 +554,16 @@ def test_pairing_answers(rig: Rig):
     assert rig.fake.remote_commands == ["true"]
 
 
+def test_pairing_names_an_ipv6_board_with_its_port_after_brackets(tmp_path: Path):
+    board = Board(host="2001:db8::7", port=2222)
+    ctx = make_context(make_demo(), tmp_path, board=board, fake=FakeBoard(unreachable=True))
+    assert (
+        pairing()
+        .check(ctx)
+        .message.startswith("the board does not answer at sima@[2001:db8::7]:2222: pair the SDK")
+    )
+
+
 # --- the model from the Model Browser -------------------------------------------------------------
 
 

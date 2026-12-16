@@ -6,11 +6,15 @@ from sima_demo.boards import (
     Board,
     BoardError,
     boards_files,
+    check_address,
     check_board,
     container_host_ip,
     default_boards_file,
+    describe,
     read_pairing,
     resolve_board,
+    rsync_host,
+    url_host,
 )
 from sima_demo.remote import Completed
 
@@ -161,11 +165,85 @@ def test_malformed_board_strings(tmp_path, arg):
         resolve(arg, tmp_path)
 
 
-def test_ipv6_is_refused_with_a_reason(tmp_path):
-    with pytest.raises(BoardError, match="IPv6"):
-        resolve("fe80::1", tmp_path)
-    with pytest.raises(BoardError, match="IPv6"):
-        resolve("ann@[fe80::1]:22", tmp_path)
+@pytest.mark.parametrize("address", ["2001:db8::7", "::1", "fe80::2%eth0"])
+def test_check_address_accepts_ipv6(address):
+    assert check_address(address, "here") == address
+
+
+@pytest.mark.parametrize("address", ["2001:db8:::7", "[::1]", "::1%", "fe80::1%e/th", "-x"])
+def test_check_address_refuses(address):
+    with pytest.raises(BoardError, match="here"):
+        check_address(address, "here")
+
+
+def test_url_host():
+    assert url_host("2001:db8::7") == "[2001:db8::7]"
+    assert url_host("fe80::2%eth0") == "[fe80::2%25eth0]"
+    assert url_host("devkit") == "devkit"
+    assert url_host("192.0.2.10") == "192.0.2.10"
+
+
+def test_rsync_host():
+    assert rsync_host("fe80::2%eth0") == "[fe80::2%eth0]"
+    assert rsync_host("2001:db8::7") == "[2001:db8::7]"
+    assert rsync_host("devkit") == "devkit"
+
+
+def test_an_ipv6_board_string_is_the_host_without_a_port(tmp_path):
+    # Every colon belongs to the address: a port comes from the boards file or the ssh config.
+    assert resolve("2001:db8::7", tmp_path) == Board(host="2001:db8::7")
+    assert resolve("ann@fe80::2%eth0", tmp_path) == Board(host="fe80::2%eth0", user="ann")
+    assert resolve("fe80::1:22", tmp_path) == Board(host="fe80::1:22")
+
+
+@pytest.mark.parametrize("arg", ["ann@[fe80::1]:22", "[2001:db8::7]", "2001:db8:::7", "::1%"])
+def test_an_ipv6_board_string_in_brackets_or_malformed_is_refused(tmp_path, arg):
+    with pytest.raises(BoardError, match="--board.*IPv6 address without brackets"):
+        resolve(arg, tmp_path)
+
+
+def test_a_named_board_at_an_ipv6_address_takes_its_port_from_the_boards_file(tmp_path):
+    text = '[boards.lab]\naddress = "ann@2001:db8::7"\nport = 2022\nlink_address = "fd00::2"\n'
+    board = resolve("lab", tmp_path, boards_text=text)
+    assert board == Board(
+        host="2001:db8::7", user="ann", port=2022, name="lab", link_address="fd00::2"
+    )
+    assert (board.ssh_target, board.address, board.data_address) == (
+        "ann@2001:db8::7",
+        "2001:db8::7",
+        "fd00::2",
+    )
+
+
+def test_an_ipv6_pairing_and_container_host_ip(tmp_path):
+    pairing = "export DEVKIT_SYNC_DEVKIT_IP=fe80::2%eth0\nexport CONTAINER_HOST_IP=fe80::1%eth0\n"
+    assert resolve(None, tmp_path, pairing_text=pairing) == Board(host="fe80::2%eth0")
+    assert container_host_ip(tmp_path / "pairing.rc", {}) == "fe80::1%eth0"
+
+
+def test_an_ssh_host_whose_config_names_an_ipv6_hostname(tmp_path):
+    board = resolve("devkit", tmp_path, runner=ssh_config({"hostname": "2001:db8::7"}))
+    assert board == Board(host="devkit", hostname="2001:db8::7")
+    assert check_board(board) is board
+
+
+def test_check_board_accepts_ipv6_hosts():
+    for board in (Board(host="2001:db8::7"), Board(host="devkit", hostname="fe80::2%eth0")):
+        assert check_board(board) is board
+    with pytest.raises(BoardError):
+        check_board(Board(host="[::1]"))
+
+
+def test_ssh_gets_an_ipv6_host_bare_and_rsync_in_brackets():
+    board = Board(host="fe80::2%eth0")
+    assert (board.ssh_target, board.rsync_target) == ("sima@fe80::2%eth0", "sima@[fe80::2%eth0]")
+    assert Board(host="devkit").rsync_target == "sima@devkit"
+
+
+def test_describe_puts_an_ipv6_host_in_brackets_before_the_port():
+    assert describe(Board(host="2001:db8::7", port=2222)) == "sima@[2001:db8::7]:2222"
+    assert describe(Board(host="fe80::2%eth0", name="lab")) == "lab (sima@[fe80::2%eth0]:22)"
+    assert describe(Board(host="devkit")) == "sima@devkit:22"
 
 
 BOARDS = """

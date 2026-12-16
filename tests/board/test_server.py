@@ -60,6 +60,21 @@ def test_the_instance_defaults_to_the_environment(page_dir, monkeypatch):
         server.stop()
 
 
+def test_the_page_answers_on_ipv4_and_ipv6(page_dir):
+    # A board given by an IPv6 address shows its page at https://[address]:port.
+    server, _ = start(page_dir, health=lambda: {"ready": True})
+    try:
+        for host in ("127.0.0.1", "::1"):
+            connection = http.client.HTTPConnection(host, server.server_address[1], timeout=5)
+            try:
+                connection.request("GET", "/api/health")
+                assert connection.getresponse().status == 200
+            finally:
+                connection.close()
+    finally:
+        server.stop()
+
+
 def read_events(stream, count):
     """The next `count` events of a server-sent stream; comments (keep-alives) are skipped."""
     events = []

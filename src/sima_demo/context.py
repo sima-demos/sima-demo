@@ -23,7 +23,14 @@ from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TextIO
 
-from sima_demo.boards import Board, BoardError, check_address, container_host_ip, paired_board
+from sima_demo.boards import (
+    Board,
+    BoardError,
+    check_address,
+    container_host_ip,
+    paired_board,
+    url_host,
+)
 from sima_demo.remote import (
     BOARD_BASE,
     BOARD_CHECKOUT,
@@ -387,7 +394,7 @@ class Context:
         scheme = "https" if page.cert is not None else "http"
         part = next(part for part in self.demo.parts if part.name == page.part)
         where = "localhost" if part.where == HOST else self.for_role(part.where).board.address
-        return f"{scheme}://{where}:{page.port}"
+        return f"{scheme}://{url_host(where)}:{page.port}"
 
     @property
     def page_url(self) -> str | None:
