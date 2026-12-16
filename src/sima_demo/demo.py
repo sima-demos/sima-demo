@@ -164,13 +164,13 @@ GONE_COMMAND = ":"
 
 
 class _Unanswered(Problem):
-    """A problem found because the board does not answer: setup goes on, so the steps that need
-    the board report themselves as not checked (and it ends with 4)."""
+    """A problem found because the board does not answer (a check that raised BoardUnreachable
+    or made the board give up): the step is not fixed and setup goes on without stopping, so the
+    steps that need the board report themselves as not checked; setup ends with 4."""
 
 
 class _NotChecked(_Unanswered):
-    """A step that needs the board, after pairing found it does not answer: not checked, so
-    not fixed either."""
+    """A step that needs the board, after pairing found it does not answer: not checked."""
 
 
 # How a verb's failure ends it: the exit code of the first kind of error that matches.
@@ -711,10 +711,12 @@ class _Session:
         is only checked: `up` fails when it is not ready, naming every such step that is not (the
         fix steps listed before the first one still run).
 
-        With `fix`, it stops at the first step left with a problem (its fix failed or did not
-        make it ready, or it has no fix) and lists the later steps as NOT RUN, so no step runs
-        on one that is not ready. A step that was not checked because the board does not answer
-        does not stop it, nor does an `up` check-only step, which `up` names with the others."""
+        With `fix`, it stops at the first step whose fix failed or did not make it ready, or
+        whose problem is a gate's (`ReportOnly.gate`), and lists the later steps as NOT RUN, so no
+        step runs on one that is not ready. Other report steps are reported and setup goes on. A
+        step whose check found the board not answering is neither fixed nor a stop (the steps
+        after it that need the board say "not checked"), nor is an `up` check-only step, which
+        `up` names with the others."""
         only = self.args.only
         left = False
         not_ready: list[str] = []  # up: the check-only steps that are not ready
@@ -735,7 +737,7 @@ class _Session:
             step_ctx = self._step_context(ctx, step)
             problem = self._check(step_ctx, step)
             if problem is not None and fix:
-                if isinstance(problem, _NotChecked):
+                if isinstance(problem, _Unanswered):
                     ctx.log_setup(f"{step.name}: {problem.message}")
                 elif check_only:
                     not_ready.append(f"{step.name} is not ready ({problem.message})")
@@ -759,7 +761,12 @@ class _Session:
                 f"[README.md, Requirements: {problem.readme}]"
             )
             left = True
-            if fix and not isinstance(problem, _Unanswered) and not check_only:
+            if (
+                fix
+                and not isinstance(problem, _Unanswered)
+                and not check_only
+                and (step.fixable or getattr(step, "gate", False))
+            ):
                 later = [s for s in self.demo.steps[index + 1 :] if self._selected(s)]
                 self._say_stopped(ctx, step, later)
                 break
@@ -782,7 +789,9 @@ class _Session:
         self.host.say(stopped)
         ctx.log_setup(stopped)
         for step in later:
-            self.host.say(f"  NOT RUN {step.name}")
+            line = f"  {'NOT RUN':<9} {step.name}"
+            self.host.say(line)
+            ctx.log_setup(line.strip())
 
     def _step_context(self, ctx: Context, step: Step) -> Context:
         """The context a step runs with: its role's, the first role's by default and for HOST."""
@@ -816,7 +825,14 @@ class _Session:
     def _fix(self, ctx: Context, step: Step, problem: Problem) -> Problem | None:
         try:
             step.fix(ctx)
-        except (StepFailed, CommandFailed, BoardUnreachable, OSError, UnsafeDelete) as error:
+        except (
+            StepFailed,
+            CommandFailed,
+            BoardError,
+            BoardUnreachable,
+            OSError,
+            UnsafeDelete,
+        ) as error:
             self.board_silent = self.board_silent or isinstance(error, BoardUnreachable)
             reason, readme, state = str(error), problem.readme, problem.state
         else:

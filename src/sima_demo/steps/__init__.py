@@ -81,11 +81,14 @@ def long_command_name(name: str, kind: str) -> str:
 
 class ReportOnly:
     """A step that setup cannot fix: it only reports what it finds. A subclass gives the `name`,
-    the `readme` section its problems point to and `check(ctx)`."""
+    the `readme` section its problems point to and `check(ctx)`. A problem of a step with
+    `gate = True` stops `setup` there (the steps after it are NOT RUN); otherwise `setup` reports
+    it and goes on."""
 
     name: str
     readme: str
     fixable = False
+    gate = False
 
     def fix(self, ctx: Context) -> None:
         raise StepFailed(f"setup cannot fix the {self.name} step")

@@ -166,7 +166,7 @@ step that needed it.
 
 | Command | What it does |
 |---|---|
-| `./demo.py setup [--check] [--only STEP[,STEP]]` | Runs every step's check and fixes what is missing, except optional steps (below), and stops at the first step that is left with a problem (its fix failed, or it has none): it prints `setup stopped at STEP: the steps after it did not run`, lists each later step as `NOT RUN STEP` and exits 1, so no step runs on one that is not ready; `--only` runs exactly the steps named, optional ones included, and an unknown name is a usage error. `--check` changes nothing and takes no lock (so it also runs beside another command): it checks every step and lists what is missing, with the README section that explains it, and exits 0 when all is ready. Both exit 4 when a board does not answer (the pairing step found it, or another step), and `up` too when its setup stops there; `up`'s setup stops at a failed step the same way, before any part starts. |
+| `./demo.py setup [--check] [--only STEP[,STEP]]` | Runs every step's check and fixes what is missing, except optional steps (below), and stops at the first step whose fix failed (or did not make it ready) or whose report-only problem belongs to a gate: it prints `setup stopped at STEP: the steps after it did not run`, lists each later step as `NOT RUN STEP` (on screen and in setup.log) and exits 1, so no step runs on one that is not ready. The library's `baseline` and `pairing` are gates; every other report step (`insight`, `source`, a demo's own) is reported and setup goes on, so a machine can be prepared without a camera streaming. A step whose check found the board not answering is not fixed and does not stop setup: the steps after it that need the board say `not checked`; `--only` runs exactly the steps named, optional ones included, and an unknown name is a usage error. `--check` changes nothing and takes no lock (so it also runs beside another command): it checks every step and lists what is missing, with the README section that explains it, and exits 0 when all is ready. Both exit 4 when a board does not answer (the pairing step found it, or another step), and `up` too when its setup stops there; `up`'s setup stops at a failed step the same way, before any part starts; its `in_up="check"` steps are only checked and reported together as one error (`X is not ready ...: run ./demo.py setup`), also before any part starts. |
 | `./demo.py up` | Runs setup, starts the demo's parts in order (the app, for `Demo(name, app)`), each once the one before is ready, and prints the page's address. Up again while the demo runs changes nothing; a part that is gone, or whose settings, copied checkout or configuration changed since, is stopped and started again, and so is every part after it. When a part does not come up, `up` stops the parts it started, the last first, and exits 5 (4 when a board stopped answering). |
 | `./demo.py down` | Stops what `up` started, the last part first. Nothing up is no error. When a board does not answer, `down` stops the other parts, keeps that board's parts in its record, says the demo may still run there and exits 4. |
 | `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`, and its restarts) and per node it watches, and the page's address; exit 0 when all are `OK`. |
@@ -585,6 +585,10 @@ class Camera(ReportOnly):
             return None
         return Problem("no camera at /dev/video0: plug it in", self.readme)
 ```
+
+Setup reports such a problem and goes on with the steps after it. A report step that must block
+them (one the later steps are built on) says `gate = True`: setup then stops there and lists the
+later steps as `NOT RUN`. The library's `baseline` and `pairing` are gates.
 
 A step with a line of its own in `./demo.py status` needs a class: one with a `name` and a
 `status(ctx)` that returns `OK` or what is wrong in a few words (a `StatusPart`), given in `steps`

@@ -485,8 +485,9 @@ def test_setup_reports_what_it_cannot_fix(world: World):
         "[README.md, Requirements: Pairing]",
         f"  missing   insight: Insight does not answer at {HOST_IP} "
         "[README.md, Requirements: Insight]",
-        "setup stopped at insight: the steps after it did not run",
-        "  NOT RUN model",
+        "  missing   model: model could not be made ready: the download failed "
+        "(./demo.py logs setup) [README.md, Requirements: Model]",
+        "setup stopped at model: the steps after it did not run",
     ]
     assert "setup is not complete" in result.err
 
@@ -519,8 +520,7 @@ def test_a_report_only_step_is_reported_and_never_fixed(world: World):
     result = world.run(demo, "setup")
     assert result.code == 1
     assert result.lines == [
-        "  missing   cable: the camera is not plugged in [README.md, Requirements: Camera]",
-        "setup stopped at cable: the steps after it did not run",
+        "  missing   cable: the camera is not plugged in [README.md, Requirements: Camera]"
     ]
     log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
     assert "cable: the camera is not plugged in (setup cannot fix this)\n" in log
@@ -581,25 +581,89 @@ def test_setup_stops_after_failed_fix(world: World):
         "  missing   b: b could not be made ready: no network (./demo.py logs setup) "
         "[README.md, Requirements: B]",
         "setup stopped at b: the steps after it did not run",
-        "  NOT RUN c",
+        "  NOT RUN   c",
     ]
     log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
     assert "setup stopped at b: the steps after it did not run\n" in log
 
 
+class Gate(Cable):
+    name = "gate"
+    gate = True
+
+
 def test_setup_stops_after_report_only_problem(world: World):
-    demo = Demo("demo-template", "tracker_demo", steps=[Cable()])
+    demo = Demo("demo-template", "tracker_demo", steps=[Gate()])
     calls: list[str] = []
     three_steps(demo, calls, b_fix=lambda: None)
     result = world.run(demo, "setup")
     assert result.code == 1
     assert calls == []  # no later check or fix ran
     assert result.lines[-4:] == [
-        "setup stopped at cable: the steps after it did not run",
-        "  NOT RUN a",
-        "  NOT RUN b",
-        "  NOT RUN c",
+        "setup stopped at gate: the steps after it did not run",
+        "  NOT RUN   a",
+        "  NOT RUN   b",
+        "  NOT RUN   c",
     ]
+
+
+def test_non_gate_report_does_not_stop(world: World):
+    demo = Demo("demo-template", "tracker_demo", steps=[Cable()])
+    calls: list[str] = []
+    three_steps(demo, calls, b_fix=lambda: None)
+    result = world.run(demo, "setup")
+    assert result.code == 1  # the camera is still missing
+    assert calls == [
+        "check a",
+        "fix a",
+        "check a",
+        "check b",
+        "fix b",
+        "check b",
+        "check c",
+        "fix c",
+        "check c",
+    ]
+    assert "setup stopped" not in result.out and "NOT RUN" not in result.out
+
+
+def test_baseline_and_pairing_are_gates():
+    from sima_demo.steps.board import baseline, pairing
+
+    assert pairing().gate and baseline().gate
+    assert ReportOnly.gate is False
+
+
+def test_a_fixable_step_whose_check_finds_the_board_silent_is_not_fixed(world: World):
+    demo = Demo("demo-template", "tracker_demo", steps=[])
+    calls: list[str] = []
+
+    @demo.step("net", readme="Net").check
+    def net(ctx: Context) -> str | None:
+        return None if ctx.remote.answers() else "the board is silent"
+
+    @demo.step("net").fix
+    def reach(ctx: Context) -> None:
+        calls.append("fix net")
+
+    three_steps(demo, calls, b_fix=lambda: None)
+    world.fake.unreachable = True
+    result = world.run(demo, "setup")
+    assert result.code == 4
+    assert "fix net" not in calls and "setup stopped" not in result.out
+    assert "  missing   net: the board is silent" in result.out
+
+
+def test_setup_stop_lists_the_optional_rule_and_logs_not_run(world: World):
+    demo = Demo("demo-template", "tracker_demo", steps=[])
+    calls: list[str] = []
+    three_steps(demo, calls, b_fix=fail_b)
+    long_step(demo, calls, ready_at=world.checkout / "built", optional=True)
+    result = world.run(demo, "setup")
+    assert result.code == 1 and result.lines[-1] == "  NOT RUN   c"
+    assert "NOT RUN   build" not in result.out
+    log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
+    assert "NOT RUN   c\n" in log
 
 
 def test_setup_stop_lists_only_the_steps_it_would_have_run(world: World):
@@ -608,10 +672,11 @@ def test_setup_stop_lists_only_the_steps_it_would_have_run(world: World):
     three_steps(demo, calls, b_fix=fail_b)
     long_step(demo, calls, ready_at=world.checkout / "built", optional=True)
     result = world.run(demo, "setup", "--only", "a,b,c")
-    assert result.code == 1 and "  NOT RUN c" in result.lines and "NOT RUN build" not in result.out
+    assert result.code == 1 and "  NOT RUN   c" in result.lines
+    assert "NOT RUN   build" not in result.out
     assert world.run(demo, "setup", "--only", "b,c").lines[-2:] == [
         "setup stopped at b: the steps after it did not run",
-        "  NOT RUN c",
+        "  NOT RUN   c",
     ]
 
 
@@ -638,7 +703,7 @@ def test_up_stops_before_parts(world: World):
     assert result.code == 1
     assert calls == ["check a", "fix a", "check a", "check b", "fix b"]
     assert "setup stopped at b: the steps after it did not run" in result.lines
-    assert "  NOT RUN c" in result.lines
+    assert "  NOT RUN   c" in result.lines
     assert "demo.py: setup is not complete" in result.err
     assert world.started() == [] and not world.up_file.exists()
 
@@ -691,16 +756,12 @@ def test_setup_log_has_each_run_and_what_its_fixes_did(world: World):
         "model: model could not be made ready: the download failed (./demo.py logs setup)\n" in log
     )
     parts.download_fails = False
-    assert world.run(demo, "up").code == 0
+    parts.insight.up = False
+    assert world.run(demo, "up").code == 1
     log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
     assert f"./demo.py up on {TARGET}:22\n" in log
     assert "model: fixed\n" in log
-    assert world.run(demo, "down").code == 0
-    parts.insight.up = False
-    assert world.run(demo, "setup").code == 1
-    log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
     assert f"insight: Insight does not answer at {HOST_IP} (setup cannot fix this)\n" in log
-    assert "setup stopped at insight: the steps after it did not run\n" in log
 
 
 def test_a_fix_runs_its_tools_with_their_output_in_the_setup_log(world: World):

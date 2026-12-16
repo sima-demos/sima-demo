@@ -389,8 +389,11 @@ def test_setup_reports_what_it_cannot_fix(rig: Rig):
         f"  missing   insight: Insight does not answer at {INSIGHT_URL}: is the SDK container's "
         "Insight running? (insight-admin status) [README.md, Requirements: Insight]" in result.out
     )
-    assert "setup stopped at insight: the steps after it did not run\n" in result.out
-    assert "  NOT RUN source\n" in result.out and "  missing   source" not in result.out
+    assert (
+        "  missing   source: Insight's source src1 is unknown: put a camera or a clip on it and "
+        "start it (Insight, Streaming) [README.md, Requirements: Video source]" in result.out
+    )
+    assert "NOT RUN" not in result.out
 
 
 def test_wrong_neat_and_a_stopped_source(rig: Rig):
@@ -854,7 +857,7 @@ def test_an_old_node_is_replaced_by_demo_shs_own(rig: Rig):
     assert rig.calls("curl -fsSL --max-time 300 -o")[0].endswith(
         f"https://nodejs.org/dist/v{NODE_VERSION}/{NODE_STEM}.tar.xz"
     )
-    assert "  NOT RUN page\n" in result.out and not rig.calls("npm")
+    assert "  NOT RUN   page\n" in result.out and not rig.calls("npm")
     assert not (rig.checkout / ".demo" / "tools" / f"{NODE_STEM}.tar.xz").exists()
 
 

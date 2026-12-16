@@ -34,6 +34,7 @@ STRIP_QUOTES = shlex.quote("'\"")  # tr's set: both quote characters
 class _Pairing(ReportOnly):
     name = "pairing"
     readme = "Pairing"
+    gate = True
 
     def check(self, ctx: Context) -> Problem | None:
         if ctx.remote.answers():
@@ -142,6 +143,7 @@ def key_values(text: str) -> dict[str, str]:
 class _Baseline(ReportOnly):
     name = "baseline"
     readme = "Board"
+    gate = True
     buildinfo = BUILDINFO  # a seam for tests
 
     def __init__(
