@@ -407,8 +407,10 @@ Beyond those folder rules, a delete on the board refuses, and deletes nothing, w
   from the resolved `$HOME` up to `/` (this also catches a symlink or bind mount of them);
 - the board's mount table (`/proc/self/mountinfo`) lists a mount point at the path or below it,
   a bind mount from the same filesystem included, or cannot be read;
-- `find -xdev` finds a second device inside the path, or `-samefile` finds `$HOME` or a folder
-  above it (but `/`) inside it, on the path's own filesystem (a bind mount of them inside it).
+- `find -xdev` finds a folder on a second device inside the path, or `-samefile` finds `$HOME` or
+  a folder above it (but `/`) inside it, on the path's own filesystem (a bind mount of them inside
+  it). Only folders count: on an overlay filesystem, as a board's root can be, a file reports the
+  device of the layer it lies in, not the overlay's.
 
 `rm` then runs with `--one-file-system`, so it does not delete into another filesystem mounted
 below the path (it fails there instead). What these checks need on the board is listed under

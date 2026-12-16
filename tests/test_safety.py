@@ -318,7 +318,8 @@ def test_board_delete_command_is_exactly_this():
     mount_inside = refuse("a mount point lies inside it: not deleting")
     find_and_delete = (
         f'sima_demo_found="$({{ find {p} -xdev \\( \\( "$@" \\) -printf \'home\\n\' -quit '
-        f"\\) -o -printf '%D\\n' 2>/dev/null || echo failed; }} | sort -u)\"; "
+        f"\\) -o \\( -type d -o -samefile {p} \\) -printf '%D\\n' 2>/dev/null || echo failed; "
+        f'}} | sort -u)"; '
         f'case "$sima_demo_found" in "") {failed};; *failed*) {failed};; '
         f"*home*) {holds_home};; *[!0-9]*) {mount_inside};; "
         f"*) rm -rf --one-file-system -- {p};; esac"
@@ -770,6 +771,31 @@ def test_a_mount_point_inside_the_path_deletes_nothing_on_the_board(
         tmp_path, command, home, top, find="#!/bin/sh\nprintf '2049\\n2049\\n'\n"
     )
     assert calls == [f"{root}/app"]  # one device, however many entries: the stubbed rm
+
+
+# GNU find on an overlay filesystem (a board's root): a folder reports the overlay's device, any
+# other file the device of the layer it lies in. The real find runs with %D read as %y.
+OVERLAY_FIND = (
+    "#!/bin/sh\n"
+    """for a; do shift; [ "$a" = '%D\\n' ] && a='%y\\n'; set -- "$@" "$a"; done\n"""
+    f"""{GNU_FIND} "$@" | /usr/bin/sed 's/^d$/25/; s/^[a-z]$/26/'\n"""
+)
+
+
+@pytest.mark.parametrize("name", ["app", "app/file"])
+def test_a_tree_on_an_overlay_reaches_the_stubbed_rm(
+    tmp_path: Path, symlinked_home: Path, name: str
+):
+    top = symlinked_home
+    home, root = f"{top}/home/sima", f"{top}/var/home/sima/sima-demo/x"
+    (Path(root) / "app" / "sub").mkdir()
+    (Path(root) / "app" / "file").write_text("a file\n")
+    (Path(root) / "app" / "sub" / "other").write_text("another\n")
+    target = f"{root}/{name}"  # a folder holding files, or a file
+    command = board_delete_command(target, root, home=home)
+    calls, stderr = run_with_stubbed_rm(tmp_path, command, home, top, find=OVERLAY_FIND)
+    assert (calls, stderr) == ([target], "")
+    assert (Path(root) / "app" / "file").is_file()  # the stub only recorded it
 
 
 # The board's mount table: the command reads a fake one in place of /proc/self/mountinfo, so it

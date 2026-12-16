@@ -322,7 +322,10 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
       nothing;
     - one `find` (GNU: `-xdev`, `-samefile`, `-printf`, `-quit`) over the tree at `path`, on its
       own filesystem, finds none of those folders but `/` (no bind mount of them inside it) and
-      one device only (no mount point inside it). A `find` or `sort` that fails deletes nothing.
+      `path` and its folders on one device only (no mount point inside it). Not its other files:
+      on an overlay filesystem (a board's root) a file reports the device of the layer it lies
+      in, a folder the overlay's; a file that is a mount point is in the mount table. A `find`
+      or `sort` that fails deletes nothing.
       `rm` then also stays on that filesystem (`--one-file-system`);
     - neither `$HOME` nor its resolved form is `path` or inside it, and neither is `root` (once
       resolved) or inside it.
@@ -361,8 +364,9 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
         "*) sima_demo_up=;; esac; done; "
     )
     # Last, one find over the tree at the path, on its own filesystem: `home` when it holds one
-    # of those folders (a bind mount of $HOME or above it), else each entry's device, which
-    # `-xdev` still gives for a mount point itself. `sort -u` leaves one line per device, so
+    # of those folders (a bind mount of $HOME or above it), else the device of the path and of
+    # each folder, which `-xdev` still gives for a mount point itself (not of the other files:
+    # an overlay's differ, see above). `sort -u` leaves one line per device, so
     # anything but one device number is a mount inside (a newline is no digit). A find that
     # fails (or lacks -samefile or -printf) adds `failed`; no output at all (no sort) fails too.
     holds_home = refuse("the folder holds $HOME under another path (a bind mount): not deleting")
@@ -372,7 +376,8 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
     )
     find_and_delete = (
         f'sima_demo_found="$({{ find {target} -xdev \\( \\( "$@" \\) -printf \'home\\n\' -quit '
-        f"\\) -o -printf '%D\\n' 2>/dev/null || echo failed; }} | sort -u)\"; "
+        f"\\) -o \\( -type d -o -samefile {target} \\) -printf '%D\\n' 2>/dev/null "
+        f'|| echo failed; }} | sort -u)"; '
         f'case "$sima_demo_found" in "") {find_failed};; *failed*) {find_failed};; '
         f"*home*) {holds_home};; *[!0-9]*) {mount_inside};; "
         f"*) rm -rf --one-file-system -- {target};; esac"
