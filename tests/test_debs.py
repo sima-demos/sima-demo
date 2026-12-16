@@ -22,6 +22,7 @@ import pytest
 from test_safety import SHELLS, run_board_command
 
 from sima_demo import Command, Demo, Part
+from sima_demo.boards import Board
 from sima_demo.readiness import SECTION
 from sima_demo.remote import Completed
 from sima_demo.safety import (
@@ -56,7 +57,7 @@ B = Pinned(f"{ORIGIN}/colcon_0.15_all.deb", sha("colcon"))
 PACKAGES = {"ros-x": "1.0-1", "colcon": "0.15.2"}
 
 
-def context(tmp_path: Path, step, fake: FakeBoard, **demo_options):
+def context(tmp_path: Path, step, fake: FakeBoard, board: Board | None = None, **demo_options):
     demo = Demo(
         "d",
         parts=[Part("stack", "board", Command("run"))],
@@ -64,7 +65,7 @@ def context(tmp_path: Path, step, fake: FakeBoard, **demo_options):
         checkout=False,
         **demo_options,
     )
-    return make_context(demo, tmp_path / "checkout", fake=fake)
+    return make_context(demo, tmp_path / "checkout", fake=fake, board=board)
 
 
 def at(pin: Pinned) -> str:
@@ -157,7 +158,7 @@ def test_installed_names_every_mismatch(tmp_path: Path, versions, held, message,
 APT = (
     "DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "
     "--allow-change-held-packages -o Dpkg::Options::=--force-confdef "
-    "-o Dpkg::Options::=--force-confold"
+    "-o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300"
 )
 PATHS = f"{at(A)} {at(B)}"
 MANUAL = f"sudo {APT} {PATHS} && sudo apt-mark hold ros-x"
@@ -197,6 +198,110 @@ def test_install_runs_apt_with_the_fetched_paths(tmp_path: Path, monkeypatch):
     assert commands.index("sudo -n true") > max(
         index for index, text in enumerate(commands) if PROBE in text
     )
+
+
+def test_pinned_install_has_lock_timeout(tmp_path: Path, monkeypatch):
+    step = installed_step()
+    fake = FakeBoard()
+    fetched(fake, A, B)
+    ctx = context(tmp_path, step, fake)
+    runs = recording(monkeypatch, ctx)
+    step.fix(ctx)
+    assert "-o DPkg::Lock::Timeout=300 " in runs[0][1]
+
+
+UPDATE = "sudo -n apt-get update"
+ARCHIVE = "apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=300"
+
+
+def archive_step(**changes):
+    return installed_step(archive=["python3-colcon-core", "python3-dev"], **changes)
+
+
+def test_archive_packages_checked_any_version(tmp_path: Path):
+    step = archive_step()
+    fake = FakeBoard()
+    versions = {"ros-x": "ii 1.0-1", "colcon": "ii 0.15.2", "python3-dev": "hi 3.13.5-1"}
+    fake.on("dpkg-query", respond=dpkg_board(tmp_path, versions, ["ros-x"]))
+    assert step.check(context(tmp_path, step, fake)) == Problem(
+        "python3-colcon-core not installed", "ROS", state="outdated"
+    )
+    both = dict(versions, **{"python3-colcon-core": "ii 9.9"})
+    fake = FakeBoard()
+    fake.on("dpkg-query", respond=dpkg_board(tmp_path, both, ["ros-x"]))
+    assert step.check(context(tmp_path, step, fake)) is None
+    nothing = FakeBoard()
+    nothing.on("dpkg-query", respond=dpkg_board(tmp_path, {}, []))
+    only = debs_installed(
+        "ros", [A], packages={"ros-x": "1.0-1"}, archive=["python3-dev"], readme="ROS"
+    )
+    problem = only.check(context(tmp_path, only, nothing))
+    assert problem is not None and problem.state == "missing"
+
+
+def test_archive_install_commands(tmp_path: Path, monkeypatch):
+    step = archive_step()
+    fake = FakeBoard()
+    fetched(fake, A, B)
+    fake.on("dpkg-query", respond=dpkg_board(tmp_path, {"python3-dev": "ii 1"}, []))
+    ctx = context(tmp_path, step, fake)
+    runs = recording(monkeypatch, ctx)
+    step.fix(ctx)
+    ((_, script, _),) = runs
+    lines = script.splitlines()
+    assert lines[1] == (
+        f"sudo -n {APT} {PATHS} && sudo -n apt-mark hold ros-x && {UPDATE} "
+        f"&& sudo -n {ARCHIVE} python3-colcon-core"
+    )  # only what is missing, updated once
+    assert script.count("apt-get update") == 1
+
+
+def test_archive_install_by_hand_when_sudo_needs_a_password(tmp_path: Path):
+    step = archive_step()
+    fake = FakeBoard()
+    fetched(fake, A, B)
+    fake.on("dpkg-query", respond=dpkg_board(tmp_path, {}, []))
+    fake.on("sudo -n true", returncode=1)
+    ctx = context(tmp_path, step, fake)
+    with pytest.raises(StepFailed, match="sudo apt-get update && sudo " + re.escape(ARCHIVE)):
+        step.fix(ctx)
+
+
+def test_archive_install_when_nothing_is_missing_runs_no_apt_update(tmp_path: Path, monkeypatch):
+    step = archive_step()
+    fake = FakeBoard()
+    fetched(fake, A, B)
+    done = {"python3-dev": "ii 1", "python3-colcon-core": "ii 1"}
+    fake.on("dpkg-query", respond=dpkg_board(tmp_path, done, []))
+    ctx = context(tmp_path, step, fake)
+    runs = recording(monkeypatch, ctx)
+    step.fix(ctx)
+    assert "apt-get update" not in runs[0][1]
+    assert "--no-install-recommends" not in runs[0][1]
+
+
+def test_archive_offline_refuses(tmp_path: Path, monkeypatch):
+    step = archive_step()
+    fake = FakeBoard()
+    fake.on("dpkg-query", respond=dpkg_board(tmp_path, {}, []))
+    board = Board(host="10.0.0.9", offline=True)
+    ctx = context(tmp_path, step, fake, board)
+    runs = recording(monkeypatch, ctx)
+    with pytest.raises(StepFailed) as raised:
+        step.fix(ctx)
+    assert str(raised.value) == (
+        f"python3-colcon-core, python3-dev are not installed and the board {board.ssh_target} "
+        "is offline: install them by hand (ROS)"
+    )
+    assert runs == []
+
+
+@pytest.mark.parametrize(
+    "archive", ["python3-dev", ["Bad"], ["x;rm"], ["-flag"], [""], [3], ["ros-x"]]
+)
+def test_archive_names_are_checked(archive):
+    with pytest.raises(ValueError):
+        installed_step(archive=archive)
 
 
 def test_install_without_holds_holds_nothing(tmp_path: Path, monkeypatch):
@@ -241,7 +346,7 @@ def test_debs_from_a_function_of_the_context(tmp_path: Path, monkeypatch):
     ctx = context(tmp_path, step, fake)
     runs = recording(monkeypatch, ctx)
     step.fix(ctx)
-    assert runs[0][1].endswith(f"--force-confold {at(A)}")
+    assert runs[0][1].endswith(f"--force-confold -o DPkg::Lock::Timeout=300 {at(A)}")
     wrong = debs_installed("ros", lambda ctx: ["x"], packages={"ros-x": "1"}, readme="ROS")
     with pytest.raises(StepFailed, match="the debs of ros: .*list of Pinned"):
         wrong.fix(context(tmp_path, wrong, FakeBoard()))

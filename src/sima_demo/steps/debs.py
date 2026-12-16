@@ -52,6 +52,17 @@ INSTALL = (
     "Dpkg::Options::=--force-confdef",  # changed config files: the default, else the old one
     "-o",
     "Dpkg::Options::=--force-confold",
+    "-o",
+    "DPkg::Lock::Timeout=300",  # wait for a lock another apt (an update service) holds
+)
+ARCHIVE_UPDATE = ("apt-get", "update")
+ARCHIVE_INSTALL = (
+    "apt-get",
+    "install",
+    "-y",
+    "--no-install-recommends",
+    "-o",
+    "DPkg::Lock::Timeout=300",
 )
 INSTALL_PROGRESS = "^(Unpacking|Setting up) "  # apt's lines setup prints
 UNPACK_PROGRESS = "^unpacking "  # _sysroot.py's lines setup prints
@@ -101,6 +112,7 @@ class _DebsInstalled:
         debs: Debs,
         packages: Mapping[str, str],
         hold: Sequence[str],
+        archive: Sequence[str],
         readme: str,
         role: str | None,
         in_up: str,
@@ -121,11 +133,27 @@ class _DebsInstalled:
                 f"hold names {', '.join(unchecked)}, which packages does not: hold only packages "
                 "whose version the step checks"
             )
+        if isinstance(archive, str) or not isinstance(archive, Sequence):
+            raise ValueError(f"archive is a list of package names, not {archive!r}")
+        self.archive = tuple(dict.fromkeys(deb_name(package) for package in archive))
+        if both := [package for package in self.archive if package in self.packages]:
+            raise ValueError(
+                f"archive names {', '.join(both)}, which packages has: a package is pinned "
+                "to a version or taken from the archive in any version, not both"
+            )
         self.readme = readme
         self.role = role
 
+    def _archive_missing(self, ctx: Context) -> list[str]:
+        """The archive packages not installed (`dpkg-query` status `ii` or `hi`)."""
+        if not self.archive:
+            return []
+        out = ctx.remote.run(deb_versions_command(self.archive), check=False).stdout
+        versions = key_values(out)
+        return [package for package in self.archive if f"deb:{package}" not in versions]
+
     def check(self, ctx: Context) -> Problem | None:
-        command = deb_versions_command(self.packages)
+        command = deb_versions_command([*self.packages, *self.archive])
         if self.hold:
             command += f"; apt-mark showhold 2>/dev/null | awk '{{print \"{HELD}\" $0}}'"
         out = ctx.remote.run(command, check=False).stdout
@@ -140,19 +168,32 @@ class _DebsInstalled:
             have = versions.get(f"deb:{package}")
             if have != wanted:
                 found.append(f"{package} {have or 'not installed'}, wanted {wanted}")
+        found += [
+            f"{package} not installed"
+            for package in self.archive
+            if f"deb:{package}" not in versions
+        ]
         found += [f"{package} not held" for package in self.hold if package not in held]
         if not found:
             return None
-        some = any(f"deb:{package}" in versions for package in self.packages)
+        some = any(f"deb:{package}" in versions for package in [*self.packages, *self.archive])
         return Problem("; ".join(found), self.readme, state="outdated" if some else "missing")
 
     def fix(self, ctx: Context) -> None:
+        missing = self._archive_missing(ctx)
+        if missing and ctx.board.offline:
+            raise StepFailed(
+                f"{', '.join(missing)} are not installed and the board {ctx.board.ssh_target} "
+                f"is offline: install them by hand ({self.readme})"
+            )
         pins = _pins(self.name, self.debs, ctx)
         paths = list(ctx.fetch_to_board(pins).values())
         commands = [shlex.join([*INSTALL, *paths])]
         if self.hold:
             commands.append(shlex.join(["apt-mark", "hold", *self.hold]))
-        packages = ", ".join(self.packages)
+        if missing:
+            commands += [shlex.join(ARCHIVE_UPDATE), shlex.join([*ARCHIVE_INSTALL, *missing])]
+        packages = ", ".join([*self.packages, *missing])
         if ctx.remote.run("sudo -n true", check=False).returncode != 0:
             by_hand = " && ".join(f"sudo {command}" for command in commands)
             raise StepFailed(
@@ -161,8 +202,9 @@ class _DebsInstalled:
             )
         ctx.say(f"  installing {packages} on the board")
         # The sums in the text: other files under the same names are another run.
+        inputs = {"debs": _sums(pins)} | ({"archive": " ".join(missing)} if missing else {})
         script = [
-            f"# debs_installed {self.name} {inputs_hash({'debs': _sums(pins)})}",
+            f"# debs_installed {self.name} {inputs_hash(inputs)}",
             " && ".join(f"sudo -n {command}" for command in commands),
         ]
         ctx.run_long(self.name, "\n".join(script), progress=INSTALL_PROGRESS)
@@ -174,6 +216,7 @@ def debs_installed(
     *,
     packages: Mapping[str, str],
     hold: Sequence[str] = (),
+    archive: Sequence[str] = (),
     readme: str,
     role: str | None = None,
     in_up: str = "check",
@@ -189,12 +232,22 @@ def debs_installed(
     --allow-change-held-packages -o Dpkg::Options::=--force-confdef -o
     Dpkg::Options::=--force-confold <the files>` and `sudo -n apt-mark hold <hold>`; apt takes
     what the files depend on from the board's package sources, and may change other held
-    packages too. When the board user cannot use
+    packages too. The apt install of the files waits up to 300 s for a dpkg lock (`-o
+    DPkg::Lock::Timeout=300`).
+
+    `archive` names packages (Debian package names, not in `packages`) installed from the board's
+    configured Debian archive in any version: each must be installed (`dpkg-query` status `ii` or
+    `hi`), else the check says it is missing. The fix, for those missing only, adds `sudo -n
+    apt-get update` and `sudo -n apt-get install -y --no-install-recommends -o
+    DPkg::Lock::Timeout=300 <the names>` after the files. An offline board (`offline = true`)
+    with archive packages missing fails with the names to install by hand.
+
+    When the board user cannot use
     sudo without a password, it fails with the commands to run on the board by hand instead.
     `up` only checks it unless `in_up="fix"` (it needs sudo and may take long). Its problems
     point to the README section `readme`; `role` is the role whose board it installs on
     (default: the first)."""
-    return _DebsInstalled(name, debs, packages, hold, readme, role, in_up)
+    return _DebsInstalled(name, debs, packages, hold, archive, readme, role, in_up)
 
 
 class _DebsUnpacked(BoardFolder):
