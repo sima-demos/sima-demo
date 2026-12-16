@@ -804,6 +804,14 @@ def test_an_up_of_a_demo_that_needs_no_host_address_comes_up_without_one(world: 
     assert result.code == 0, result.out + result.err
     [started] = world.started()
     assert "DEMO_HOST_ADDRESS='' " in started
+    assert result.err == (  # said once, with what to do
+        f"DEMO_HOST_ADDRESS is empty: this host's address as {TARGET}:22 reaches it is unknown; "
+        "a part that needs it: give it as host_address in the setup (setups.toml) or as "
+        "CONTAINER_HOST_IP in the pairing\n"
+    )
+    world.clear_calls()
+    again = world.run(demo, "up")  # an up that keeps the part says it again, once
+    assert again.code == 0 and again.err == result.err and world.started() == []
 
 
 def test_a_look_the_board_does_not_answer_while_up_waits_is_no_failure(world: World):

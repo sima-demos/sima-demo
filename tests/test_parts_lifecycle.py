@@ -17,6 +17,7 @@ from stack_world import (
     IMAGE,
     NODES,
     PAGE,
+    PAIRING,
     TARGET,
     World,
     stack_demo,
@@ -67,6 +68,17 @@ def test_up_starts_host_then_board_and_records_both(world: World):
     assert container.env["DEMO_PORT"] == "8090"
     assert container.env["DEMO_BOARD_BOARD_ADDRESS"] == BOARD_IP
     assert world.clock.slept >= 3  # the nodes stayed ready for LogLines' hold
+
+
+def test_an_unknown_host_address_is_said_once_for_all_parts(world: World):
+    pairing = Path(world.environ["HOME"]) / ".devkit-sync.rc"
+    pairing.write_text(PAIRING.replace(f"export CONTAINER_HOST_IP={HOST_IP}\n", ""))
+    result = world.run(stack_demo(), "up")  # the board's $SSH_CLIENT says nothing either
+    assert result.code == 0, result.out + result.err
+    [line] = result.err.splitlines()  # two parts, one line
+    assert line.startswith(f"DEMO_HOST_ADDRESS is empty: this host's address as {TARGET}:22 ")
+    assert "DEMO_HOST_ADDRESS='' " in world.started[0]
+    assert world.docker.containers[CONTAINER].env["DEMO_HOST_ADDRESS"] == ""
 
 
 def test_up_again_keeps_both_when_nothing_changed(world: World):

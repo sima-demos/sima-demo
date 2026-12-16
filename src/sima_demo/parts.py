@@ -79,7 +79,8 @@ ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # What `part_variables` gives every start itself: its mark, where it writes, the page's port.
 MARKS = ("DEMO_INSTANCE", "DEMO_PART", "DEMO_PORT", "DEMO_STATE_DIR", "PYTHONPATH")
 # What the library gives every part of a run (`library_env`): the setup and the addresses.
-LIBRARY_ENV = ("DEMO_SETUP", "DEMO_HOST_ADDRESS")
+HOST_ADDRESS_ENV = "DEMO_HOST_ADDRESS"  # this host's address as the part's board reaches it
+LIBRARY_ENV = ("DEMO_SETUP", HOST_ADDRESS_ENV)
 LIBRARY_ENV_PREFIXES = ("DEMO_BOARD_", "DEMO_HOST_")  # DEMO_BOARD_<ROLE>_ADDRESS and kin
 # The mark of a long board command (`Context.run_long`): `DEMO_LONG=<demo>:<name>`.
 LONG_MARK = "DEMO_LONG"
@@ -476,14 +477,14 @@ def library_env(ctx: Context) -> dict[str, str]:
     this host's address as that board reaches it and each role's board address for data
     (`DEMO_BOARD_<ROLE>_ADDRESS`). The host's address may ask the board; one it cannot tell is
     empty here, since few parts need it (`ctx.host_address` itself raises for a step or `env`
-    that does)."""
+    that does), and `up` says so once."""
     try:
         host_address = ctx.host_address
     except BoardError:
         host_address = ""
     return {
         "DEMO_SETUP": "" if ctx.setup is None else ctx.setup.name,
-        "DEMO_HOST_ADDRESS": host_address,
+        HOST_ADDRESS_ENV: host_address,
         **{
             f"DEMO_BOARD_{role.upper()}_ADDRESS": board.data_address
             for role, board in ctx.boards.items()

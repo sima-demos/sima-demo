@@ -75,6 +75,7 @@ from sima_demo.lifecycle import (
 )
 from sima_demo.names import NAME
 from sima_demo.parts import (
+    HOST_ADDRESS_ENV,
     HOST_PART_STATE,
     LOGS_KEYWORD,
     Command,
@@ -863,15 +864,24 @@ class _Session:
         checkout = copy_fingerprint(self.host.checkout, COPY_EXCLUDES) if copied else None
         pushed = {role: checkout if role in copied else None for role in roles}
         envs, fingerprints = {}, {}
+        unknown: dict[str, Board] = {}  # the boards whose view of this host's address is unknown
         for part in self.demo.parts:
             where = self._context_of(ctx, part)
             envs[part.name] = self._env(where, part)
+            if not envs[part.name][HOST_ADDRESS_ENV]:
+                unknown[where.role] = where.board
             try:
                 fingerprints[part.name] = part_fingerprint(
                     where, part, envs[part.name], pushed.get(part.where)
                 )
             except StepFailed as error:
                 raise Failed(str(error)) from error
+        if unknown:
+            self.host.warn(
+                f"{HOST_ADDRESS_ENV} is empty: this host's address as {describe_boards(unknown)} "
+                "reaches it is unknown; a part that needs it: give it as host_address in the "
+                "setup (setups.toml) or as CONTAINER_HOST_IP in the pairing"
+            )
         by_name = {part.name: part for part in recorded}
         kept = 0
         for part in self.demo.parts:

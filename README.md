@@ -778,7 +778,7 @@ detached in a session of its own (every part starts so), with:
 | `DEMO_PORT` | The page's port (`page_port`), on the page's part only. |
 | `DEMO_STATE_DIR` | The folder the part may write to; its log is `logs/<part>.log` there. On a board the checkout's `.demo/app` (nfs) or the board folder's `state` (copy, none); for a host part the checkout's `.demo/host`. |
 | `DEMO_SETUP` | The setup's name, empty without one. |
-| `DEMO_HOST_ADDRESS` | This host's address as the part's board reaches it (`ctx.host_address`, below). |
+| `DEMO_HOST_ADDRESS` | This host's address as the part's board reaches it (`ctx.host_address`, below). Empty when it cannot be found; `up` then says so once, with what to do: `host_address` in the setup, or `CONTAINER_HOST_IP` in the pairing. |
 | `DEMO_BOARD_<ROLE>_ADDRESS` | Each role's board address for data (`link_address`, else its address). |
 | `PYTHONPATH` | The board-side base first, then what the board had (a `PythonApp` only). |
 | what `env` returns | The demo's own, and a `Command`'s or `Container`'s own `env`: a name of letters, digits and `_`, none of the above and none starting with `DEMO_BOARD_` or `DEMO_HOST_`. |
