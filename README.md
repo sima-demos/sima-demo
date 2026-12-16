@@ -51,8 +51,10 @@ A `demo.py` written for sima-demo 0.2 keeps working: `Demo(name, app, ...)` is a
 the board app. What a demo's author and its users notice:
 
 - **Exit codes.** A board that does not answer is 4 (it was 1), a part that did not come up (in
-  `up` or `selftest`) is 5 (it was 1), Docker not usable is 6. 0, 1, 2 and 130 keep their meaning
-  (see [The verbs](#the-verbs)).
+  `up` or `selftest`) is 5 (it was 1), Docker not usable is 6. A board that cannot be resolved
+  (no pairing and no `--board`, a `--board` that is no valid address, a boards file that cannot be
+  read) is a configuration error, 2 (it was 1). 0, 1, 2 and 130 keep their meaning otherwise (see
+  [The verbs](#the-verbs)).
 - **A failed `up` stops what it started.** 0.2 left an app that missed `up_timeout_s` running; now
   `up` stops the parts it started in that run, the last first. An app whose first start (a model
   load, a cold cache) comes close to its `up_timeout_s` needs a larger one.

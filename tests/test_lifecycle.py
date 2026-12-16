@@ -2722,6 +2722,44 @@ def test_a_multi_role_demo_without_a_setup_names_the_boards_it_needs(world: Worl
     assert world.fake.remote_commands == []
 
 
+@pytest.mark.parametrize("verb", ["setup", "up", "selftest"])
+@pytest.mark.parametrize("case", ["no board", "bad --board", "broken boards.toml", "ssh -G fails"])
+def test_a_board_that_cannot_be_resolved_is_a_configuration_error_exit_2(
+    world: World, verb: str, case: str
+):
+    demo, _ = make_demo(world)
+    args: tuple[str, ...] = ()
+    if case == "no board":
+        world.pairing.unlink()  # the test's own pairing file: no board, no --board
+        says = "no board: DEVKIT_SYNC_DEVKIT_IP is not set in "
+    elif case == "bad --board":
+        args, says = ("--board", "sima@bad host"), "--board: 'bad host' is not a valid host"
+    elif case == "broken boards.toml":
+        (world.checkout / "boards.toml").write_text("broken [")
+        args, says = ("--board", "lab"), "cannot read the boards file "
+    else:
+        world.fake.on("ssh -G lab-host", returncode=255, stderr="ssh: bad configuration option\n")
+        args, says = ("--board", "lab-host"), "ssh -G lab-host failed with exit status 255"
+    result = world.run(demo, verb, *args)
+    assert result.code == 2, result.out + result.err
+    [line] = result.err.splitlines()
+    assert line.startswith("demo.py: ") and says in line
+    assert "./demo.py --help" not in line  # a configuration error, not a usage error
+    assert world.fake.remote_commands == []
+
+
+def test_board_errors_from_a_record_or_at_runtime_stay_exit_1(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    assert world.run(demo, "up").code == 0
+    data = json.loads(world.up_file.read_text())
+    data["boards"]["board"]["board"]["host"] = "bad host"
+    world.up_file.write_text(json.dumps(data))
+    status = world.run(demo, "status")
+    assert status.code == 1 and "is damaged" in status.err and "--help" not in status.err
+    # at runtime: test_an_up_whose_host_address_is_unusable_fails_before_it_starts (exit 1)
+
+
 def test_logs_of_a_v1_copy_mode_record_come_from_its_board(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)

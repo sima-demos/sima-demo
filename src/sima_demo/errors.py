@@ -1,7 +1,20 @@
 """How a verb fails: the exceptions whose class sets the exit code. They live apart from `demo`,
 which uses them, so the modules `demo` builds on can raise them."""
 
-__all__ = ["DockerUnavailable", "ExitError", "Failed", "NotUp", "Unreachable"]
+__all__ = [
+    "ConfigurationError",
+    "DockerUnavailable",
+    "ExitError",
+    "Failed",
+    "NotUp",
+    "Unreachable",
+]
+
+
+class ConfigurationError(Exception):
+    """The configuration a verb resolves its boards from is wrong (no board, a `--board` that
+    names none, a boards file that cannot be read); the message says what (exit 2, as a usage
+    error, but without pointing to `--help`)."""
 
 
 class Failed(Exception):

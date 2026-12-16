@@ -49,7 +49,14 @@ from sima_demo.context import (
     demo_code,
     refuse_a_given_demo_folder,
 )
-from sima_demo.errors import DockerUnavailable, ExitError, Failed, NotUp, Unreachable
+from sima_demo.errors import (
+    ConfigurationError,
+    DockerUnavailable,
+    ExitError,
+    Failed,
+    NotUp,
+    Unreachable,
+)
 from sima_demo.host_parts import (
     container_name,
     container_state,
@@ -161,7 +168,7 @@ class _NotChecked(Problem):
 
 # How a verb's failure ends it: the exit code of the first kind of error that matches.
 EXIT_CODES: tuple[tuple[type[Exception] | tuple[type[Exception], ...], int], ...] = (
-    (UsageError, EXIT_USAGE),
+    ((UsageError, ConfigurationError), EXIT_USAGE),
     ((Unreachable, BoardUnreachable), EXIT_UNREACHABLE),
     (NotUp, EXIT_NOT_UP),
     (DockerUnavailable, EXIT_DOCKER),
@@ -502,7 +509,7 @@ class Demo:
             code = exit_code(error)
             if code is None:
                 raise
-            if code == EXIT_USAGE:
+            if isinstance(error, UsageError):
                 if not argv:
                     print(USAGE, end="", file=host.err)
                 print(f"demo.py: {error} (./demo.py --help)", file=host.err)
@@ -586,7 +593,9 @@ class _Session:
 
     def _resolve(self) -> Resolved:
         """The setup and each role's board of this run (setup and up): from `--setup`,
-        `--board`, demo.local.toml's setup and setups.toml, else the pairing."""
+        `--board`, demo.local.toml's setup and setups.toml, else the pairing. A board that
+        cannot be resolved (none, a `--board` or setup that names none, a boards file that
+        cannot be read) is a configuration error (exit 2)."""
         env = self.host.environ
         resolve = partial(
             resolve_board,
@@ -595,14 +604,17 @@ class _Session:
             env=env,
             runner=self.host.runner,
         )
-        return resolve_roles(
-            self.demo.roles,
-            setup_arg=self.args.setup,
-            board_args=self.args.boards,
-            local_setup=self.local.setup,
-            setups=load_setups(self.host.checkout / SETUPS_FILE, self.demo.roles),
-            resolve=resolve,
-        )
+        try:
+            return resolve_roles(
+                self.demo.roles,
+                setup_arg=self.args.setup,
+                board_args=self.args.boards,
+                local_setup=self.local.setup,
+                setups=load_setups(self.host.checkout / SETUPS_FILE, self.demo.roles),
+                resolve=resolve,
+            )
+        except BoardError as error:
+            raise ConfigurationError(str(error)) from error
 
     def _context(self, resolved: Resolved, settings: Mapping[str, str]) -> Context:
         """The context of the demo's first role, where the app runs."""
