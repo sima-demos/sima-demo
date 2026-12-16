@@ -163,7 +163,12 @@ GONE_IMAGE = "gone"
 GONE_COMMAND = ":"
 
 
-class _NotChecked(Problem):
+class _Unanswered(Problem):
+    """A problem found because the board does not answer: setup goes on, so the steps that need
+    the board report themselves as not checked (and it ends with 4)."""
+
+
+class _NotChecked(_Unanswered):
     """A step that needs the board, after pairing found it does not answer: not checked, so
     not fixed either."""
 
@@ -704,7 +709,12 @@ class _Session:
         Optional steps run only when `--only` names them (`--check` lists the others as
         SKIPPED); with `--only`, only the named steps run. In `up`, a step with `in_up="check"`
         is only checked: `up` fails when it is not ready, naming every such step that is not (the
-        fix steps listed before the first one still run)."""
+        fix steps listed before the first one still run).
+
+        With `fix`, it stops at the first step left with a problem (its fix failed or did not
+        make it ready, or it has no fix) and lists the later steps as NOT RUN, so no step runs
+        on one that is not ready. A step that was not checked because the board does not answer
+        does not stop it, nor does an `up` check-only step, which `up` names with the others."""
         only = self.args.only
         left = False
         not_ready: list[str] = []  # up: the check-only steps that are not ready
@@ -712,11 +722,9 @@ class _Session:
             now = datetime.now().astimezone().isoformat(timespec="seconds")
             on = describe_boards(ctx.boards)
             ctx.log_setup(f"\n--- {now}: ./demo.py {self.args.verb} on {on}")
-        for step in self.demo.steps:
-            if only and step.name not in only:
-                continue
-            if getattr(step, "optional", False) and step.name not in only:
-                if not fix:
+        for index, step in enumerate(self.demo.steps):
+            if not self._selected(step):
+                if not fix and not only:  # an optional step that --check does not run
                     self.host.say(
                         f"  {'SKIPPED':<9} {step.name} (optional: setup --only {step.name})"
                     )
@@ -751,10 +759,30 @@ class _Session:
                 f"[README.md, Requirements: {problem.readme}]"
             )
             left = True
+            if fix and not isinstance(problem, _Unanswered) and not check_only:
+                later = [s for s in self.demo.steps[index + 1 :] if self._selected(s)]
+                self._say_stopped(ctx, step, later)
+                break
         if not_ready:
             error = Unreachable if self.board_silent else Failed
             raise error(f"{'; '.join(not_ready)}: run ./demo.py setup")
         return left
+
+    def _selected(self, step: Step) -> bool:
+        """Whether this run goes through `step`: the `--only` ones, and an optional step only
+        when `--only` names it."""
+        only = self.args.only
+        if only and step.name not in only:
+            return False
+        return step.name in only or not getattr(step, "optional", False)
+
+    def _say_stopped(self, ctx: Context, failed: Step, later: list[Step]) -> None:
+        """Setup stops at `failed`: no step runs on a step that is not ready."""
+        stopped = f"setup stopped at {failed.name}: the steps after it did not run"
+        self.host.say(stopped)
+        ctx.log_setup(stopped)
+        for step in later:
+            self.host.say(f"  NOT RUN {step.name}")
 
     def _step_context(self, ctx: Context, step: Step) -> Context:
         """The context a step runs with: its role's, the first role's by default and for HOST."""
@@ -769,15 +797,18 @@ class _Session:
     def _check(self, ctx: Context, step: Step) -> Problem | None:
         """`step`'s check; a board that does not answer is noted (setup and up end with 4), also
         when the check only found it so (`ctx.remote.answers()`, as the pairing step asks)."""
+        silent_before = ctx.remote.gave_up
         try:
             problem = step.check(ctx)
             self.board_silent = self.board_silent or ctx.remote.gave_up
+            if problem is not None and ctx.remote.gave_up and not silent_before:
+                return _Unanswered(problem.message, problem.readme, state=problem.state)
             return problem
         except BoardUnreachable as error:
             self.board_silent = True
             if str(error) == NOT_CHECKED:
                 return _NotChecked(NOT_CHECKED, "Pairing")
-            return Problem(str(error), "Pairing")
+            return _Unanswered(str(error), "Pairing")
         except (CommandFailed, StepFailed, OSError) as error:
             readme = getattr(step, "readme", None) or step.name
             return Problem(f"{step.name} could not be checked: {error}", readme)

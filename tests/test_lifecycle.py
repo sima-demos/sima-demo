@@ -485,8 +485,8 @@ def test_setup_reports_what_it_cannot_fix(world: World):
         "[README.md, Requirements: Pairing]",
         f"  missing   insight: Insight does not answer at {HOST_IP} "
         "[README.md, Requirements: Insight]",
-        "  missing   model: model could not be made ready: the download failed "
-        "(./demo.py logs setup) [README.md, Requirements: Model]",
+        "setup stopped at insight: the steps after it did not run",
+        "  NOT RUN model",
     ]
     assert "setup is not complete" in result.err
 
@@ -519,7 +519,8 @@ def test_a_report_only_step_is_reported_and_never_fixed(world: World):
     result = world.run(demo, "setup")
     assert result.code == 1
     assert result.lines == [
-        "  missing   cable: the camera is not plugged in [README.md, Requirements: Camera]"
+        "  missing   cable: the camera is not plugged in [README.md, Requirements: Camera]",
+        "setup stopped at cable: the steps after it did not run",
     ]
     log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
     assert "cable: the camera is not plugged in (setup cannot fix this)\n" in log
@@ -545,6 +546,101 @@ def test_a_step_that_fixes_nothing_is_reported_after_its_fix(world: World):
         "  missing   cats: cats could not be made ready: no cats in cats/ (./demo.py logs setup) "
         "[README.md, Requirements: Cats]" in result.lines
     )
+
+
+def three_steps(demo: Demo, calls: list[str], *, b_fix) -> None:
+    """Steps a, b and c, each not ready until fixed; `b_fix` is b's fix."""
+    made: set[str] = set()
+    for name in ("a", "b", "c"):
+
+        @demo.step(name, readme=name.upper()).check
+        def check(ctx: Context, name: str = name) -> str | None:
+            calls.append(f"check {name}")
+            return None if name in made else f"{name} is missing"
+
+        @demo.step(name).fix
+        def fix(ctx: Context, name: str = name) -> None:
+            calls.append(f"fix {name}")
+            if name == "b":
+                b_fix()
+            made.add(name)
+
+
+def fail_b() -> None:
+    raise StepFailed("no network")
+
+
+def test_setup_stops_after_failed_fix(world: World):
+    demo = Demo("demo-template", "tracker_demo", steps=[])
+    calls: list[str] = []
+    three_steps(demo, calls, b_fix=fail_b)
+    result = world.run(demo, "setup")
+    assert result.code == 1
+    assert calls == ["check a", "fix a", "check a", "check b", "fix b"]
+    assert result.lines[-3:] == [
+        "  missing   b: b could not be made ready: no network (./demo.py logs setup) "
+        "[README.md, Requirements: B]",
+        "setup stopped at b: the steps after it did not run",
+        "  NOT RUN c",
+    ]
+    log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
+    assert "setup stopped at b: the steps after it did not run\n" in log
+
+
+def test_setup_stops_after_report_only_problem(world: World):
+    demo = Demo("demo-template", "tracker_demo", steps=[Cable()])
+    calls: list[str] = []
+    three_steps(demo, calls, b_fix=lambda: None)
+    result = world.run(demo, "setup")
+    assert result.code == 1
+    assert calls == []  # no later check or fix ran
+    assert result.lines[-4:] == [
+        "setup stopped at cable: the steps after it did not run",
+        "  NOT RUN a",
+        "  NOT RUN b",
+        "  NOT RUN c",
+    ]
+
+
+def test_setup_stop_lists_only_the_steps_it_would_have_run(world: World):
+    demo = Demo("demo-template", "tracker_demo", steps=[])
+    calls: list[str] = []
+    three_steps(demo, calls, b_fix=fail_b)
+    long_step(demo, calls, ready_at=world.checkout / "built", optional=True)
+    result = world.run(demo, "setup", "--only", "a,b,c")
+    assert result.code == 1 and "  NOT RUN c" in result.lines and "NOT RUN build" not in result.out
+    assert world.run(demo, "setup", "--only", "b,c").lines[-2:] == [
+        "setup stopped at b: the steps after it did not run",
+        "  NOT RUN c",
+    ]
+
+
+def test_setup_check_reports_all(world: World):
+    demo = Demo("demo-template", "tracker_demo", steps=[])
+    calls: list[str] = []
+    three_steps(demo, calls, b_fix=fail_b)
+    result = world.run(demo, "setup", "--check")
+    assert result.code == 1
+    assert calls == ["check a", "check b", "check c"]
+    assert [line.split(":")[0] for line in result.lines[1:]] == [
+        "  missing   a",
+        "  missing   b",
+        "  missing   c",
+    ]
+
+
+def test_up_stops_before_parts(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    three_steps(demo, calls, b_fix=fail_b)
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert calls == ["check a", "fix a", "check a", "check b", "fix b"]
+    assert "setup stopped at b: the steps after it did not run" in result.lines
+    assert "  NOT RUN c" in result.lines
+    assert "demo.py: setup is not complete" in result.err
+    assert world.started() == [] and not world.up_file.exists()
 
 
 def test_a_demo_step_needs_a_check_and_a_fix_unless_it_only_reports(world: World):
@@ -595,12 +691,16 @@ def test_setup_log_has_each_run_and_what_its_fixes_did(world: World):
         "model: model could not be made ready: the download failed (./demo.py logs setup)\n" in log
     )
     parts.download_fails = False
-    parts.insight.up = False
-    assert world.run(demo, "up").code == 1
+    assert world.run(demo, "up").code == 0
     log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
     assert f"./demo.py up on {TARGET}:22\n" in log
     assert "model: fixed\n" in log
+    assert world.run(demo, "down").code == 0
+    parts.insight.up = False
+    assert world.run(demo, "setup").code == 1
+    log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
     assert f"insight: Insight does not answer at {HOST_IP} (setup cannot fix this)\n" in log
+    assert "setup stopped at insight: the steps after it did not run\n" in log
 
 
 def test_a_fix_runs_its_tools_with_their_output_in_the_setup_log(world: World):
