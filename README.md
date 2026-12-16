@@ -73,13 +73,38 @@ the board app. What a demo's author and its users notice:
   steps for board trees, pinned downloads, Debian packages, colcon workspaces, Docker images and
   long board commands (see [Writing a step](#writing-a-step)).
 
+### 0.3.1
+
+A patch release; everything 0.3.0 exports keeps its name and meaning.
+
+- **Board folders are made only under real folders.** A file or symlink where a folder belongs, and
+  a folder where a file belongs, end in a `sima-demo: ...` message saying what to remove (exit 1);
+  nothing is made through a symlinked parent. A board part's start makes its logs folder only below
+  its layout root, a host part's only below the checkout's `.demo`. The shell-text helpers behind
+  it (`safety.folder_made`, `safety.Place` with `ON_THE_BOARD` and `ON_THIS_HOST`) are for the
+  library's steps, not for demos.
+- **Downloads lie in a folder per sha256** (`<folder>/<sha256>/<name>`, on the board and in
+  `.demo/board-downloads`), so two pins of one name never replace each other
+  (see [downloads](#writing-a-step)). Files a 0.3.0 run left flat stay where they are.
+- **IPv6 boards and host addresses**: `--board`, the boards file, the pairing and a setup's
+  `host_address` take them, `describe` and the library's URLs put them in brackets. New:
+  `boards.url_host`, `boards.rsync_host`, `Board.rsync_target`, `boards.same_address` (see
+  [the app's environment](#the-apps-environment)). The board-side `PageServer` also listens on
+  IPv6.
+- **ROS underlays** inside a built folder count as dependencies, `errors.os_reason` gives an OS
+  error's reason for messages (never `None`), `PartCheck` is documented under [Selftest](#selftest),
+  and `place_base` swaps the new base in without deleting the only whole copy first.
+- **`waiting`** in an app's `health()`: `up` and `status` show what a starting app waits for; the
+  host side reads it as `sima_demo.state.Starting` (see
+  [Saying what the app waits for](#saying-what-the-app-waits-for)).
+
 ## A demo
 
 ```python
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.3.0"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.3.1"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
