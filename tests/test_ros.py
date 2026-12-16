@@ -24,6 +24,7 @@ from sima_demo.safety import (
     UnsafeBoardPath,
     board_remove_files_command,
     board_write_file_command,
+    folder_made,
     refusal,
 )
 from sima_demo.steps import Problem, StepFailed
@@ -292,7 +293,7 @@ def test_fix_runs_colcon_as_a_long_command_with_sources_and_underlays(
     assert chain.startswith(f"{remove} && ")
     same = f"{unchanged(board, 'files', FILES)} && {unchanged(board, 'msgs', MSGS)}"
     assert chain.endswith(f" && {same} && {command} && {same} && {stamp_write(board, value)}")
-    made = chain.index(f"mkdir -- {q(board.ws)} || [ -d {q(board.ws)} ]; }}")
+    made = chain.index(folder_made(str(board.ws), "choose another board folder"))
     assert made < chain.index(f"[ -d {q(board.src)} ] ||") < chain.index(same)
     assert f"{board.src} is not on the board" in chain
     assert reads(board.fake) == [reads(board.fake)[0]]  # one read of the stamps, nothing else

@@ -40,6 +40,7 @@ from sima_demo.remote import (
     BoardUnreachable,
     CommandFailed,
     Completed,
+    _make_folder,
     copy_fingerprint,
 )
 from sima_demo.safety import UnsafeDelete, board_delete_command
@@ -1562,9 +1563,7 @@ def test_checkout_false_copies_nothing_and_probes_nothing(world: World):
     assert not [text for text in texts if text.startswith("test -f")]  # no probe
     copies = [text for text in texts if text.startswith(("rsync -a", "bash -o pipefail"))]
     assert copies == []  # neither the checkout nor the board-side base, which nothing reads
-    made = next(
-        i for i, text in enumerate(texts) if text.startswith(f"mkdir -p -- {BOARD_FOLDER} ")
-    )
+    made = texts.index(_make_folder(BOARD_FOLDER))
     assert made < next(i for i, text in enumerate(texts) if "setsid -f nohup" in text)
     assert not (world.checkout / ".demo" / "board-lib").exists()
     [started] = world.started()
@@ -1609,7 +1608,7 @@ def test_checkout_false_fails_before_the_start_when_its_board_folder_is_no_real_
     demo = board_command_demo(checkout=False)
     ready(world, demo)
     world.fake.on(
-        f"mkdir -p -- {BOARD_FOLDER} ",
+        _make_folder(BOARD_FOLDER),
         returncode=1,
         stderr=f"sima-demo: the board folder {BOARD_FOLDER} is a symlink or inside one\n",
     )

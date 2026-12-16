@@ -21,7 +21,7 @@ from test_safety import run_board_command
 from sima_demo import Command, Demo, Part
 from sima_demo.boards import Board
 from sima_demo.remote import Completed
-from sima_demo.safety import UnsafeBoardPath
+from sima_demo.safety import UnsafeBoardPath, folder_made
 from sima_demo.steps import StepFailed
 from sima_demo.steps.downloads import Pinned, read_pins
 from sima_demo.testing import BOARD_ADDRESS, Call, FakeBoard, make_context, stub_executables
@@ -275,7 +275,7 @@ def test_present_and_verified_files_are_not_fetched(tmp_path: Path):
     # the folder is made below the demo's folder, which must exist; then each file counts when
     # it and its sidecar are files (no symlinks) and the sidecar holds the pinned sum
     assert f"{ROOT} does not exist on the board: run ./demo.py setup" in probe
-    assert f"{{ [ -d {FOLDER} ] || mkdir -- {FOLDER} || [ -d {FOLDER} ]; }}" in probe
+    assert folder_made(FOLDER, "choose another board folder") in probe
     for file in (A, B):
         path, sidecar = f"{FOLDER}/{file.name}", f"{FOLDER}/{file.name}.sha256"
         assert (

@@ -39,6 +39,7 @@ from sima_demo.parts import (
     stop_part,
 )
 from sima_demo.remote import BoardUnreachable, Completed, Remote
+from sima_demo.safety import board_folder_command
 from sima_demo.state import StateError
 from sima_demo.steps import StepFailed
 from sima_demo.testing import BOARD_ADDRESS, Clock, FakeBoard, make_context
@@ -58,9 +59,11 @@ def web_part(**overrides) -> Part:
 
 
 def copy_context(demo: Demo, tmp_path: Path):
-    """A context of the demo's first role whose board folder is `tmp_path/board` (copy mode)."""
+    """A context of the demo's first role whose board folder is `tmp_path/board` (copy mode),
+    there as setup leaves it."""
     ctx = make_context(demo, tmp_path / "checkout")
     ctx.layout = Layout.copy(str(tmp_path / "board"))
+    (tmp_path / "board").mkdir(exist_ok=True)
     return ctx
 
 
@@ -307,7 +310,8 @@ def test_command_start_marks_the_part_and_runs_it_detached_in_the_state_folder(t
 
     text = start_command(ctx, demo.parts[0], INSTANCE, {"CATS": "3"}, started=STARTED)
 
-    assert text.startswith(f"mkdir -p -- {state}/logs || exit 1; cd {state} || exit 1; ")
+    logs = board_folder_command(f"{state}/logs", str(tmp_path / "board"), home=FakeBoard.home)
+    assert text.startswith(f"{logs} || exit 1; cd {state} || exit 1; ")
     assert (
         f"env DEMO_INSTANCE={INSTANCE} DEMO_PART=web CATS=3 DEMO_PORT=8091 "
         f"DEMO_STATE_DIR={state} setsid -f nohup bash -c "
@@ -374,6 +378,72 @@ def test_a_host_command_logs_in_the_checkouts_host_folder(tmp_path):
 
     assert f"cd {folder} || exit 1; " in text
     assert f">> {folder}/logs/bag.log 2>&1" in text
+
+
+@pytest.mark.parametrize("mode", ["copy", "nfs", "none"])
+def test_board_part_start_makes_logs_below_the_layout_root(tmp_path, mode: str):
+    demo = Demo("cats", parts=[web_part()], steps=[])
+    ctx = make_context(demo, tmp_path / "checkout")
+    folder = str(tmp_path / "board")
+    ctx.layout = {
+        "copy": Layout.copy(folder),
+        "nfs": Layout.nfs(str(tmp_path / "checkout")),
+        "none": Layout.none(folder),
+    }[mode]
+
+    text = start_command(ctx, demo.parts[0], INSTANCE, {}, started=STARTED)
+
+    logs = f"{ctx.layout.state_dir}/logs"
+    made = board_folder_command(logs, ctx.layout.root, home=FakeBoard.home)
+    assert text.startswith(f"{made} || exit 1; ")
+    assert "mkdir -p" not in text
+
+
+def host_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """A tmp home (the host user's, for the root checks) and a checkout in it."""
+    home = Path(os.path.realpath(tmp_path)) / "home"
+    checkout = home / "checkout"
+    checkout.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    return home, checkout
+
+
+def test_host_part_start_makes_logs_below_the_checkout(tmp_path, monkeypatch):
+    home, checkout = host_checkout(tmp_path, monkeypatch)
+    demo = Demo("cats", parts=[Part("bag", HOST, Command("echo started"))], steps=[])
+    ctx = make_context(demo, checkout)
+    logs = checkout / ".demo" / "host" / "logs"
+    instance = local_instance()
+
+    text = start_command(ctx, demo.parts[0], instance, {}, started=STARTED)
+
+    made = board_folder_command(str(logs), str(checkout), home=str(home))
+    assert text.startswith(f"{made} || exit 1; ")
+    run_detached(text, tmp_path)
+    [line] = wait_for(logs / "bag.log", 1)
+    wait_gone(instance, "bag")
+    assert line.endswith(" started")
+
+
+@pytest.mark.parametrize("linked", [".demo", ".demo/host"])
+def test_host_part_start_makes_nothing_through_a_symlinked_state_folder(
+    tmp_path, monkeypatch, linked: str
+):
+    """The start is refused before it starts anything: no process, nothing made outside."""
+    _, checkout = host_checkout(tmp_path, monkeypatch)
+    outside = Path(os.path.realpath(tmp_path)) / "outside"
+    outside.mkdir()
+    (checkout / linked).parent.mkdir(parents=True, exist_ok=True)
+    (checkout / linked).symlink_to(outside)
+    demo = Demo("cats", parts=[Part("bag", HOST, Command("echo started"))], steps=[])
+    ctx = make_context(demo, checkout)
+
+    text = start_command(ctx, demo.parts[0], local_instance(), {}, started=STARTED)
+    done = subprocess.run(["sh", "-c", text], capture_output=True, text=True, check=False)
+
+    assert done.returncode == 1
+    assert f"sima-demo: {checkout}/{linked} on the board is a symlink or inside one" in done.stderr
+    assert os.listdir(outside) == []
 
 
 def test_a_shell_function_that_gives_no_text_is_a_step_failure_naming_the_part(tmp_path):

@@ -15,7 +15,7 @@ import shlex
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol
 
 from sima_demo.boards import Board, BoardError, check_board
@@ -24,7 +24,9 @@ from sima_demo.safety import (
     board_delete_command,
     check_delete_root,
     check_home,
+    folder_made,
     real_folder_test,
+    refusal,
     swap_command,
 )
 
@@ -285,16 +287,26 @@ def shell_python(python: str) -> str:
 
 
 def _make_folder(root: str) -> str:
-    """A board command that makes the board folder `root`, and fails when it is not a real
-    folder (a symlink, or inside one)."""
-    symlinked = shlex.quote(
+    """A board command that makes the board folder `root` (an absolute path) and the folders
+    above it that are missing, and fails when it is not a real folder (a symlink, or inside
+    one). Each missing folder is made only in a parent that resolves to exactly itself, so
+    nothing is made through a symlink; a file in the way is refused, saying so. The folders
+    that are there are checked at once, by the last test of `root` itself."""
+    symlinked = refusal(
         f"sima-demo: the board folder {root} is a symlink or inside one: set its real path as "
         "this board's folder in the boards file"
     )
-    return (
-        f"mkdir -p -- {shlex.quote(root)} && if {real_folder_test(root)}; then true; "
-        f"else printf '%s\\n' {symlinked} >&2; false; fi"
-    )
+    made, parent = [], "/"
+    for part in PurePosixPath(root).parts[1:]:
+        path = posixpath.join(parent, part)
+        q = shlex.quote(path)
+        in_real_parent = f"[ -e {q} ] || [ -L {q} ] || {real_folder_test(parent)}"
+        made += [
+            f"{{ {in_real_parent} || {{ {symlinked}; }}; }}",
+            folder_made(path, "choose another folder for this board in the boards file"),
+        ]
+        parent = path
+    return f"{' && '.join(made)} && if {real_folder_test(root)}; then true; else {symlinked}; fi"
 
 
 def board_folder_state(remote: Remote, folder: str) -> FolderState:

@@ -26,11 +26,13 @@ from sima_demo.context import Context, Layout
 from sima_demo.long_commands import _Long, _start
 from sima_demo.readiness import SECTION
 from sima_demo.remote import Completed
+from sima_demo.safety import folder_made
 from sima_demo.steps import StepFailed
 from sima_demo.testing import Call, FakeBoard, make_context
 
 FOLDER = "/home/sima/sima-demo/cats"  # the demo's board folder (copy mode)
 LOGS = f"{FOLDER}/state/logs"
+ANOTHER_FOLDER = "choose another board folder"  # what a file in the way of a folder asks
 SCRIPT = "colcon build --packages-up-to 'my pkg' && echo \"done: $HOME\""
 HEADER = b"\n--- 2026-12-16 10:00:00: ./demo.py setup starts build\n"  # a start's log line
 SUFFIXES = (
@@ -193,12 +195,12 @@ def test_the_check_and_the_start_happen_under_the_lock(tmp_path):
     assert "mkdir -p" not in start and f"mkdir -- {FOLDER} " not in start
     order = [
         f"{{ [ -e {FOLDER} ] || [ -L {FOLDER} ] || ",  # the demo's folder is not made
-        f"{{ [ -d {FOLDER}/state ] || mkdir -- {FOLDER}/state || [ -d {FOLDER}/state ]; }}",
-        f"{{ [ -d {LOGS} ] || mkdir -- {LOGS} || [ -d {LOGS} ]; }} && {REAL_LOGS} || exit 1",
+        folder_made(f"{FOLDER}/state", ANOTHER_FOLDER),
+        f"{folder_made(LOGS, ANOTHER_FOLDER)} && {REAL_LOGS} || exit 1",
         "flock -w 30 9",
         f"cat -- {LOGS}/build.pid",  # does its wrapper run?
         REMOVAL,  # the files of the run before, partial ones too
-        f"{LOGS}/build.script.partial",
+        f"> {LOGS}/build.script.partial",  # its new script, written
         "setsid -f nohup",
         f"9>> {LOGS}/build.lock",
     ]

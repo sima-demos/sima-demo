@@ -27,7 +27,7 @@ from fakes import Call, FakeBoard, HostTools
 
 from sima_demo import Command, Context, Demo, Host, Part, StepFailed
 from sima_demo.boards import Board
-from sima_demo.remote import Completed
+from sima_demo.remote import Completed, _make_folder
 from sima_demo.steps.board import baseline, checkout, neat, pairing
 from sima_demo.steps.insight import INSIGHT_URL, insight, insight_slot, slot_codec, source
 from sima_demo.steps.models import hf_models, model_browser, release_models
@@ -289,7 +289,7 @@ def copy_mode(rig: Rig, *, folder: str = "missing") -> None:
 
     rig.fake.on("test -f", returncode=1)
     rig.fake.on("then echo missing", respond=answer)
-    rig.fake.on(f"mkdir -p -- {BOARD_FOLDER}", respond=make)
+    rig.fake.on(_make_folder(BOARD_FOLDER), respond=make)
 
 
 def tree(folder: Path) -> list[str]:
@@ -497,8 +497,8 @@ def test_a_checkout_outside_the_workspace(rig: Rig):
     rig.clear_calls()
     result = rig.run(demo, "setup")
     assert result.code == 0, result.out + result.err
-    made = [command for command in rig.fake.remote_commands if command.startswith("mkdir -p")]
-    assert len(made) == 1 and "cd -P" in made[0]
+    made = [command for command in rig.fake.remote_commands if "mkdir" in command]
+    assert made == [_make_folder(BOARD_FOLDER)]
     assert not [argv for argv in rig.fake.host_commands if argv[0] in ("rsync", "bash")]
     assert f"  ok        checkout (copy to {BOARD_FOLDER})\n" in (
         rig.run(demo, "setup", "--check").out
@@ -516,7 +516,7 @@ def test_a_board_folder_that_is_not_a_real_folder_is_reported(rig: Rig):
     )
     result = rig.run(demo, "setup")
     assert result.code == 1
-    assert "  missing   checkout: checkout could not be made ready: `mkdir -p -- " in result.out
+    assert "  missing   checkout: checkout could not be made ready: `{ [ -e /home ] " in result.out
     assert "sima-demo: the board folder is a symlink or inside one" in result.out
 
 

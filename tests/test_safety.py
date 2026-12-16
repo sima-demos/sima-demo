@@ -27,6 +27,7 @@ from sima_demo.safety import (
     check_mounts,
     check_tree,
     choose_delete_root,
+    folders_below,
     guarded_delete,
     swap_command,
 )
@@ -1301,7 +1302,16 @@ def test_board_remove_files_command_removes_named_files_once_the_folder_is_real(
     )
     real = f'[ "$(CDPATH= cd -P {BOARD_FOLDER} 2>/dev/null && pwd -P)" = {BOARD_FOLDER} ]'
     assert command.startswith(f"if {real}; then ")
-    assert f"then rm -f -- {BOARD_FOLDER}/a.deb.sha256 '{BOARD_FOLDER}/a b.part'; else " in command
+    no_folders = (
+        f"then {{ [ ! -d {BOARD_FOLDER}/a.deb.sha256 ] || [ -L {BOARD_FOLDER}/a.deb.sha256 ] || "
+        f"{{ printf '%s\\n' 'sima-demo: {BOARD_FOLDER}/a.deb.sha256 is a folder, not a file: "
+        "remove it' >&2; false; }; } && "
+        f"{{ [ ! -d '{BOARD_FOLDER}/a b.part' ] || [ -L '{BOARD_FOLDER}/a b.part' ] || "
+        f"{{ printf '%s\\n' 'sima-demo: {BOARD_FOLDER}/a b.part is a folder, not a file: "
+        "remove it' >&2; false; }; } && "
+    )
+    assert no_folders in command  # every name checked, before anything is removed
+    assert f"&& rm -f -- {BOARD_FOLDER}/a.deb.sha256 '{BOARD_FOLDER}/a b.part'; else " in command
     assert command.endswith(" is a symlink or inside one' >&2; false; fi")
     assert command.count("rm ") == 1 and "rm -r" not in command
 
@@ -1393,12 +1403,22 @@ def test_board_write_file_command_is_exactly_this():
             "writing through it; remove it' >&2; false; }; }"
         )
 
-    stamps = f"{{ [ -d {STAMPS} ] || mkdir -- {STAMPS} || [ -d {STAMPS} ]; }} && {real(STAMPS)}"
+    in_the_way = (
+        f"printf '%s\\n' 'sima-demo: {STAMPS} on the board is not a folder: remove it, or choose "
+        "another board folder' >&2; false"
+    )
+    stamps = (
+        f"{{ [ -d {STAMPS} ] || mkdir -- {STAMPS} 2>/dev/null || [ -d {STAMPS} ] || "
+        f"if [ -e {STAMPS} ] || [ -L {STAMPS} ]; then {in_the_way}; else mkdir -- {STAMPS}; fi; }} "
+        f"&& {real(STAMPS)}"
+    )
     links = f"{no_link(f'{STAMP}.partial')} && {no_link(STAMP)}"
     stale = (
-        f'if [ "$(CDPATH= cd -P {STAMPS} 2>/dev/null && pwd -P)" = {STAMPS} ]; then rm -f -- '
-        f"{STAMP}.partial; else printf '%s\\n' 'sima-demo: refusing to remove files in {STAMPS} "
-        "on the board: it is a symlink or inside one' >&2; false; fi"
+        f'if [ "$(CDPATH= cd -P {STAMPS} 2>/dev/null && pwd -P)" = {STAMPS} ]; then '
+        f"{{ [ ! -d {STAMP}.partial ] || [ -L {STAMP}.partial ] || {{ printf '%s\\n' "
+        f"'sima-demo: {STAMP}.partial is a folder, not a file: remove it' >&2; false; }}; }} && "
+        f"rm -f -- {STAMP}.partial; else printf '%s\\n' 'sima-demo: refusing to remove files in "
+        f"{STAMPS} on the board: it is a symlink or inside one' >&2; false; fi"
     )
     move = f"mv -f -T -- {STAMP}.partial {STAMP}"
     assert board_write_file_command(STAMP, BOARD_ROOT, home=BOARD_HOME, printf_value=VALUE) == (
@@ -1623,3 +1643,101 @@ def test_a_folder_made_by_another_command_at_the_same_moment_is_no_failure(
     )
     assert (status, calls, stderr) == (0, [], "")
     assert (root / "state" / "logs").is_dir()
+
+
+ANOTHER_FOLDER = "choose another board folder"  # what a file in the way of a board folder asks
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_folders_below_makes_missing_folders(
+    tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str
+):
+    home, root, _ = board_root
+    command = " && ".join(folders_below(str(root), f"{root}/a/b/c"))
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, tools=("mkdir",), shell=SHELLS[shell]
+    )
+    assert (status, calls, stderr) == (0, [], "")
+    assert (root / "a" / "b" / "c").is_dir()
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("in_the_way", ["file", "dangling symlink"])
+def test_folders_below_refuses_a_file_in_the_way(
+    tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str, in_the_way: str
+):
+    home, root, outside = board_root
+    if in_the_way == "file":
+        (root / "a").write_text("a file\n")
+    else:
+        (root / "a").symlink_to(outside / "missing")
+    command = " && ".join(folders_below(str(root), f"{root}/a/b"))
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, tools=("mkdir",), shell=SHELLS[shell]
+    )
+    assert status != 0 and calls == []
+    assert stderr.splitlines()[-1] == (
+        f"sima-demo: {root}/a on the board is not a folder: remove it, or {ANOTHER_FOLDER}"
+    )
+    assert "mkdir:" not in stderr
+    assert sorted(os.listdir(root)) == ["a", "s"] and os.listdir(outside) == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may make folders in a read-only folder")
+def test_folders_below_says_why_mkdir_failed(tmp_path: Path, board_root: tuple[Path, Path, Path]):
+    """A folder that cannot be made for another reason than something in the way gets mkdir's
+    own message, not the refusal of a file in the way."""
+    home, root, _ = board_root
+    locked = root / "locked"
+    locked.mkdir(mode=0o555)
+    try:
+        command = " && ".join(folders_below(str(root), f"{locked}/x"))
+        status, calls, stderr = run_board_command(
+            tmp_path, command, str(home), tmp_path, deletes=0, tools=("mkdir",)
+        )
+    finally:
+        locked.chmod(0o755)  # the test's own folder, so pytest can clean up
+    assert status != 0 and calls == []
+    assert "mkdir:" in stderr and "Permission denied" in stderr
+    assert "not a folder" not in stderr
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_remove_files_refuses_a_folder(
+    tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str
+):
+    """Run with `rm` recorded, not run: a folder at one of the names is refused before anything
+    is removed, the files before it in the list too."""
+    home, root, _ = board_root
+    folder = root / "x"
+    (folder / "f.partial").mkdir(parents=True)
+    (folder / "f.partial" / "keep").write_text("keep me\n")
+    (folder / "a.part").write_text("a file\n")
+    command = board_remove_files_command(
+        str(folder), ["a.part", "f.partial"], str(root), home=str(home)
+    )
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, shell=SHELLS[shell]
+    )
+    assert status != 0 and calls == []
+    assert stderr.splitlines()[-1] == (
+        f"sima-demo: {folder}/f.partial is a folder, not a file: remove it"
+    )
+    assert (folder / "f.partial" / "keep").read_text() == "keep me\n"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_remove_files_removes_a_symlink_to_a_folder(
+    tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str
+):
+    """`rm -f` removes the link itself, never the folder it points to: no refusal. Run with
+    `rm` recorded, not run."""
+    home, root, outside = board_root
+    folder = root / "x"
+    folder.mkdir()
+    (folder / "f.partial").symlink_to(outside)
+    command = board_remove_files_command(str(folder), ["f.partial"], str(root), home=str(home))
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, shell=SHELLS[shell]
+    )
+    assert (status, calls, stderr) == (0, [f"PATH rm -f -- {folder}/f.partial"], "")

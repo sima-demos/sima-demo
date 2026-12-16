@@ -16,13 +16,14 @@ import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from sima_demo.boards import BoardError, describe
 from sima_demo.context import HOST_STATE, demo_code
 from sima_demo.names import PART_NAME
 from sima_demo.remote import Completed, shell_python
-from sima_demo.safety import no_symlink
+from sima_demo.safety import board_folder_command, no_symlink
 from sima_demo.state import APP_PART, HOST, StateError, check_instance
 from sima_demo.steps import StepFailed
 from sima_demo.steps._files import checkout_file
@@ -533,7 +534,8 @@ def start_command(
     in a session of its own, with `part_variables` (`env` is the demo's, the part's own and the
     library's). A PythonApp runs in the checkout's `board` folder, its log getting a header line
     with `started` (the up's start) and the board; a Command runs in its state folder, its log
-    lines carrying the epoch second they were written at.
+    lines carrying the epoch second they were written at. Its log's folder is made first, only
+    through real folders (`_logs_folder_command`).
 
     The part starts with `detached_command`."""
     if isinstance(part.run, Container):
@@ -543,7 +545,7 @@ def start_command(
     state = variables["DEMO_STATE_DIR"]
     assignments = [f"{name}={q(value)}" for name, value in variables.items()]
     log = part_log(ctx, part)
-    start = [f"mkdir -p -- {q(state + '/logs')} || exit 1"]
+    start = [f"{_logs_folder_command(ctx, part)} || exit 1"]
     if isinstance(part.run, PythonApp):
         board = ctx.for_role(part.where)
         header = f"--- {started}: ./demo.py up on {describe(board.board)}"
@@ -559,6 +561,19 @@ def start_command(
         text = f"bash -c {q(rendered_shell(ctx, part))} 2>&1 | {STAMP_LINES}"
     start.append(detached_command(assignments, text, log))
     return "; ".join(start)
+
+
+def _logs_folder_command(ctx: Context, part: Part) -> str:
+    """The shell text that makes the folder of `part`'s log (`board_folder_command`): below its
+    board's layout root (the root of board deletes), or below the checkout for a host part,
+    only through folders that resolve to exactly themselves. Raises UnsafeDelete when the
+    folder is not strictly inside that root, or the root is or holds the home folder of the
+    user it runs as."""
+    logs = f"{part_state_dir(ctx, part)}/logs"
+    if part.where == HOST:
+        return board_folder_command(logs, str(ctx.checkout), home=str(Path.home()))
+    board = ctx.for_role(part.where)
+    return board_folder_command(logs, board.layout.root, home=board.remote.home())
 
 
 def detached_command(assignments: Sequence[str], text: str, log: str) -> str:

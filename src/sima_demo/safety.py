@@ -295,15 +295,27 @@ def root_present(root: str, missing: str) -> list[str]:
     return [f"{{ [ -e {q} ] || [ -L {q} ] || {{ {absent}; }}; }}", real_folder(root)]
 
 
+def folder_made(path: str, instead: str) -> str:
+    """A board command that makes the folder `path` when it is missing (its parent must be
+    there). Anything else at `path` (a file, a symlink to no folder) ends in a refusal: remove
+    it, or `instead`. A folder another command made at the same moment is no failure; a `mkdir`
+    that fails for another reason (no permission, a full disk) runs once more to say why."""
+    q = shlex.quote(path)
+    in_the_way = refusal(f"sima-demo: {path} on the board is not a folder: remove it, or {instead}")
+    return (
+        f"{{ [ -d {q} ] || mkdir -- {q} 2>/dev/null || [ -d {q} ] || "
+        f"if [ -e {q} ] || [ -L {q} ]; then {in_the_way}; else mkdir -- {q}; fi; }}"
+    )
+
+
 def folders_below(root: str, folder: str) -> list[str]:
     """Board commands that make each folder below `root` down to `folder` (when `folder` lies
-    below it), each checked to resolve to exactly itself before anything is made in it. A
-    folder another command made at the same moment is no failure."""
+    below it), each checked to resolve to exactly itself before anything is made in it
+    (`folder_made`: a file in the way is refused, saying so)."""
     made, path = [], root
     for part in PurePosixPath(folder).relative_to(root).parts:
         path = f"{path}/{part}"
-        q = shlex.quote(path)
-        made += [f"{{ [ -d {q} ] || mkdir -- {q} || [ -d {q} ]; }}", real_folder(path)]
+        made += [folder_made(path, "choose another board folder"), real_folder(path)]
     return made
 
 
@@ -360,8 +372,10 @@ def board_write_file_command(
     (`folders_below`). Then neither `<path>.partial` nor `path` may be a symlink (a write
     through one could reach outside the root). A stale partial file is removed
     (`board_remove_files_command`: `rm -f`, which never writes to it: it may be a hard link of
-    a file elsewhere) and the new one is created with noclobber (`set -C`, in a subshell), so a
-    partial file that is still there is never written into.
+    a file elsewhere; a folder there is refused) and the new one is created with noclobber
+    (`set -C`, in a subshell), which refuses an existing regular file. A fifo or device made at
+    `<path>.partial` between the `rm -f` and the create would be opened: only a concurrent
+    writer in the demo's own folder could make one, and it could change the target anyway.
     `path` and `root` get the string checks of `check_board_path` (with `home` the board user's
     home), and `path` must lie in a folder inside `root`, not in `root` itself; they, or both or
     neither way of giving the content, raise UnsafeDelete or ValueError before any text is
@@ -548,7 +562,8 @@ def board_remove_files_command(folder: str, names: Iterable[str], root: str, *, 
     """A POSIX shell command that removes the single files `<folder>/<name>` on the board, each
     of `names`, with `rm -f` (which removes no folder, and nothing a symlink points to), only
     once `folder` resolves to exactly itself (no symlink in or above it); else a refusal that
-    fails. A file that is not there is no failure.
+    fails. A file that is not there is no failure; a folder at one of the names is refused,
+    naming it, before anything is removed.
 
     `folder` gets the string checks of `check_board_path` against `root` (strictly inside it,
     with `home` the board user's home), and each name must be one file name: not empty, `.` or
@@ -571,12 +586,24 @@ def board_remove_files_command(folder: str, names: Iterable[str], root: str, *, 
             raise UnsafeDelete(
                 f"refusing to remove files in {checked!r}: {name!r} is not one file name"
             )
-    files = " ".join(shlex.quote(f"{checked}/{name}") for name in names)
+    paths = [f"{checked}/{name}" for name in names]
+    no_folders = " && ".join(_no_folder(path) for path in paths)
+    files = " ".join(shlex.quote(path) for path in paths)
     refused = refusal(
         f"sima-demo: refusing to remove files in {checked} on the board: it is a symlink or "
         "inside one"
     )
-    return f"if {real_folder_test(checked)}; then rm -f -- {files}; else {refused}; fi"
+    return (
+        f"if {real_folder_test(checked)}; then {no_folders} && rm -f -- {files}; else {refused}; fi"
+    )
+
+
+def _no_folder(path: str) -> str:
+    """A board command: `path` is no folder, else a refusal that fails. A symlink to a folder
+    passes: `rm -f` removes the link, never the folder."""
+    q = shlex.quote(path)
+    refused = refusal(f"sima-demo: {path} is a folder, not a file: remove it")
+    return f"{{ [ ! -d {q} ] || [ -L {q} ] || {{ {refused}; }}; }}"
 
 
 def paths_meet(a: str, b: str) -> bool:

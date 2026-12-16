@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from fakes import FakeBoard
+from test_safety import SHELLS
 
 from sima_demo.boards import Board, BoardError
 from sima_demo.remote import (
@@ -20,6 +21,7 @@ from sima_demo.remote import (
     Remote,
     RsyncTransfer,
     TarTransfer,
+    _make_folder,
     board_folder,
     choose_transfer,
     copy_fingerprint,
@@ -288,6 +290,85 @@ def test_the_board_folder_is_made_with_its_parents(tmp_path: Path):
     assert stat.S_ISDIR(os.stat(folder).st_mode)
 
 
+def run_make_folder(root: Path, shell: str = "dash") -> subprocess.CompletedProcess:
+    """`_make_folder(root)` run for real in `shell`: it only tests and makes folders, here in
+    a test's tmp_path."""
+    return subprocess.run(
+        [*SHELLS[shell], "-c", _make_folder(str(root))], capture_output=True, text=True, check=False
+    )
+
+
+def tmp_home(tmp_path: Path) -> Path:
+    home = Path(os.path.realpath(tmp_path)) / "home"
+    home.mkdir()
+    return home
+
+
+SYMLINKED = "is a symlink or inside one: set its real path as this board's folder"
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("below", ["demo", "a/demo"])
+def test_make_folder_makes_nothing_under_a_symlinked_parent(tmp_path: Path, shell, below):
+    home = tmp_home(tmp_path)
+    (home / "real").mkdir()
+    (home / "link").symlink_to(home / "real")
+    done = run_make_folder(home / "link" / below, shell)
+    assert done.returncode != 0
+    assert done.stderr.splitlines()[-1] == (
+        f"sima-demo: the board folder {home}/link/{below} {SYMLINKED} in the boards file"
+    )
+    assert os.listdir(home / "real") == []  # nothing made through the link
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_make_folder_makes_missing_parents(tmp_path: Path, shell):
+    home = tmp_home(tmp_path)
+    done = run_make_folder(home / "a" / "b" / "demo", shell)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert (home / "a" / "b" / "demo").is_dir()
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_make_folder_existing_real_folder(tmp_path: Path, shell):
+    home = tmp_home(tmp_path)
+    (home / "demo" / "checkout").mkdir(parents=True)
+    before = os.stat(home / "demo")
+    done = run_make_folder(home / "demo", shell)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert os.listdir(home / "demo") == ["checkout"]
+    assert os.stat(home / "demo").st_mtime_ns == before.st_mtime_ns
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("at", ["a", "a/demo"])
+def test_make_folder_refuses_a_file_in_the_way(tmp_path: Path, shell, at):
+    home = tmp_home(tmp_path)
+    (home / at).parent.mkdir(parents=True, exist_ok=True)
+    (home / at).write_text("a file\n")
+    done = run_make_folder(home / "a" / "demo", shell)
+    assert done.returncode != 0
+    assert done.stderr.splitlines()[-1] == (
+        f"sima-demo: {home}/{at} on the board is not a folder: remove it, or choose another "
+        "folder for this board in the boards file"
+    )
+    assert "mkdir:" not in done.stderr
+    assert (home / at).read_text() == "a file\n"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may make folders in a read-only folder")
+def test_make_folder_says_why_mkdir_failed(tmp_path: Path):
+    home = tmp_home(tmp_path)
+    (home / "locked").mkdir(mode=0o555)
+    try:
+        done = run_make_folder(home / "locked" / "a" / "demo")
+    finally:
+        (home / "locked").chmod(0o755)  # the test's own folder, so pytest can clean up
+    assert done.returncode != 0
+    assert "mkdir:" in done.stderr and "Permission denied" in done.stderr
+    assert "not a folder" not in done.stderr and not (home / "locked" / "a").exists()
+
+
 # --- The copy -------------------------------------------------------------------------------------
 
 TRANSFERS = [RsyncTransfer, TarTransfer]
@@ -320,7 +401,7 @@ def test_push_copies_into_a_fresh_partial_then_swaps(transfer_type):
     assert home == 'printf %s "$HOME"'
     # Before the copy: the root exists and is its real path, any stale .partial is gone (through
     # the guarded board delete) and a new, empty one is made.
-    assert prepare.startswith(f"mkdir -p -- {ROOT} && ")
+    assert prepare.startswith(f"{_make_folder(ROOT)} && ")
     assert f"&& {del_partial} && mkdir -- {PARTIAL}" in prepare
     assert f'pwd -P)" = {ROOT} ]' in prepare
     # The copy goes into .partial only.
@@ -423,7 +504,7 @@ def test_a_copy_to_an_unreachable_board_raises(transfer_type):
 @pytest.mark.parametrize("transfer_type", TRANSFERS)
 def test_a_failed_preparation_stops_before_the_copy(transfer_type):
     fake = FakeBoard()
-    fake.on("mkdir -p", returncode=1, stderr="sima-demo: refusing to delete ...\n")
+    fake.on(_make_folder(ROOT), returncode=1, stderr="sima-demo: refusing to delete ...\n")
     with pytest.raises(CommandFailed, match="refusing"):
         push(fake, transfer_type)
     assert [c for c in fake.calls if c.argv[0] in ("rsync", "bash")] == []

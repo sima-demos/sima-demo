@@ -20,7 +20,7 @@ from test_safety import in_test_temp, run_board_command
 
 from sima_demo import Command, Demo, Part
 from sima_demo.remote import CommandFailed
-from sima_demo.safety import UnsafeBoardPath, UnsafeDelete, board_delete_command
+from sima_demo.safety import UnsafeBoardPath, UnsafeDelete, board_delete_command, folder_made
 from sima_demo.steps import Problem, StepFailed
 from sima_demo.steps.stamp import board_swap_command, tree_hash
 from sima_demo.steps.trees import board_tree
@@ -206,7 +206,7 @@ def test_fix_streams_tar_and_swaps_with_guarded_deletes(tmp_path: Path):
     assert "mkdir -p" not in made and f"mkdir -- {ROOT} " not in made
     assert f"{ROOT} does not exist on the board: run ./demo.py setup" in made
     assert f"&& {{ [ ! -L {OUT} ] || {{ printf " in made
-    made_trees = f"{{ [ -d {TREES} ] || mkdir -- {TREES} || [ -d {TREES} ]; }}"
+    made_trees = folder_made(TREES, "choose another board folder")
     assert f"&& {made_trees} && {{ {real(TREES)} || " in made
     assert made.endswith(f"; }}; }} && mkdir -- {NEW}")
     order = [real(ROOT), f"[ ! -L {OUT} ]", f"mkdir -- {TREES}", real(TREES), f"mkdir -- {NEW}"]
