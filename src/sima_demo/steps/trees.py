@@ -17,6 +17,8 @@ that the folder (or the one holding it) resolves to exactly itself, so no symlin
 the roots, and a board path that is a symlink is refused before anything is made. Folders the
 copy brings without write permission for their owner (a read-only folder in a source) get it in
 `.new`, before the swap, so that the guarded delete can empty them once they are replaced.
+
+All of this but the copy is `BoardFolder`'s, which `debs.debs_unpacked` shares.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import posixpath
 import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -38,7 +41,7 @@ from sima_demo.safety import (
     real_folder_test,
     refusal,
 )
-from sima_demo.steps import Problem, Step, StepFailed
+from sima_demo.steps import IN_UP, Problem, Step, StepFailed
 from sima_demo.steps._files import checkout_file
 from sima_demo.steps.stamp import (
     BoardStamp,
@@ -58,7 +61,7 @@ NEW = ".new"  # beside the board path: the copy, until it is swapped in
 SHORT = 12  # the stamp's characters the detail line shows
 WHOLE = "."  # the key of a single source, which fills the board path itself
 NFS = (
-    "board_tree needs the demo's folder on the board, and this checkout reaches the board over "
+    "{kind} needs the demo's folder on the board, and this checkout reaches the board over "
     "nfs: declare Demo(checkout=False) or use a copy"
 )
 
@@ -154,10 +157,124 @@ def _skip(skip: Sequence[str]) -> tuple[str, ...]:
     return tuple(skip)
 
 
-class _BoardTree:
+@dataclass(frozen=True)
+class Target:
+    """Where a board folder's fix works: the folder (`out`), the board root it lies in, the
+    folder it fills first (`new`) and the board command that swaps that in (`swap`)."""
+
+    out: str
+    root: str
+    new: str
+    swap: str
+
+
+class BoardFolder:
+    """What the steps that fill one folder on the board share (`board_tree`, `debs_unpacked`):
+    the folder's board path, where it lies, its stamp, the check of both, the making of
+    `<board path>.new` and the fix's end (swap it in, write the stamp). A subclass names its
+    function in `kind`, for messages."""
+
+    kind: str
     fixable = True
-    in_up = "fix"
     optional = False
+
+    def __init__(self, name: str, board_path: str, readme: str, role: str | None, in_up: str):
+        if not (isinstance(name, str) and NAME.fullmatch(name)):
+            raise ValueError(f"{name!r} is not a step name (one folder name)")
+        if in_up not in IN_UP:
+            raise ValueError(f"the step {name!r}: in_up is 'fix' or 'check', not {in_up!r}")
+        self.name = name
+        self.board_path = _board_path(board_path)
+        self.readme = readme
+        self.role = role
+        self.in_up = in_up
+
+    def _refuse_nfs(self, ctx: Context) -> None:
+        """StepFailed when the demo's folder is not on the board (the checkout over nfs)."""
+        if ctx.mode == "nfs":
+            raise StepFailed(NFS.format(kind=self.kind))
+
+    def _out(self, ctx: Context) -> tuple[str, str]:
+        """The board path, absolute and checked, and the root it lies in: a relative one in the
+        demo's board folder's `trees`, an absolute one strictly inside one of the demo's
+        `board_folders` (not in its board folder)."""
+        own = ctx.layout.root
+        if not self.board_path.startswith("/"):
+            return board_path(ctx, posixpath.join(own, TREES, self.board_path))
+        out, root = board_path(ctx, self.board_path)
+        if PurePosixPath(out).is_relative_to(own):
+            raise UnsafeBoardPath(
+                f"refusing to use {self.board_path!r}: an absolute board path lies in one of the "
+                f"demo's board_folders, not in its board folder {own} (give it relative to "
+                f"{own}/{TREES})"
+            )
+        return out, root
+
+    def _stamp(self, ctx: Context) -> BoardStamp:
+        return BoardStamp(ctx, f"{ctx.layout.root}/{STAMPS}/{self.name}.sha256")
+
+    def _compare(self, ctx: Context, wanted: str, outdated: str) -> Problem | None:
+        """None when the folder is on the board and its stamp is `wanted`; else the problem,
+        `outdated` saying why a folder with another stamp is."""
+        try:
+            (out, _), stamp = self._out(ctx), self._stamp(ctx)
+            recorded = stamp.read()
+        except UnsafeDelete as error:
+            raise StepFailed(str(error)) from error
+        if ctx.remote.run(f"test -d {shlex.quote(out)}", check=False).returncode != 0:
+            return Problem(f"{out} is not on the board", self.readme)
+        if recorded != wanted:
+            return Problem(
+                f"{out} on the board is outdated: {outdated}", self.readme, state="outdated"
+            )
+        return None
+
+    def _target(self, ctx: Context) -> Target:
+        """Where the fix works, every path checked before anything runs."""
+        out, root = self._out(ctx)
+        new = f"{out}{NEW}"
+        return Target(out, root, new, board_swap_command(ctx, new, out))
+
+    @staticmethod
+    def _writable(target: Target) -> str:
+        """The board command that gives the folders in `.new` write permission for their owner,
+        so that the guarded delete can empty them once they are replaced."""
+        writable = f"find {shlex.quote(target.new)} -type d ! -perm -u+w -exec chmod u+w {{}} +"
+        return f"{real_folder(target.new)} && {writable}"
+
+    def _finish(self, ctx: Context, target: Target, value: str) -> None:
+        """The end of a fix that filled `.new`: make its folders writable, swap it in and write
+        the stamp `value`. The fix deleted the stamp before it touched `.new`, so a fix stopped
+        anywhere runs again."""
+        ctx.remote.run(self._writable(target))
+        ctx.remote.run(target.swap)
+        self._stamp(ctx).write(value)
+
+    def _make_folders(self, root: str, missing: str, out: str, fresh: list[str]) -> str:
+        """A board command that makes nothing at or above `root`, which must exist (else it
+        fails, saying `missing`: what to do) and resolve to exactly itself; then refuses an
+        `out` that is a symlink, which no swap may replace; then makes each folder below the
+        root down to `out`'s parent, each checked to resolve to exactly itself before anything
+        is made in it, and the `fresh` folders (`.new` and its subfolders), which must not
+        exist yet."""
+        linked = refusal(
+            f"sima-demo: {out} on the board is a symlink, which {self.kind} does not replace: "
+            "remove it"
+        )
+        made = [
+            *root_present(root, missing),
+            f"{{ [ ! -L {shlex.quote(out)} ] || {{ {linked}; }}; }}",
+            *folders_below(root, posixpath.dirname(out)),
+        ]
+        made += [f"mkdir -- {shlex.quote(path)}" for path in dict.fromkeys(fresh)]
+        return " && ".join(made)
+
+    def detail(self, ctx: Context) -> str:
+        return f"{self._out(ctx)[0]} at {(self._stamp(ctx).read() or '')[:SHORT]}"
+
+
+class _BoardTree(BoardFolder):
+    kind = "board_tree"
 
     def __init__(
         self,
@@ -168,13 +285,8 @@ class _BoardTree:
         role: str | None,
         skip: Sequence[str],
     ):
-        if not (isinstance(name, str) and NAME.fullmatch(name)):
-            raise ValueError(f"{name!r} is not a step name (one folder name)")
-        self.name = name
+        super().__init__(name, board_path, readme, role, "fix")
         self.sources = sources if callable(sources) else _sources(sources)
-        self.board_path = _board_path(board_path)
-        self.readme = readme
-        self.role = role
         self.skip = _skip(skip)
 
     def _host_sources(self, ctx: Context) -> dict[str, tuple[str, Path]]:
@@ -213,93 +325,34 @@ class _BoardTree:
             {subfolder: tree_hash(path, skip=self.skip) for subfolder, (_, path) in sources.items()}
         )
 
-    @staticmethod
-    def _refuse_nfs(ctx: Context) -> None:
-        """StepFailed when the demo's folder is not on the board (the checkout over nfs)."""
-        if ctx.mode == "nfs":
-            raise StepFailed(NFS)
-
-    def _out(self, ctx: Context) -> tuple[str, str]:
-        """The board path, absolute and checked, and the root it lies in: a relative one in the
-        demo's board folder's `trees`, an absolute one strictly inside one of the demo's
-        `board_folders` (not in its board folder)."""
-        own = ctx.layout.root
-        if not self.board_path.startswith("/"):
-            return board_path(ctx, posixpath.join(own, TREES, self.board_path))
-        out, root = board_path(ctx, self.board_path)
-        if PurePosixPath(out).is_relative_to(own):
-            raise UnsafeBoardPath(
-                f"refusing to use {self.board_path!r}: an absolute board path lies in one of the "
-                f"demo's board_folders, not in its board folder {own} (give it relative to "
-                f"{own}/{TREES})"
-            )
-        return out, root
-
-    def _stamp(self, ctx: Context) -> BoardStamp:
-        return BoardStamp(ctx, f"{ctx.layout.root}/{STAMPS}/{self.name}.sha256")
-
     def check(self, ctx: Context) -> Problem | None:
         self._refuse_nfs(ctx)
         sources = self._host_sources(ctx)
         if missing := self._missing(sources):
             return Problem(missing, self.readme)
-        try:
-            (out, _), stamp = self._out(ctx), self._stamp(ctx)
-            recorded = stamp.read()
-        except UnsafeDelete as error:
-            raise StepFailed(str(error)) from error
-        if ctx.remote.run(f"test -d {shlex.quote(out)}", check=False).returncode != 0:
-            return Problem(f"{out} is not on the board", self.readme)
-        if recorded != self._hash(sources):
-            return Problem(
-                f"{out} on the board is outdated: its sources changed since it was copied, or "
-                "the copy did not finish",
-                self.readme,
-                state="outdated",
-            )
-        return None
+        return self._compare(
+            ctx,
+            self._hash(sources),
+            "its sources changed since it was copied, or the copy did not finish",
+        )
 
     def fix(self, ctx: Context) -> None:
         self._refuse_nfs(ctx)
         sources = self._host_sources(ctx)
         if missing := self._missing(sources):
             raise StepFailed(missing)
-        (out, root), stamp = self._out(ctx), self._stamp(ctx)
-        new = f"{out}{NEW}"
-        swap = board_swap_command(ctx, new, out)  # every path is checked before anything runs
+        target = self._target(ctx)
         built = self._hash(sources)
-        ctx.say(f"  copying {self.name} to {out}")
-        ctx.delete_board(stamp.path)  # a fix stopped from here on copies again
-        ctx.delete_board(new)  # what a stopped fix left
+        ctx.say(f"  copying {self.name} to {target.out}")
+        ctx.delete_board(self._stamp(ctx).path)  # a fix stopped from here on copies again
+        ctx.delete_board(target.new)  # what a stopped fix left
+        new = target.new
         into = {key: new if key == WHOLE else f"{new}/{key}" for key in sources}
-        missing = root_missing(ctx, root)
-        ctx.remote.run(self._make_folders(root, missing, out, [new, *into.values()]))
+        missing = root_missing(ctx, target.root)
+        ctx.remote.run(self._make_folders(target.root, missing, target.out, [new, *into.values()]))
         for subfolder, (given, path) in sources.items():
             self._stream(ctx, given, path, into[subfolder])
-        writable = f"find {shlex.quote(new)} -type d ! -perm -u+w -exec chmod u+w {{}} +"
-        ctx.remote.run(f"{real_folder(new)} && {writable}")
-        ctx.remote.run(swap)
-        stamp.write(built)
-
-    @staticmethod
-    def _make_folders(root: str, missing: str, out: str, fresh: list[str]) -> str:
-        """A board command that makes nothing at or above `root`, which must exist (else it
-        fails, saying `missing`: what to do) and resolve to exactly itself; then refuses an
-        `out` that is a symlink, which no swap may replace; then makes each folder below the
-        root down to `out`'s parent, each checked to resolve to exactly itself before anything
-        is made in it, and the `fresh` folders (`.new` and its subfolders), which must not
-        exist yet."""
-        linked = refusal(
-            f"sima-demo: {out} on the board is a symlink, which board_tree does not replace: "
-            "remove it"
-        )
-        made = [
-            *root_present(root, missing),
-            f"{{ [ ! -L {shlex.quote(out)} ] || {{ {linked}; }}; }}",
-            *folders_below(root, posixpath.dirname(out)),
-        ]
-        made += [f"mkdir -- {shlex.quote(path)}" for path in dict.fromkeys(fresh)]
-        return " && ".join(made)
+        self._finish(ctx, target, built)
 
     def _stream(self, ctx: Context, given: str, source: Path, into: str) -> None:
         """Copy the host folder `source` (without the skipped names) into the board folder
@@ -310,9 +363,6 @@ class _BoardTree:
         create += ["--", "."]
         extract = f"{real_folder(into)} && tar -x -f - -C {shlex.quote(into)}"
         stream_to_board(ctx, create, extract, f"the copy of {given}")
-
-    def detail(self, ctx: Context) -> str:
-        return f"{self._out(ctx)[0]} at {(self._stamp(ctx).read() or '')[:SHORT]}"
 
 
 def board_tree(
@@ -353,11 +403,12 @@ def _folders_used(path: str) -> list[str]:
 
 
 def check_board_trees(steps: Sequence[Step], first_role: str) -> None:
-    """ValueError naming both steps when two board_tree steps for the same role's board would
-    use the same folders: one's board path (or its `.new` or `.old`) is, lies in or holds the
-    other's. Relative board paths are compared with relative ones (all in the demo's
-    `trees`), absolute with absolute (never in the demo's folder)."""
-    trees = [step for step in steps if isinstance(step, _BoardTree)]
+    """ValueError naming both steps when two board folder steps (`board_tree`,
+    `debs_unpacked`) for the same role's board would use the same folders: one's board path (or
+    its `.new` or `.old`) is, lies in or holds the other's. Relative board paths are compared
+    with relative ones (all in the demo's `trees`), absolute with absolute (never in the demo's
+    folder)."""
+    trees = [step for step in steps if isinstance(step, BoardFolder)]
     for index, first in enumerate(trees):
         for second in trees[index + 1 :]:
             if (first.role or first_role) != (second.role or first_role):
@@ -366,8 +417,9 @@ def check_board_trees(steps: Sequence[Step], first_role: str) -> None:
                 continue
             used = [_folders_used(step.board_path) for step in (first, second)]
             if any(paths_meet(a, b) for a in used[0] for b in used[1]):
+                kinds = " and ".join(dict.fromkeys((first.kind, second.kind)))
                 raise ValueError(
-                    f"the board_tree steps {first.name!r} and {second.name!r} use the same "
+                    f"the {kinds} steps {first.name!r} and {second.name!r} use the same "
                     f"folders on the board ({first.board_path!r} and {second.board_path!r}, "
                     "with their .new and .old): give them board paths apart"
                 )

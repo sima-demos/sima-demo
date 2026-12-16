@@ -332,6 +332,7 @@ class Demo:
         for step in steps:
             self._add(step)
         check_board_trees(self.steps, self.roles[0])
+        self._check_long_commands()
         self.setting_specs = {
             key: spec if isinstance(spec, Setting) else Setting(spec)
             for key, spec in (settings or {}).items()
@@ -398,6 +399,18 @@ class Demo:
     def board_apps(self) -> list[str]:
         """The modules of the demo's PythonApp parts (`board/<module>/` in the checkout)."""
         return [part.run.module for part in self.parts if isinstance(part.run, PythonApp)]
+
+    def _check_long_commands(self) -> None:
+        """ValueError when a step's long board command (its `long_command`) has the name of one
+        of the demo's parts, whose log on the board it would share."""
+        parts = {part.name for part in self.parts}
+        for step in self.steps:
+            if (name := getattr(step, "long_command", None)) in parts:
+                raise ValueError(
+                    f"the step {step.name!r} runs a long board command named {name!r}, as one of "
+                    "the demo's parts is named (their logs would be one): give the step another "
+                    "name"
+                )
 
     def _add(self, step: Step) -> None:
         if any(known.name == step.name for known in self.steps):

@@ -104,10 +104,39 @@ def _wanted(value: str, what: str, pattern: re.Pattern = VERSION) -> str:
     return value
 
 
-def _deb_name(name: str) -> str:
+def deb_name(name: str) -> str:
+    """`name`, when it is a Debian package name (`DEB_NAME`), which a shell takes as it is."""
     if not isinstance(name, str) or not DEB_NAME.fullmatch(name):
         raise ValueError(f"{name!r} is not a Debian package name")
     return name
+
+
+def deb_version(version: str) -> str:
+    """`version`, when it is a Debian package version (`DEB_VERSION`)."""
+    return _wanted(version, "a package version", DEB_VERSION)
+
+
+def deb_versions_command(names: Sequence[str]) -> str:
+    """A board command that prints `deb:<name>=<version>` for each of the packages `names`
+    (checked with `deb_name`) that is installed: `dpkg-query`'s second status letter is `i`, so
+    a held package (`hi`) counts too."""
+    listed = " ".join(shlex.quote(deb_name(name)) for name in names)
+    return (
+        f"for p in {listed}; do "
+        "v=$(dpkg-query -W -f='${db:Status-Abbrev} ${Version}\\n' \"$p\" 2>/dev/null "
+        "| awk 'substr($1, 2, 1) == \"i\" {print $2; exit}'); "
+        'if [ -n "$v" ]; then echo "deb:$p=$v"; fi; done'
+    )
+
+
+def key_values(text: str) -> dict[str, str]:
+    """The `key=value` lines of a board command's output, stripped; other lines left out."""
+    found = {}
+    for line in text.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            found[key.strip()] = value.strip()
+    return found
 
 
 class _Baseline(ReportOnly):
@@ -137,11 +166,8 @@ class _Baseline(ReportOnly):
         if self.neat == ():
             raise ValueError("neat names no accepted version")
         self.neat_python = None if neat_python is None else check_python(neat_python)
-        self.debs = {
-            _deb_name(name): _wanted(version, "a package version", DEB_VERSION)
-            for name, version in (debs or {}).items()
-        }
-        self.present_debs = tuple(_deb_name(name) for name in present_debs if name not in self.debs)
+        self.debs = {deb_name(name): deb_version(version) for name, version in (debs or {}).items()}
+        self.present_debs = tuple(deb_name(name) for name in present_debs if name not in self.debs)
         if min_free_mb is not None and (
             isinstance(min_free_mb, bool) or not isinstance(min_free_mb, int) or min_free_mb < 0
         ):
@@ -176,13 +202,7 @@ class _Baseline(ReportOnly):
             )
         names = [*self.debs, *self.present_debs]
         if names:
-            listed = " ".join(shlex.quote(name) for name in names)
-            parts.append(
-                f"for p in {listed}; do "
-                "v=$(dpkg-query -W -f='${db:Status-Abbrev} ${Version}\\n' \"$p\" 2>/dev/null "
-                "| awk 'substr($1, 2, 1) == \"i\" {print $2; exit}'); "
-                'if [ -n "$v" ]; then echo "deb:$p=$v"; fi; done'
-            )
+            parts.append(deb_versions_command(names))
         if self.min_free_mb is not None:
             path = shlex.quote(self.free_path)
             parts.append(
@@ -232,13 +252,7 @@ class _Baseline(ReportOnly):
         command = self._command(ctx)
         if not command:
             return {}
-        result = ctx.remote.run(command, check=False)
-        facts = {}
-        for line in result.stdout.splitlines():
-            key, separator, value = line.partition("=")
-            if separator:
-                facts[key.strip()] = value.strip()
-        return facts
+        return key_values(ctx.remote.run(command, check=False).stdout)
 
     def check(self, ctx: Context) -> Problem | None:
         found = self._mismatches(self._facts(ctx))

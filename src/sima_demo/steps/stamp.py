@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -28,6 +29,7 @@ from typing import TYPE_CHECKING
 from sima_demo.safety import (
     UnsafeBoardPath,
     UnsafeDelete,
+    board_remove_files_command,
     check_board_path,
     choose_delete_root,
     swap_command,
@@ -37,6 +39,7 @@ if TYPE_CHECKING:
     from sima_demo.context import Context
 
 CHUNK = 1 << 20
+SHA256 = re.compile(r"[0-9a-f]{64}")
 Rename = Callable[[Path, Path], None]
 OLD = ".old"  # swap_in's suffix for the output it replaces, until that is deleted
 
@@ -158,13 +161,33 @@ class BoardStamp:
 
     def write(self, value: str) -> None:
         """Replace the stamp (a partial file moved over it); the value goes on stdin."""
+        self.ctx.remote.run(self._replace("cat"), input=f"{value}\n".encode())
+
+    def write_command(self, value: str) -> str:
+        """The board command that replaces the stamp with `value` (a hash: hex digits), for a
+        board script that writes it itself."""
+        if not SHA256.fullmatch(value):
+            raise ValueError(f"a board stamp is a sha256 in hex digits, not {value!r}")
+        return self._replace(f"printf '%s\\n' {value}")
+
+    def remove_command(self) -> str:
+        """The board command that removes the stamp, for a board script that writes it again
+        later: a single file (`board_remove_files_command`: `rm -f`, once its folder resolves to
+        exactly itself); nothing when its folder is not there."""
+        path, root = board_path(self.ctx, self.path)
+        stamp = PurePosixPath(path)
+        folder = str(stamp.parent)
+        remove = board_remove_files_command(folder, [stamp.name], root, home=self.ctx.remote.home())
+        q = shlex.quote(folder)
+        return f"{{ {{ [ ! -e {q} ] && [ ! -L {q} ]; }} || {remove}; }}"
+
+    def _replace(self, source: str) -> str:
+        """The board command that writes what `source` prints to a partial file beside the
+        stamp and moves that over it."""
         path, _ = board_path(self.ctx, self.path)
         target, partial = shlex.quote(path), shlex.quote(f"{path}.partial")
         folder = shlex.quote(str(PurePosixPath(path).parent))
-        self.ctx.remote.run(
-            f"mkdir -p -- {folder} && cat > {partial} && mv -f -- {partial} {target}",
-            input=f"{value}\n".encode(),
-        )
+        return f"mkdir -p -- {folder} && {source} > {partial} && mv -f -- {partial} {target}"
 
 
 def swap_in(ctx: Context, built: Path, out: Path, *, rename: Rename = os.rename) -> None:

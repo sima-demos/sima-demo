@@ -45,8 +45,10 @@ class Step(Protocol):
     """A step may also carry these, which the library reads with defaults (a step without them
     behaves as before): `in_up` (`"fix"`, or `"check"`: `up` only checks the step and says
     `run ./demo.py setup` when it is not ready), `optional` (False; True: setup runs it only when
-    named in `--only`) and `role` (None: the demo's first role; a role's name; or `HOST` for a
-    step that only works on the host, whose context is the first role's)."""
+    named in `--only`), `role` (None: the demo's first role; a role's name; or `HOST` for a
+    step that only works on the host, whose context is the first role's) and `long_command`
+    (None; the name of the long board command its fix runs with `ctx.run_long`, which no part
+    of the demo may have)."""
 
     name: str
     fixable: bool  # False: the step only reports, setup cannot fix what it finds
