@@ -909,7 +909,7 @@ The board's Python environment is never modified: the base needs nothing install
 ### Saying what the app waits for
 
 While the app is not ready, its `health()` may carry `waiting`: one line of text saying what it
-waits for. The server serves it as `waiting` (null when the app sets none). Whitespace is collapsed
+waits for. The server serves it as `waiting` only when the app sets it (the body has no `waiting` key otherwise). Whitespace is collapsed
 and the text is cut to 120 characters; a `waiting` that is not text, or empty, counts as none, and
 an `error` wins over it. `up` adds it to its 15-second line (`waiting for the first results
 (loading Llama-3.2-3B (2 of 3 models))`) and `status` to the part's state (`STARTING (loading

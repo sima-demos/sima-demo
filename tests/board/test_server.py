@@ -33,7 +33,6 @@ def test_health_is_503_until_ready_and_names_the_instance(page_dir):
                 "ready": ready,
                 "results": 5,
                 "error": None,
-                "waiting": None,
                 "instance": "mark-1",
             }
         finally:
@@ -45,6 +44,15 @@ def test_health_shows_the_apps_error(page_dir):
     try:
         code, _, body = get(url + "/api/health")
         assert (code, json.loads(body)["error"]) == (503, "no camera")
+    finally:
+        server.stop()
+
+
+def test_health_has_no_waiting_unless_the_app_sets_it(page_dir):
+    server, url = start(page_dir, health=lambda: {"ready": False})
+    try:
+        _, _, body = get(url + "/api/health")
+        assert json.loads(body) == {"ready": False, "error": None, "instance": "mark-1"}
     finally:
         server.stop()
 
