@@ -1386,20 +1386,27 @@ def test_board_write_file_command_is_exactly_this():
         f"{BOARD_ROOT} does not exist on the board: run ./demo.py setup, or create the folder' "
         f">&2; false; }}; }} && {real(BOARD_ROOT)}"
     )
+
+    def no_link(path: str) -> str:
+        return (
+            f"{{ [ ! -L {path} ] || {{ printf '%s\\n' 'sima-demo: {path} on the board is a "
+            "symlink: not writing through it; remove it' >&2; false; }; }"
+        )
+
     stamps = f"{{ [ -d {STAMPS} ] || mkdir -- {STAMPS} || [ -d {STAMPS} ]; }} && {real(STAMPS)}"
+    links = f"{no_link(f'{STAMP}.partial')} && {no_link(STAMP)}"
     move = f"mv -f -T -- {STAMP}.partial {STAMP}"
     assert board_write_file_command(STAMP, BOARD_ROOT, home=BOARD_HOME, printf_value=VALUE) == (
-        f"{root} && {stamps} && printf '%s\\n' {VALUE} > {STAMP}.partial && {move}"
+        f"{root} && {stamps} && {links} && printf '%s\\n' {VALUE} > {STAMP}.partial && {move}"
     )
     assert board_write_file_command(
         STAMP, BOARD_ROOT + "/", home=BOARD_HOME, content_on_stdin=True
-    ) == (f"{root} && {stamps} && cat > {STAMP}.partial && {move}")
+    ) == (f"{root} && {stamps} && {links} && cat > {STAMP}.partial && {move}")
     # a file right in the root: only the root's checks before it
-    assert board_write_file_command(
-        f"{BOARD_ROOT}/x", BOARD_ROOT, home=BOARD_HOME, printf_value='"$$"'
-    ) == (
-        f"{root} && printf '%s\\n' \"$$\" > {BOARD_ROOT}/x.partial && "
-        f"mv -f -T -- {BOARD_ROOT}/x.partial {BOARD_ROOT}/x"
+    x = f"{BOARD_ROOT}/x"
+    assert board_write_file_command(x, BOARD_ROOT, home=BOARD_HOME, printf_value='"$$"') == (
+        f"{root} && {no_link(f'{x}.partial')} && {no_link(x)} && "
+        f"printf '%s\\n' \"$$\" > {x}.partial && mv -f -T -- {x}.partial {x}"
     )
     assert board_folder_command(f"{STAMPS}//", BOARD_ROOT, home=BOARD_HOME) == f"{root} && {stamps}"
 
@@ -1522,6 +1529,47 @@ def test_a_board_write_through_a_symlink_writes_nothing(
     assert (status, calls) == (1, [])
     assert f"sima-demo: {refused} on the board is a symlink or inside one" in stderr
     assert os.listdir(outside) == []
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("linked", ["partial", "dangling partial", "target"])
+def test_a_board_write_through_a_symlinked_file_changes_nothing_outside(
+    tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str, linked: str
+):
+    """`>` would follow a symlink and truncate what it points to, outside the root."""
+    home, root, outside = board_root
+    victim = outside / "victim"
+    victim.write_text("keep me\n")
+    path = root / "x"
+    if linked == "partial":
+        (root / "x.partial").symlink_to(victim)
+    elif linked == "dangling partial":
+        (root / "x.partial").symlink_to(outside / "made")
+    else:
+        path.symlink_to(victim)
+    refused = root / "x.partial" if "partial" in linked else path
+    command = board_write_file_command(str(path), str(root), home=str(home), printf_value="1")
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS, shell=SHELLS[shell]
+    )
+    assert (status, calls) == (1, [])
+    assert f"sima-demo: {refused} on the board is a symlink: not writing through it" in stderr
+    assert sorted(os.listdir(outside)) == ["victim"] and victim.read_text() == "keep me\n"
+    assert os.listdir(root) == (["x"] if linked == "target" else ["x.partial"])  # nothing new
+    assert all(entry.is_symlink() for entry in root.iterdir())  # the links stay as they were
+
+
+def test_a_regular_stale_partial_file_is_overwritten(
+    tmp_path: Path, board_root: tuple[Path, Path, Path]
+):
+    home, root, _ = board_root
+    (root / "x.partial").write_text("half a stamp")
+    command = board_write_file_command(f"{root}/x", str(root), home=str(home), printf_value="1")
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS
+    )
+    assert (status, calls, stderr) == (0, [], "")
+    assert os.listdir(root) == ["x"] and (root / "x").read_text() == "1\n"
 
 
 def test_a_board_write_over_a_folder_moves_nothing_into_it(

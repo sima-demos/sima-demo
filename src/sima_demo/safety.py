@@ -348,9 +348,11 @@ def board_write_file_command(
     Before anything is written, the folder holding `path` exists and resolves to exactly itself:
     `root` must exist and resolve to exactly itself (nothing is made at or above it), and each
     folder below it down to that folder is made when missing, each checked first
-    (`folders_below`). `path` and `root` get the string checks of `check_board_path` (with
-    `home` the board user's home); they, or both or neither way of giving the content, raise
-    UnsafeDelete or ValueError before any text is made."""
+    (`folders_below`). Then neither `<path>.partial` nor `path` may be a symlink (a write
+    through one could reach outside the root); a regular stale partial file is overwritten.
+    `path` and `root` get the string checks of `check_board_path` (with `home` the board user's
+    home); they, or both or neither way of giving the content, raise UnsafeDelete or ValueError
+    before any text is made."""
     if content_on_stdin == (printf_value is not None):
         raise ValueError("give the content either on stdin or as printf_value, exactly one")
     if printf_value is not None and not (
@@ -363,9 +365,19 @@ def board_write_file_command(
     folder = posixpath.dirname(path)
     source = "cat" if content_on_stdin else f"printf '%s\\n' {printf_value}"
     target, partial = shlex.quote(path), shlex.quote(f"{path}{PARTIAL}")
+    # `>` follows a symlink and truncates what it points to, which may lie outside the root: a
+    # partial file that is a symlink is refused, and so is a target that is one. A regular stale
+    # partial file is overwritten.
+    linked = []
+    for quoted, name in ((partial, f"{path}{PARTIAL}"), (target, path)):
+        refused = refusal(
+            f"sima-demo: {name} on the board is a symlink: not writing through it; remove it"
+        )
+        linked.append(f"{{ [ ! -L {quoted} ] || {{ {refused}; }}; }}")
     return " && ".join(
         [
             *_below_real_root(root, folder),
+            *linked,
             f"{source} > {partial}",
             f"mv -f -T -- {partial} {target}",
         ]
