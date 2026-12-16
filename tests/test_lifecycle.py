@@ -1954,6 +1954,21 @@ def test_every_start_replaces_the_base_and_an_adopted_app_keeps_it(world: World)
     assert world.removed == [str(demo_folder / "board-lib.old")] * 2
 
 
+def test_place_base_restores_after_a_stopped_swap(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    demo_folder = world.checkout / ".demo"
+    # a swap stopped between its two renames: only board-lib.old is left, whole
+    os.rename(demo_folder / "board-lib", demo_folder / "board-lib.old")
+    world.app = None  # crashed: the next up places the base again
+    assert world.run(demo, "up").code == 0
+    assert sorted(path.name for path in demo_folder.iterdir() if "board-lib" in path.name) == [
+        "board-lib"
+    ]
+    assert base_files(demo_folder / "board-lib" / "sima_demo_board") == base_files(BASE_PACKAGE)
+
+
 def test_copy_mode_copies_the_board_side_base_after_the_checkout(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)

@@ -270,6 +270,14 @@ through the window, with no more restarts than the part's `max_restarts` (defaul
 fails on a crash loop; a container must be the same running container at the end (Docker's
 restart count is shown); any other part must have the same processes.
 
+That check is `sima_demo.selftest.PartCheck`, one per part: `selftest` makes each (taking a first
+look at its part) before the window opens and calls `result()` for its row at the end. A demo's
+own checks are not given them: `result()` returns the row (`Result`) named `<part> stayed up`,
+whose detail says what went wrong (not running, replaced or changed processes, nodes not ready,
+a crash loop; "unknown" when the part could not be looked at), `placed` is the part as `up`
+placed it (its context included) and `silent` is true when its board did not answer, which makes
+`selftest` exit 4.
+
 ```text
 selftest: measuring for 60 s
 ok    frame rate         29.8 fps    >= 25 fps

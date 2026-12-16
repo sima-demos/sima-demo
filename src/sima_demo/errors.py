@@ -8,6 +8,7 @@ __all__ = [
     "Failed",
     "NotUp",
     "Unreachable",
+    "os_reason",
 ]
 
 
@@ -40,3 +41,12 @@ class ExitError(Exception):
     def __init__(self, message: str, code: int):
         super().__init__(message)
         self.code = code
+
+
+def os_reason(error: BaseException) -> str:
+    """Why an OS call failed, for a message: the error's `strerror` when it is a non-empty
+    string, else `str(error)`, else the exception's class name (`OSError()` has neither)."""
+    reason = getattr(error, "strerror", None)
+    if isinstance(reason, str) and reason:
+        return reason
+    return str(error) or type(error).__name__

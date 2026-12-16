@@ -42,6 +42,12 @@ class Refused(Exception):
     """The script will not go on; the message says why and what to do."""
 
 
+def _reason(error: OSError) -> str:
+    """Why an OS call failed: its `strerror`, else its text, else its class name (this script
+    stands alone on the board, so it cannot use `sima_demo.errors.os_reason`)."""
+    return error.strerror or str(error) or type(error).__name__
+
+
 def _inside(tree: str, path: str) -> bool:
     return path == tree or path.startswith(tree + "/")
 
@@ -66,7 +72,7 @@ class _Filter:
         try:
             real = os.path.realpath(path, strict=os.path.ALLOW_MISSING)
         except OSError as error:
-            why = f"cannot be resolved in the tree ({error.strerror})"
+            why = f"cannot be resolved in the tree ({_reason(error)})"
             raise self._refused(name, why) from error
         if not _inside(self.tree, real):
             raise self._refused(name, why)

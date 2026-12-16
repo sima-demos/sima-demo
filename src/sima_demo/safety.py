@@ -28,6 +28,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from sima_demo.errors import os_reason
+
 MIN_ROOT_DEPTH = 2  # a root has at least this many folders below `/`: /home/x, never /home
 # The mount table of the process that reads it, on the host and on the board.
 MOUNTINFO = "/proc/self/mountinfo"
@@ -160,14 +162,14 @@ def check_tree(
         return
     except OSError as error:
         raise UnsafeDelete(
-            f"refusing to delete {path!r}: it could not be looked at: {error.strerror}"
+            f"refusing to delete {path!r}: it could not be looked at: {os_reason(error)}"
         ) from error
     try:
         protected = _home_folders(home, lstat)
     except OSError as error:
         raise UnsafeDelete(
             f"refusing to delete {path!r}: the home folder {home!r} or a folder above it could "
-            f"not be looked at: {error.strerror}"
+            f"not be looked at: {os_reason(error)}"
         ) from error
     if (top.st_dev, top.st_ino) in protected:
         raise UnsafeDelete(
@@ -197,7 +199,7 @@ def check_tree(
         except OSError as error:
             raise UnsafeDelete(
                 f"refusing to delete {path!r}: {folder!r} could not be looked through: "
-                f"{error.strerror}"
+                f"{os_reason(error)}"
             ) from error
 
 
@@ -238,7 +240,7 @@ def check_mounts(path: str, *, read: Callable[[], bytes] | None = None) -> None:
             raise ValueError("it is empty")
         mounts = [_mount_point(line) for line in lines]
     except (OSError, ValueError) as error:
-        reason = error.strerror if isinstance(error, OSError) else str(error)
+        reason = os_reason(error)
         raise UnsafeDelete(
             f"refusing to delete {path!r}: its mounts could not be read ({MOUNTINFO}: {reason}): "
             "not deleting"

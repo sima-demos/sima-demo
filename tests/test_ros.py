@@ -510,6 +510,22 @@ def test_an_underlay_of_the_demo_is_a_dependency(underlay: str):
     demo_of(files, car, nodes(depends_on=["files"]), roles=("board", "car"))
 
 
+def test_underlay_inside_a_built_folder_counts():
+    files, msgs = made_before()
+    with pytest.raises(ValueError) as raised:
+        demo_of(files, msgs, nodes(depends_on=["files"], underlays=["msgs_ws/install"]))
+    assert str(raised.value) == (
+        "the colcon_build step 'nodes' builds on 'msgs_ws/install', the board folder of the step "
+        "'msgs', which its depends_on does not name: add 'msgs'"
+    )
+    demo_of(files, msgs, nodes(underlays=["msgs_ws/install"]))  # named: fine
+
+
+def test_underlay_sibling_prefix_is_not_inside():
+    files, msgs = made_before()
+    demo_of(files, msgs, nodes(depends_on=["files"], underlays=["msgs_ws2/install"]))
+
+
 # --- the build script on a board in tmp_path ------------------------------------------------------
 
 COLCON = """#!/bin/sh

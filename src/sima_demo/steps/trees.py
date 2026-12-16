@@ -389,6 +389,12 @@ def _normal(path: str) -> str:
     return f"/{normal}" if path.startswith("/") else normal
 
 
+def _inside(path: str, folder: str) -> bool:
+    """Whether the board path is the folder or lies in it (by path parts, so `ws2` is not in
+    `ws`; an absolute and a relative path are never inside one another)."""
+    return PurePosixPath(_normal(path)).is_relative_to(PurePosixPath(_normal(folder)))
+
+
 def _folders_used(path: str) -> list[str]:
     """The board path, normalised, with the `.new` and `.old` beside it that a fix uses."""
     normal = _normal(path)
@@ -422,7 +428,7 @@ def check_build_dependencies(steps: Sequence[Step], first_role: str) -> None:
     """ValueError naming the step when a board folder step's `depends_on` (`colcon_build`)
     names a step that is no board folder step (`board_tree`, `debs_unpacked`,
     `colcon_build`), one of another role's board, or one listed after it; or when one of its
-    `underlays` is the board path of a board folder step of its board that `depends_on` does
+    `underlays` is, or lies in, the board folder of a step of its board that `depends_on` does
     not name (its stamp would not count)."""
     folders = [step for step in steps if isinstance(step, BoardFolder)]
     named = {known.name: (where, known) for where, known in enumerate(folders)}
@@ -451,7 +457,7 @@ def check_build_dependencies(steps: Sequence[Step], first_role: str) -> None:
                 if (
                     other is not step
                     and (other.role or first_role) == role
-                    and _normal(other.board_path) == _normal(underlay)
+                    and _inside(underlay, other.board_path)
                     and other.name not in step.depends_on
                 ):
                     raise ValueError(

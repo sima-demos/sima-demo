@@ -17,7 +17,7 @@ from pathlib import Path
 
 from sima_demo.boards import describe, url_host
 from sima_demo.context import Context, demo_code
-from sima_demo.errors import Failed, NotUp, Unreachable
+from sima_demo.errors import Failed, NotUp, Unreachable, os_reason
 from sima_demo.host_parts import (
     ContainerState,
     container_logs,
@@ -431,7 +431,7 @@ def tail(path: Path, lines: int, part: str) -> str:
         raise Failed(f"no {part} log yet") from None
     except OSError as error:
         raise Failed(
-            f"cannot read the {part} log {path}: {error.strerror} (a symlink is not followed)"
+            f"cannot read the {part} log {path}: {os_reason(error)} (a symlink is not followed)"
         ) from None
     with open(log, errors="replace") as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):

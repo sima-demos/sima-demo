@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from sima_demo import safety
+from sima_demo.errors import os_reason
 from sima_demo.safety import (
     BOARD_MOUNTS_AWK,
     MOUNTINFO,
@@ -1160,6 +1161,31 @@ def lstat_refusing(refused: str):
         return real(path, *args, **kwargs)
 
     return lstat
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (OSError(), "OSError"),
+        (OSError(2, "No such file"), "No such file"),
+        (OSError("odd"), "odd"),
+        (ValueError("x"), "x"),
+    ],
+)
+def test_os_reason_never_gives_none_or_nothing(error: BaseException, reason: str):
+    assert os_reason(error) == reason
+
+
+def test_a_path_that_cannot_be_looked_at_for_no_reason_the_os_gives_is_refused_by_name(
+    host_tree,
+):
+    root, tree, home = host_tree
+
+    def lstat(path, *args, **kwargs):
+        raise OSError()
+
+    with pytest.raises(UnsafeDelete, match="could not be looked at: OSError"):
+        check_tree(str(tree), home=str(home), lstat=lstat)
 
 
 @pytest.mark.parametrize("which", ["path", "home", "home's parent"])

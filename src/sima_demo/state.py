@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Literal, Protocol, TextIO
 
 from sima_demo.boards import Board, BoardError, check_address, check_board
+from sima_demo.errors import os_reason
 from sima_demo.names import NAME, PART_NAME
 from sima_demo.safety import UnsafeDelete, check_delete_root
 from sima_demo.setups import Setup
@@ -433,7 +434,7 @@ def _pinned_context(url: str, cafile: str) -> ssl.SSLContext:
         raise PageCertificateError(f"{cafile} is not a certificate: {error}") from None
     except OSError as error:
         raise PageCertificateError(
-            f"cannot read the certificate {cafile}: {error.strerror or error}"
+            f"cannot read the certificate {cafile}: {os_reason(error)}"
         ) from None
     return context
 

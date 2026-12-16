@@ -802,20 +802,18 @@ class Context:
         complete. In copy mode up then copies it to the board folder's `lib` the way it copies
         the checkout. The board only reads it: it is not given to the board user. Without the
         checkout on the board (none) no part reads it, and up does not place it.
+        A swap stopped part-way leaves `board-lib` or `board-lib.old` whole (see `swap_in`).
         """
+        from sima_demo.steps.stamp import swap_in  # stamp needs this module
+
         staged = self.host_state / NFS_BASE
         partial = staged.with_name(f"{NFS_BASE}.partial")
-        old = staged.with_name(f"{NFS_BASE}.old")
-        for leftover in (partial, old):
-            self.delete_host_if_present(leftover)
+        self.delete_host_if_present(partial)
         shutil.copytree(
             BASE_PACKAGE,
             partial / BASE_PACKAGE.name,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
-        if os.path.lexists(staged):
-            os.rename(staged, old)
-        os.rename(partial, staged)
-        self.delete_host_if_present(old)
+        swap_in(self, partial, staged)
         if self.mode == "copy":
             self._transfer.push(staged, (), board_folder=self.layout.root, into=BOARD_BASE)
