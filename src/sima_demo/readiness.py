@@ -142,7 +142,8 @@ def read_log_and_processes(
     machine in epoch seconds. The log's epochs come from that clock, so a board part's `now` for
     `log_state` is this value, not the host's. `log_state` needs the whole log (`since_bytes=0`);
     an offset only serves showing the new lines. A log not written yet gives
-    no lines. Raises BoardUnreachable when the board does not answer."""
+    no lines. Raises BoardUnreachable when the board does not answer, StateError when its answer
+    is garbled (its clock no epoch second too)."""
     if isinstance(since_bytes, bool) or not isinstance(since_bytes, int) or since_bytes < 0:
         raise ValueError(f"since_bytes is a byte count, not {since_bytes!r}")
     q = shlex.quote
@@ -165,5 +166,8 @@ def read_log_and_processes(
         pid, _, cmd = line.partition(" ")
         if pid.isdigit() and int(pid) in wanted:
             processes[int(pid)] = cmd.strip()
+    clock = clock.strip()
+    if not (clock.isascii() and clock.isdigit()):
+        raise StateError(f"the board's clock read with {log} is no epoch second: {clock[:40]!r}")
     lines = log_text.split("\n")
     return (lines[:-1] if lines[-1] == "" else lines), processes, float(clock)

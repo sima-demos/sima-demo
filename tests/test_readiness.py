@@ -244,3 +244,13 @@ def test_read_log_and_processes_refuses_a_garbled_answer():
 
     with pytest.raises(StateError):
         read_log_and_processes(Garbled(), "/l", "1700000000-42-7", "ros")
+
+
+@pytest.mark.parametrize("clock", ["", "soon", "12.5x", "nan", "inf", "-5", "1e9"])
+def test_read_log_and_processes_refuses_a_clock_that_is_no_epoch_second(clock: str):
+    fake = FakeBoard()
+    fake.on("tail -c", stdout=board_output("1 a\n", "", "", clock=clock))
+    with pytest.raises(StateError, match="clock"):
+        read_log_and_processes(
+            Remote(Board(host=BOARD_ADDRESS), fake), "/l", "1700000000-42-7", "ros"
+        )
