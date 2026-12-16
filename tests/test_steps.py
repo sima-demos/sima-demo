@@ -1393,3 +1393,30 @@ def test_the_baseline_script_runs_for_real(tmp_path: Path):
 def test_an_empty_baseline_does_not_ask_the_board(rig: Rig):
     assert baseline().check(rig.ctx()) is None
     assert not [c for c in rig.fake.remote_commands if c != 'printf %s "$HOME"']
+
+
+def test_every_step_checks_in_up_with_the_same_rule():
+    """One validator (`steps.in_up_value`) for every step that takes `in_up`."""
+    from sima_demo.steps import FunctionStep
+    from sima_demo.steps.debs import debs_installed, debs_unpacked
+    from sima_demo.steps.docker import docker_image
+    from sima_demo.steps.downloads import Pinned
+    from sima_demo.steps.ros import colcon_build
+    from sima_demo.steps.trees import board_tree
+
+    pins = [Pinned("https://x.example/a.deb", "a" * 64)]
+    makers = [
+        lambda in_up: FunctionStep("s", "S", True, in_up=in_up),
+        lambda in_up: board_tree("s", "data", "d", readme="S", in_up=in_up),
+        lambda in_up: debs_installed("s", pins, packages={"ros-x": "1"}, readme="S", in_up=in_up),
+        lambda in_up: debs_unpacked("s", pins, "sysroot", readme="S", in_up=in_up),
+        lambda in_up: colcon_build("s", "src", "ws", sources=(), readme="S", in_up=in_up),
+        lambda in_up: docker_image(
+            "s", "x:1", dockerfile="Dockerfile", inputs=[], readme="S", in_up=in_up
+        ),
+    ]
+    for make in makers:
+        assert [make(value).in_up for value in ("fix", "check")] == ["fix", "check"]
+        with pytest.raises(ValueError) as refused:
+            make("sometimes")
+        assert str(refused.value) == "the step 's': in_up is 'fix' or 'check', not 'sometimes'"

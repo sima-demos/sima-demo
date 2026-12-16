@@ -358,6 +358,14 @@ def test_the_steps_flags():
         unpacked_step(in_up="sometimes")
 
 
+def test_installed_steps_are_only_checked_in_up_unless_they_say_so():
+    """Installing needs sudo and may take long: `up` only checks it by default."""
+    assert (installed_step().in_up, installed_step(role="car").role) == ("check", "car")
+    assert installed_step(in_up="fix").in_up == "fix"
+    with pytest.raises(ValueError, match="the step 'ros': in_up is 'fix' or 'check'"):
+        installed_step(in_up="sometimes")
+
+
 def test_an_absolute_folder_lies_in_a_declared_board_folder(tmp_path: Path, monkeypatch):
     step = unpacked_step(into="/media/nvme/sysroot")
     fake = FakeBoard()

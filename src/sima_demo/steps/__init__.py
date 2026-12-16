@@ -64,6 +64,13 @@ class Step(Protocol):
         ...
 
 
+def in_up_value(name: str, in_up: object) -> str:
+    """`in_up`, when it is `"fix"` or `"check"`: what `up` does with the step `name`."""
+    if in_up not in IN_UP:
+        raise ValueError(f"the step {name!r}: in_up is 'fix' or 'check', not {in_up!r}")
+    return in_up
+
+
 def long_command_name(name: str, kind: str) -> str:
     """`name`, when it can name a step of `kind` (`Debian packages`) and its long board command
     as well (`ctx.run_long`'s rule)."""
@@ -124,12 +131,10 @@ class FunctionStep:
         optional: bool = False,
         role: str | None = None,
     ):
-        if in_up not in IN_UP:
-            raise ValueError(f"the step {name!r}: in_up is 'fix' or 'check', not {in_up!r}")
         self.name = name
         self.readme = readme
         self.fixable = fixable
-        self.in_up = in_up
+        self.in_up = in_up_value(name, in_up)
         self.optional = optional
         self.role = role
         self.check_function: Check | None = None

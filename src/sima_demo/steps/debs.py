@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING
 
 from sima_demo.context import demo_code
 from sima_demo.safety import board_delete_command, real_folder
-from sima_demo.steps import Problem, StepFailed, long_command_name
+from sima_demo.steps import Problem, StepFailed, in_up_value, long_command_name
 from sima_demo.steps.board import deb_name, deb_version, deb_versions_command, key_values
 from sima_demo.steps.downloads import Pinned
 from sima_demo.steps.stamp import inputs_hash
@@ -103,8 +103,10 @@ class _DebsInstalled:
         hold: Sequence[str],
         readme: str,
         role: str | None,
+        in_up: str,
     ):
         self.name = self.long_command = long_command_name(name, "Debian packages")
+        self.in_up = in_up_value(name, in_up)
         self.debs = debs if callable(debs) else _debs(debs)
         if not isinstance(packages, Mapping) or not packages:
             raise ValueError(
@@ -174,6 +176,7 @@ def debs_installed(
     hold: Sequence[str] = (),
     readme: str,
     role: str | None = None,
+    in_up: str = "check",
 ):
     """The pinned `.deb` files `debs` (a list of `Pinned`, or a function of the context giving
     one) are installed on the board with apt, and the packages in `hold` held.
@@ -188,9 +191,10 @@ def debs_installed(
     what the files depend on from the board's package sources, and may change other held
     packages too. When the board user cannot use
     sudo without a password, it fails with the commands to run on the board by hand instead.
-    Its problems point to the README section `readme`; `role` is the role whose board it
-    installs on (default: the first)."""
-    return _DebsInstalled(name, debs, packages, hold, readme, role)
+    `up` only checks it unless `in_up="fix"` (it needs sudo and may take long). Its problems
+    point to the README section `readme`; `role` is the role whose board it installs on
+    (default: the first)."""
+    return _DebsInstalled(name, debs, packages, hold, readme, role, in_up)
 
 
 class _DebsUnpacked(BoardFolder):

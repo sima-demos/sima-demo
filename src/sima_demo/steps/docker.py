@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 from sima_demo.context import demo_code
 from sima_demo.host_parts import docker_available, image_label
 from sima_demo.state import HOST
-from sima_demo.steps import IN_UP, Problem, StepFailed
+from sima_demo.steps import Problem, StepFailed, in_up_value
 from sima_demo.steps.stamp import inputs_hash, tree_hash
 from sima_demo.steps.trees import NAME
 
@@ -95,8 +95,6 @@ class _DockerImage:
     ):
         if not (isinstance(name, str) and NAME.fullmatch(name)):
             raise ValueError(f"{name!r} is not a step name")
-        if in_up not in IN_UP:
-            raise ValueError(f"the step {name!r}: in_up is 'fix' or 'check', not {in_up!r}")
         if isinstance(inputs, str) or not isinstance(inputs, Sequence):
             raise ValueError(f"inputs is a list of paths in the checkout, not {inputs!r}")
         if isinstance(skip, str) or not all(isinstance(entry, str) for entry in skip):
@@ -105,7 +103,7 @@ class _DockerImage:
         self.readme = readme
         self.role = HOST
         self.optional = optional
-        self.in_up = in_up
+        self.in_up = in_up_value(name, in_up)
         self.tag = tag if callable(tag) else _tag(tag)
         self.dockerfile = _inside(dockerfile, "dockerfile")
         self.context = _inside(context, "build context")

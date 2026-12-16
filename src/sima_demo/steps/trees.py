@@ -44,7 +44,7 @@ from sima_demo.safety import (
     refusal,
     root_present,
 )
-from sima_demo.steps import IN_UP, Problem, Step, StepFailed
+from sima_demo.steps import Problem, Step, StepFailed, in_up_value
 from sima_demo.steps._files import checkout_file
 from sima_demo.steps.stamp import (
     BoardStamp,
@@ -181,13 +181,11 @@ class BoardFolder:
     def __init__(self, name: str, board_path: str, readme: str, role: str | None, in_up: str):
         if not (isinstance(name, str) and NAME.fullmatch(name)):
             raise ValueError(f"{name!r} is not a step name (one folder name)")
-        if in_up not in IN_UP:
-            raise ValueError(f"the step {name!r}: in_up is 'fix' or 'check', not {in_up!r}")
         self.name = name
         self.board_path = given_board_path(board_path)
         self.readme = readme
         self.role = role
-        self.in_up = in_up
+        self.in_up = in_up_value(name, in_up)
 
     def _refuse_nfs(self, ctx: Context) -> None:
         """StepFailed when the demo's folder is not on the board (the checkout over nfs)."""
@@ -272,8 +270,9 @@ class _BoardTree(BoardFolder):
         readme: str,
         role: str | None,
         skip: Sequence[str],
+        in_up: str,
     ):
-        super().__init__(name, board_path, readme, role, "fix")
+        super().__init__(name, board_path, readme, role, in_up)
         self.sources = sources if callable(sources) else _sources(sources)
         self.skip = _skip(skip)
 
@@ -361,6 +360,7 @@ def board_tree(
     readme: str,
     role: str | None = None,
     skip: Sequence[str] = ("__pycache__",),
+    in_up: str = "fix",
 ):
     """The host's folders `sources` are on the board at `board_path`, as they are now.
 
@@ -376,10 +376,11 @@ def board_tree(
 
     The step is OK when the folder is on the board and its stamp equals the hash of the sources
     as they are now; the fix copies them all and swaps the copy in (the old folder deleted with
-    the guarded delete). Its problems point to the README section `readme`; `role` is the role
-    whose board it fills (default: the first).
+    the guarded delete). `up` fixes it too unless `in_up="check"` (a tree whose copy takes long).
+    Its problems point to the README section `readme`; `role` is the role whose board it fills
+    (default: the first).
     """
-    return _BoardTree(name, sources, board_path, readme, role, skip)
+    return _BoardTree(name, sources, board_path, readme, role, skip, in_up)
 
 
 def _normal(path: str) -> str:
