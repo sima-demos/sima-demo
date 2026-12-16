@@ -27,6 +27,7 @@ import io
 import itertools
 import json
 import os
+import re
 import shlex
 import shutil
 import threading
@@ -170,11 +171,16 @@ class FakeContainer:
     env: dict[str, str] = field(default_factory=dict)  # `-e NAME` read from the client's env
 
 
+# `docker image inspect --format` asking for one label: Go template text, key in quotes
+LABEL_TEMPLATE = re.compile(r'\{\{ index \.Config\.Labels "([^"{}\\]+)" \}\}')
+
+
 @dataclass
 class FakeDocker:
-    """Plays `docker` on the host for `HostTools`: `run -d`, `inspect`, `image inspect`, `stop`,
-    `rm -f`, `logs` and `info`, with the containers it was told to run and the images it has
-    (`images`, name to id; a test adds them). `calls` has every argv (without `docker`).
+    """Plays `docker` on the host for `HostTools`: `run -d`, `inspect`, `image inspect` (an
+    id, or a label), `build`, `stop`, `rm -f`, `logs` and `info`, with the containers it was told
+    to run and the images it has (`images`, name to id; a test adds them). `calls` has every
+    argv (without `docker`).
     `missing` plays a host without docker (exit 127); `daemon_error` one whose daemon does not
     answer; a test changes a container's `running` and `restarts` directly and gives it output
     with `say`. Its answers and error texts are those of Docker 29."""
@@ -185,6 +191,8 @@ class FakeDocker:
     envs: list[Mapping[str, str] | None] = field(default_factory=list)  # each call's client env
     containers: dict[str, FakeContainer] = field(default_factory=dict)
     images: dict[str, str] = field(default_factory=dict)
+    image_labels: dict[str, dict[str, str]] = field(default_factory=dict)  # image name to labels
+    build_error: str | None = None  # `docker build` fails with this on stderr
     _ids: itertools.count = field(default_factory=itertools.count)
 
     def __call__(
@@ -213,6 +221,14 @@ class FakeDocker:
                 if image not in self.images:
                     return Completed(1, "", f"Error response from daemon: No such image: {image}\n")
                 return Completed(0, self.images[image] + "\n", "")
+            case ["image", "inspect", "--format", template, image] if (
+                label := LABEL_TEMPLATE.fullmatch(template)
+            ):
+                if image not in self.images:
+                    return Completed(1, "", f"Error response from daemon: No such image: {image}\n")
+                return Completed(0, self.image_labels.get(image, {}).get(label[1], "") + "\n", "")
+            case ["build", *rest]:
+                return self._build(rest)
             case ["stop", "-t", seconds, name] if seconds.isdigit():
                 return self._stop(name)
             case ["rm", "-f", name]:
@@ -220,6 +236,23 @@ class FakeDocker:
             case ["logs", "--timestamps", "--tail", count, name] if count.isdigit():
                 return self._logs(name, int(count))
         return Completed(125, "", f"unknown docker command: {shlex.join(arguments)}\n")
+
+    def _build(self, rest: list[str]) -> Completed:
+        """`docker build`: the image `-t` names, with the `--label`s, is there afterwards (each
+        option it is given takes one value; the last argument is the context)."""
+        if self.build_error is not None:
+            return Completed(1, "", f"{self.build_error}\n")
+        labels, tags = {}, []
+        for flag, value in zip(rest, rest[1:], strict=False):
+            if flag == "--label":
+                key, _, label = value.partition("=")
+                labels[key] = label
+            elif flag == "-t":
+                tags.append(value)
+        for tag in tags:
+            self.images[tag] = f"sha256:{next(self._ids):064x}"
+            self.image_labels[tag] = labels
+        return Completed(0, "Successfully built\n", "")
 
     def _run(self, name: str, rest: list[str], env: Mapping[str, str]) -> Completed:
         if name in self.containers:

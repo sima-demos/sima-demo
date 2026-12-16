@@ -46,6 +46,7 @@ __all__ = [
     "container_state",
     "docker_available",
     "image_id",
+    "image_label",
     "refuse_foreign",
     "rendered_container",
     "start_container",
@@ -61,6 +62,9 @@ FINGERPRINT_LABEL = "sima-demo.fingerprint"
 # alternative, `--env-file`, cannot carry a value with a newline.
 CLIENT_ENV = ("PATH", "HOME")
 CLIENT_ENV_PREFIXES = ("DOCKER_", "LD_")
+NO_SUCH_IMAGE = "No such image"
+NO_VALUE = "<no value>"  # what a Go template prints for a key the map does not have
+LABEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 NO_SUCH = "No such container"  # what Docker says of a name it does not know
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 
@@ -159,6 +163,22 @@ def image_id(ctx: Context, part: Part, image: str) -> str:
             f"({_last_line(result.stderr)}): ./demo.py setup builds or pulls it"
         )
     return found
+
+
+def image_label(ctx: Context, image: str, label: str) -> str | None:
+    """The value of the label `label` of the image `image` on this host ("" when it has no such
+    label), None when the host does not have the image; StepFailed when Docker fails otherwise.
+    `label` is a plain label name: it goes into a Go template."""
+    if not LABEL_NAME.fullmatch(label):
+        raise ValueError(f"{label!r} is not a plain label name")
+    template = f'{{{{ index .Config.Labels "{label}" }}}}'
+    result = _docker(ctx, "image", "inspect", "--format", template, check_image(image))
+    if result.returncode != 0:
+        if NO_SUCH_IMAGE in result.stderr:
+            return None
+        raise StepFailed(f"docker could not inspect the image {image}: {_last_line(result.stderr)}")
+    value = result.stdout.strip()
+    return "" if value == NO_VALUE else value
 
 
 def container_arguments(
