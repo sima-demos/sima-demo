@@ -266,7 +266,7 @@ def colcon_build(
     src: str,
     ws: str,
     *,
-    sources: Sequence[str] = ("/usr/local/ros2/setup.bash",),
+    sources: Sequence[str],
     underlays: Sequence[str] = (),
     depends_on: Sequence[str] = (),
     packages_up_to: Sequence[str] = (),
@@ -284,8 +284,10 @@ def colcon_build(
     `board_folders` (an absolute underlay too: a system workspace, such as ROS itself, goes into
     `sources` as its setup file). The workspace may not meet another board folder step's
     folders (a board tree, a sysroot, another workspace: `check_board_trees`); the demo's folder
-    must be on the board (not with a checkout the board sees over nfs). `sources` are absolute
-    paths of setup files on the board, sourced in their order; then each underlay's
+    must be on the board (not with a checkout the board sees over nfs). `sources` (required, as
+    where ROS 2 is installed differs between boards; may be empty) are absolute paths of setup
+    files on the board, such as ROS 2's own `setup.bash`, sourced in their order; then each
+    underlay's
     `<underlay>/install/local_setup.bash` (another workspace, built before). `depends_on` names
     the steps whose stamps (`.stamps/<step>.sha256` in the demo's board folder) count as inputs:
     the board tree of the sources and the steps that build the underlays. Each must be a board

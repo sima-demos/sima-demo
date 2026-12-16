@@ -104,6 +104,7 @@ def nodes(**changes):
     arguments = {
         "src": "files/ros2_ws/src",
         "ws": "nodes_ws",
+        "sources": [ROS],
         "underlays": ["msgs_ws"],
         "depends_on": ["files", "msgs"],
         "readme": "Nodes",
@@ -115,7 +116,9 @@ def made_before() -> list:
     """The steps `nodes` depends on: the board tree of its sources, the workspace it builds on."""
     return [
         board_tree("files", "devkit", "files", readme="Files"),
-        colcon_build("msgs", "files/msgs", "msgs_ws", depends_on=["files"], readme="Msgs"),
+        colcon_build(
+            "msgs", "files/msgs", "msgs_ws", sources=[ROS], depends_on=["files"], readme="Msgs"
+        ),
     ]
 
 
@@ -409,11 +412,18 @@ def test_what_reaches_the_shell_is_checked(changes):
 @pytest.mark.parametrize("name", ["Nodes", "nodes.ws", "", "a b", "-nodes"])
 def test_the_name_names_a_long_command(name: str):
     with pytest.raises(ValueError, match="not a step name"):
-        colcon_build(name, "src", "ws", readme="Nodes")
+        colcon_build(name, "src", "ws", sources=[ROS], readme="Nodes")
+
+
+def test_the_files_to_source_are_given():
+    """Where ROS 2 is installed differs between boards: the step has no default for it."""
+    with pytest.raises(TypeError, match="sources"):
+        colcon_build("nodes", "src", "ws", readme="Nodes")
+    assert colcon_build("nodes", "src", "ws", sources=(), readme="Nodes").sources == ()
 
 
 def test_a_step_named_like_a_part_is_refused():
-    step = colcon_build("stack", "src", "ws", readme="Nodes")
+    step = colcon_build("stack", "src", "ws", sources=[ROS], readme="Nodes")
     with pytest.raises(ValueError, match="'stack' runs a long board command named 'stack'"):
         Demo("d", parts=[Part("stack", "board", Command("run"))], steps=[step])
 
@@ -431,7 +441,7 @@ def test_a_workspace_that_meets_a_board_folder_is_refused():
     )
     with pytest.raises(ValueError, match="the debs_unpacked and colcon_build steps"):
         Demo("d", parts=parts, steps=[sysroot, nodes()])
-    other = colcon_build("msgs", "files/msgs", "nodes_ws/msgs", readme="Msgs")
+    other = colcon_build("msgs", "files/msgs", "nodes_ws/msgs", sources=[ROS], readme="Msgs")
     with pytest.raises(ValueError, match="colcon_build steps 'msgs' and 'nodes'"):
         Demo("d", parts=parts, steps=[other, nodes()])
     # the sources in a board tree, the build beside
@@ -495,7 +505,7 @@ def test_an_underlay_of_the_demo_is_a_dependency(underlay: str):
     )
     # one that no step of the demo makes, or the same path on another board, is not checked
     demo_of(files, msgs, nodes(depends_on=["files"], underlays=["other_ws"]))
-    car = colcon_build("msgs", "files/msgs", "msgs_ws", readme="Msgs", role="car")
+    car = colcon_build("msgs", "files/msgs", "msgs_ws", sources=[ROS], readme="Msgs", role="car")
     demo_of(files, car, nodes(depends_on=["files"]), roles=("board", "car"))
 
 

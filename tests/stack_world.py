@@ -205,7 +205,7 @@ class World:
     # --- the host ---
 
     def http_status(self, url: str) -> int | None:
-        """The gateway answers 503 until it has the stack's data, as Autoware's does."""
+        """The gateway answers 503 until it has the stack's data."""
         container = self.docker.containers.get(CONTAINER)
         if url != f"{PAGE}/" or container is None or not container.running:
             return None

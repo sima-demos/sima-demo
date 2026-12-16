@@ -149,18 +149,18 @@ def test_recorded_values_are_not_validated_again():
 
 
 def test_removed_key_in_local_file_names_why_and_file():
-    local = LocalConfig(None, {"cp": "fast"}, {})
+    local = LocalConfig(None, {"fps": "30"}, {})
     with pytest.raises(UsageError) as error:
-        resolve(SPECS, removed={"cp": "use cp_preset"}, local=local)
-    assert str(error.value) == f"cp no longer exists: use cp_preset; remove it from {LOCAL_FILE}"
+        resolve(SPECS, removed={"fps": "use frame_rate"}, local=local)
+    assert str(error.value) == f"fps no longer exists: use frame_rate; remove it from {LOCAL_FILE}"
 
 
 def test_removed_key_in_env_and_set_names_where():
-    removed = {"cp": "use cp_preset"}
-    with pytest.raises(UsageError, match="remove it from SIMA_DEMO_CP"):
-        resolve(SPECS, removed=removed, environ={"SIMA_DEMO_CP": "x"})
+    removed = {"fps": "use frame_rate"}
+    with pytest.raises(UsageError, match="remove it from SIMA_DEMO_FPS"):
+        resolve(SPECS, removed=removed, environ={"SIMA_DEMO_FPS": "x"})
     with pytest.raises(UsageError, match="remove it from --set"):
-        resolve(SPECS, removed=removed, given=[("cp", "x")])
+        resolve(SPECS, removed=removed, given=[("fps", "x")])
 
 
 def test_unknown_key_in_env_names_SIMA_DEMO_variable():
