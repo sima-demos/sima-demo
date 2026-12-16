@@ -1,5 +1,6 @@
-"""Remote: ssh to the board, the checkout's mode and the copy. Nothing here runs a command: the
-runner is a FakeBoard that records argv and stdin and serves canned results."""
+"""Remote: ssh to the board, the checkout's mode and the copy. The runner is a FakeBoard that
+records argv and stdin and serves canned results; only the tests of scripts run one, in this
+machine's bash, as the board would."""
 
 import os
 import shlex
@@ -103,6 +104,70 @@ def test_exit_255_from_the_command_itself_is_the_command_s_failure():
     with pytest.raises(CommandFailed, match="exit status 255: work: gave up"):
         remote.run("work")
     assert remote.run("work", check=False).returncode == 255
+
+
+def test_run_script_sends_stdin():
+    """A script of any size travels on ssh's stdin to `bash -s`: no argument holds it, so the
+    board's limit on one argument (128 KiB) does not apply."""
+    fake = FakeBoard()
+    fake.on("echo end", stdout="end\n")
+    script = "echo start\n" + f": {'x' * 500_000}\n" + "echo end"
+    result = remote_with(fake).run_script(script)
+    assert result.stdout == "end\n"
+    [call] = fake.calls
+    assert call.argv == [*SSH, "--", "sima@board.local", "bash -s"]
+    assert max(len(argument) for argument in call.argv) <= 4096
+    assert call.input is not None and script.encode() in call.input
+    assert call.script == script  # what the board runs, as the fake records it
+    assert fake.remote_commands == [script]
+
+
+def test_run_script_fails_and_reaches_the_board_as_run_does():
+    fake = FakeBoard()
+    fake.on("work", returncode=3, stderr="work: gave up\n")
+    remote = remote_with(fake)
+    with pytest.raises(CommandFailed, match="`work` on sima@board.local failed .*3: work: gave"):
+        remote.run_script("work")
+    assert remote.run_script("work", check=False).returncode == 3
+    with pytest.raises(BoardUnreachable, match="No route to host"):
+        remote_with(FakeBoard(unreachable=True)).run_script("true", check=False)
+
+
+def run_as_the_board(argv, *, input=None, cwd=None, env=None) -> Completed:
+    """A Runner that runs the command an ssh call sends, with its stdin, in this machine's sh:
+    what sshd does with it on the board."""
+    assert argv[0] == "ssh"
+    done = subprocess.run(["sh", "-c", argv[-1]], input=input, capture_output=True, timeout=60)
+    return Completed(done.returncode, done.stdout.decode(), done.stderr.decode())
+
+
+def test_a_script_runs_whole_in_bash_with_no_stdin_of_its_own(tmp_path):
+    """A real bash runs the script it reads from stdin: long, with a here-document, its exit
+    status kept; its commands read nothing from that stdin (it is /dev/null for them)."""
+    remote = Remote(BOARD, run_as_the_board)
+    script = (
+        f": {'x' * 300_000}\n"
+        "cat <<'END'\nhere\nEND\n"
+        'printf "stdin: [%s]\\n" "$(cat)"\n'
+        "echo last; exit 7"
+    )
+    result = remote.run_script(script, check=False)
+    assert (result.returncode, result.stdout) == (7, "here\nstdin: []\nlast\n")
+
+
+def test_a_script_cut_short_runs_nothing(tmp_path):
+    """bash parses the script whole before it runs any of it: a script that broke off on its
+    way (here: its end missing) runs none of its commands."""
+    marker = tmp_path / "ran"
+
+    def cut_short(argv, *, input=None, cwd=None, env=None) -> Completed:
+        return run_as_the_board(argv, input=input[: input.index(b"echo second")])
+
+    script = f"touch {shlex.quote(str(marker))}\necho second"
+    result = Remote(BOARD, cut_short).run_script(script, check=False)
+    assert result.returncode != 0 and not marker.exists()
+    Remote(BOARD, run_as_the_board).run_script(script)
+    assert marker.exists()
 
 
 def test_answers():

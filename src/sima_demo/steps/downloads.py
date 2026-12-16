@@ -61,7 +61,9 @@ from sima_demo.steps.trees import (
 if TYPE_CHECKING:
     from sima_demo.context import Context
 
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")  # a downloaded file's name on the board
+# A downloaded file's name on the board; `~` too (Debian's versions hold one: `1.0-1~deb13u1`):
+# a name is always quoted in a command, and never starts with `~`.
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~-]*")
 HEX64 = re.compile(r"[0-9a-fA-F]{64}")
 SIDECAR = ".sha256"  # beside a file on the board: `<sha256> <size>`, once it is verified
 PART = ".part"  # beside a file on the board, and in the host's cache: a download until verified
@@ -294,7 +296,7 @@ def _missing(
         *(command for pin in pins for command in folders_below(root, on_board[pin.name].path)),
         "{ " + "; ".join(on_board[pin.name].present() for pin in pins) + "; }",
     ]
-    result = ctx.remote.run(" && ".join(asked), check=False)
+    result = ctx.remote.run_script(" && ".join(asked), check=False)
     _checked(ctx, result, f"looking for the downloads in {folder} on the board")
     there = set(result.stdout.split())
     return [pin for pin in pins if pin.name not in there]
@@ -331,36 +333,43 @@ def _download_on_board(
             f"|| {{ {files.remove_part()}; {failed}; }}; }}",
             files.install(wrong),
         ]
-    result = ctx.remote.run(" && ".join(script), check=False)
+    result = ctx.remote.run_script(" && ".join(script), check=False)
     _checked(ctx, result, f"the downloads of {names} into {folder} on the board")
 
 
 def _stage(ctx: Context, missing: list[Pinned], on_board: dict[str, _Files], folder: str) -> None:
     """The host downloads the missing files into its cache (each verified) and sends them all
-    in one tar stream; the board verifies each again before writing its sidecar."""
+    in one tar stream; the board verifies each again before writing its sidecar. The board's
+    commands before and after the stream are scripts, and the files' names go to the host's
+    tar on its stdin: none of their texts grows an argument with the number of files."""
     cache = ctx.host_state / HOST_CACHE
     for pin in missing:
         _cached(ctx, pin, cache)
     names = ", ".join(pin.name for pin in missing)
     ctx.say(f"  copying {names} to {folder} on the board")
-    create = ["tar", "-c", "-f", "-", "-C", str(cache), "--no-wildcards"]
-    create += [
-        f"--transform=s|^{pin.sha256}/{pin.name}$|{pin.sha256}/{pin.name}{PART}|" for pin in missing
-    ]
-    create += ["--", *(f"{pin.sha256}/{pin.name}" for pin in missing)]
+    what = f"the copy of {names} to the board"
     files = [on_board[pin.name] for pin in missing]
-    board = [real_folder(folder), *(real_folder(file.path) for file in files)]
-    board += [file.clear() for file in files]
-    board += [f"tar -x -f - -C {shlex.quote(folder)}"]
-    board += [
+    folders = [real_folder(folder), *(real_folder(file.path) for file in files)]
+    cleared = ctx.remote.run_script(
+        " && ".join([*folders, *(file.clear() for file in files)]), check=False
+    )
+    _checked(ctx, cleared, what)
+    create = ["tar", "-c", "-f", "-", "-C", str(cache), "--no-wildcards"]
+    create += ["--null", "--verbatim-files-from", "--files-from=-", f"--transform=s|$|{PART}|"]
+    members = "".join(f"{pin.sha256}/{pin.name}\0" for pin in missing).encode()
+    extract = f"{real_folder(folder)} && tar -x -f - -C {shlex.quote(folder)}"
+    copied = stream_to_board(
+        ctx, create, extract, f"the copy of {names}", check=False, input=members
+    )
+    _checked(ctx, copied, what, logged=True)
+    installed = [
         file.install(
             f"sima-demo: {pin.name} arrived on the board with another sha256 than the pinned "
             f"{pin.sha256}: not keeping it; {AGAIN}"
         )
         for pin, file in zip(missing, files, strict=True)
     ]
-    copied = stream_to_board(ctx, create, " && ".join(board), f"the copy of {names}", check=False)
-    _checked(ctx, copied, f"the copy of {names} to the board", logged=True)
+    _checked(ctx, ctx.remote.run_script(" && ".join([*folders, *installed]), check=False), what)
 
 
 def _cached(ctx: Context, pin: Pinned, cache: Path) -> None:

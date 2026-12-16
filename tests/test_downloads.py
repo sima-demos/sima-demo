@@ -365,18 +365,27 @@ def test_offline_board_never_runs_curl_on_the_board(tmp_path: Path):
         "-C",
         str(cache),
         "--no-wildcards",
-        f"--transform=s|^{B.sha256}/b.deb$|{B.sha256}/b.deb.part|",
-        f"--transform=s|^{C.sha256}/c.deb$|{C.sha256}/c.deb.part|",
-        "--",
-        f"{B.sha256}/b.deb",
-        f"{C.sha256}/c.deb",
+        "--null",
+        "--verbatim-files-from",
+        "--files-from=-",  # the members' names, from its stdin
+        "--transform=s|$|.part|",
     ]
-    assert "curl" not in board
-    assert board.startswith(f'{{ [ "$(CDPATH= cd -P {FOLDER} 2>/dev/null && pwd -P)" = {FOLDER}')
-    steps = [f"rm -f -- {at(B)}.sha256 {at(B)}.part", f"tar -x -f - -C {FOLDER}"]
+    assert stream.input == f"{B.sha256}/b.deb\0{C.sha256}/c.deb\0".encode()
+    real = f'{{ [ "$(CDPATH= cd -P {FOLDER} 2>/dev/null && pwd -P)" = {FOLDER}'
+    assert board.startswith(real) and board.endswith(f"&& tar -x -f - -C {FOLDER}")
+    # before the stream, a script clears the stale sidecars and parts; after it, one verifies
+    # and installs each file: their texts grow with the files, so they go to bash's stdin
+    before, after = fake.calls[fake.calls.index(stream) - 1], fake.calls[-1]
+    assert after == fake.calls[fake.calls.index(stream) + 1]
+    clear, install = before.script, after.script
+    assert clear is not None and install is not None
+    assert clear.startswith(real) and install.startswith(real)
     for file in (B, C):
-        steps += installed(file, at(file))
-    assert [board.index(step) for step in steps] == sorted(board.index(s) for s in steps)
+        assert f"rm -f -- {at(file)}.sha256 {at(file)}.part" in clear
+        steps = installed(file, at(file))
+        assert [install.index(step) for step in steps] == sorted(install.index(s) for s in steps)
+    assert install.index(installed(B, at(B))[-1]) < install.index(installed(C, at(C))[0])
+    assert not [text for text in (clear, board, install) if "curl" in text]
     assert not [word for word in [*create, *shlex.split(board)] if word in TAR_ABSOLUTE]
     assert stream.argv[:4] == ["bash", "-o", "pipefail", "-c"]
 
@@ -516,7 +525,7 @@ class LiveBoard:
             create, command = split_stream(call)
             stream = self.tmp_path / f"run-{self.runs}.tar"
             with stream.open("wb") as file:
-                subprocess.run(create, stdout=file, check=True)
+                subprocess.run(create, input=call.input, stdout=file, check=True)
             if self.cut_stream is not None:
                 os.truncate(stream, self.cut_stream)
                 self.cut_stream = None
@@ -751,3 +760,105 @@ def test_a_flat_cache_file_of_v0_3_0_makes_way_for_the_folder(tmp_path: Path):
     ctx.fetch_to_board([A])
     assert (cache / A.sha256 / "a.deb").read_bytes() == CONTENT["a.deb"]
     assert str(cache / A.sha256) in ctx.host.remover.removed
+
+
+# --- many pins, and names a shell must not read ---------------------------------------------------
+
+ARGUMENT_LIMIT = 128 * 1024  # Linux's limit on one argument of a program (MAX_ARG_STRLEN)
+
+
+def many(count: int) -> dict[str, bytes]:
+    """`count` files of realistic names, by name."""
+    names = (
+        f"libexample{number:03d}-dev_2.1.13-stable-1+b{number}_arm64.deb" for number in range(count)
+    )
+    return {name: f"package {name}\n".encode() for name in names}
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_fetch_400_pins_one_script(tmp_path: Path, offline: bool):
+    """400 pins, none on the board: one presence script, one download script (or, offline, one
+    stream with the members' names on its stdin), and no argument of any program, on the host
+    or the board, over the limit of one."""
+    content = many(400)
+    pins = [Pinned(f"{ORIGIN}/{name}", sha(data)) for name, data in content.items()]
+    cache = tmp_path / "checkout" / ".demo" / "board-downloads"
+    for pinned in pins:  # the host has them all, verified: no downloads here
+        (cache / pinned.sha256).mkdir(parents=True)
+        (cache / pinned.sha256 / pinned.name).write_bytes(content[pinned.name])
+    fake = FakeBoard()
+    ctx = no_demo_checkout(tmp_path, fake, offline=offline)
+
+    paths = ctx.fetch_to_board(pins)
+
+    assert paths == {pinned.name: at(pinned) for pinned in pins}
+    (probe,) = [call for call in fake.calls if PROBE in call.text]
+    assert probe.script is not None and len(probe.script) > ARGUMENT_LIMIT  # once too long
+    assert max(len(argument) for call in fake.calls for argument in call.argv) < ARGUMENT_LIMIT
+    if offline:
+        (stream,) = streams(fake)
+        members = b"".join(f"{p.sha256}/{p.name}\0".encode() for p in pins)
+        assert stream.input == members and curls(ctx) == []
+        assert not [text for text in fake.remote_commands if "curl" in text]
+    else:
+        (download,) = [call for call in fake.calls if "curl -fL" in call.text]
+        assert download.script is not None and streams(fake) == []
+
+
+TILDE = "libevent-dev_2.1.13-stable-1~deb13u1_arm64.deb"
+TILDE_URL = f"{ORIGIN}/libevent-dev_2.1.13-stable-1%7edeb13u1_arm64.deb"
+
+
+def unquoted(text: str) -> str:
+    """The shell text `text` without what it quotes (single or double quotes, a backslash):
+    what the shell would expand."""
+    kept, quote, index = [], None, 0
+    while index < len(text):
+        char = text[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif quote == '"':
+            if char == "\\":
+                index += 1
+            elif char == '"':
+                quote = None
+        elif char == "\\":
+            index += 1
+        elif char in "'\"":
+            quote = char
+        else:
+            kept.append(char)
+        index += 1
+    return "".join(kept)
+
+
+def test_unquoted_leaves_out_what_the_shell_takes_as_it_is():
+    assert unquoted("""a 'b c' "d \\" e" f\\ g 'h'"'"'i' j""") == "a   fg  j"
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_pin_name_with_tilde(tmp_path: Path, offline: bool):
+    """A URL name with `%7e` is a name with `~` (Debian's versions hold one): read from a pins
+    file too, quoted in every command, and fetched for real."""
+    data = b"libevent\n"
+    pins_file = tmp_path / "pins.txt"
+    pins_file.write_text(f"{TILDE_URL} {sha(data)} {len(data)}\n")
+    (pinned,) = read_pins(pins_file)
+    assert pinned == Pinned(TILDE_URL, sha(data), len(data)) and pinned.name == TILDE
+    served = origin(tmp_path, {TILDE_URL.rsplit("/", 1)[-1]: data})
+    board = LiveBoard(tmp_path, served)
+    ctx = no_demo_checkout(
+        tmp_path, board.fake, offline=offline, environ=host_curl(tmp_path, served)
+    )
+
+    paths = ctx.fetch_to_board([pinned])
+
+    folder = slot(board.root / "downloads", pinned)
+    assert paths == {TILDE: str(folder / TILDE)}
+    assert (folder / TILDE).read_bytes() == data
+    assert (folder / f"{TILDE}.sha256").read_text() == sidecar(data)
+    texts = [call.text for call in board.fake.calls if call.text != ASK_HOME]
+    assert len(texts) == (4 if offline else 2)  # the probe, then the download, or offline
+    # the stream's preparation, the stream (the names on its stdin) and the installation
+    assert shlex.quote(str(folder / TILDE)) in texts[0]
+    assert not [text for text in texts if "~" in unquoted(text)]

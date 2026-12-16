@@ -59,6 +59,14 @@ COPY_EXCLUDES = (".git", ".demo", "ui/node_modules", "ui/.angular")
 
 NOT_CHECKED = "not checked: the board does not answer"  # what a Remote that gave up raises
 
+# `Remote.run_script`: the board command that reads the script from ssh's stdin, and the lines
+# around the script there. bash parses the brace group whole before it runs any of it, so a
+# script cut short on its way runs nothing, and the script's commands get /dev/null as stdin,
+# as `Remote.run`'s do, instead of the rest of the script.
+SCRIPT_COMMAND = "bash -s"
+SCRIPT_START = "{\n"
+SCRIPT_END = "\n} < /dev/null\n"
+
 BOARD_FOLDERS = "sima-demo"  # the demos' board folders, in the board user's home
 # In a demo's board folder: the copy of the checkout and the board-side base (`lib`), each of
 # which a push replaces wholesale, and beside them `state`, for what the board writes and keeps (a
@@ -182,11 +190,26 @@ class Remote:
         return result
 
     def run(self, cmd: str, *, check: bool = True, input: bytes | None = None) -> Completed:
-        """Run `cmd` in the board user's shell; `input` is its stdin (secrets go there)."""
+        """Run `cmd` in the board user's shell; `input` is its stdin (secrets go there). `cmd`
+        is one argument of the board's shell, which Linux limits to 128 KiB: a text that grows
+        with its input goes to `run_script`."""
+        return self._ssh(cmd, cmd, input, check)
+
+    def run_script(self, script: str, *, check: bool = True) -> Completed:
+        """Run the bash text `script` on the board, of any size: it travels on ssh's stdin to
+        `bash -s`, which parses it whole before it runs any of it (a script cut short on its way
+        runs nothing). Its commands get /dev/null as stdin, as `run`'s do. Errors as `run`'s.
+        What does bound it is bash's parser, which recurses once per command of a list: some
+        25,000 commands in one (lines or `&&`) exhaust an 8 MB stack."""
+        stdin = f"{SCRIPT_START}{script}{SCRIPT_END}".encode()
+        return self._ssh(SCRIPT_COMMAND, script, stdin, check)
+
+    def _ssh(self, command: str, what: str, stdin: bytes | None, check: bool) -> Completed:
+        """`command` on the board through ssh, with `stdin`; `what` names it in an error."""
         if self._gave_up:
             raise BoardUnreachable(NOT_CHECKED)
-        result = self._runner([*self.ssh_argv, cmd], input=input)
-        return self.checked(result, f"`{_short(cmd)}` on {self.board.ssh_target}", check=check)
+        result = self._runner([*self.ssh_argv, command], input=stdin)
+        return self.checked(result, f"`{_short(what)}` on {self.board.ssh_target}", check=check)
 
     @property
     def gave_up(self) -> bool:

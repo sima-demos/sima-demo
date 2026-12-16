@@ -7,6 +7,7 @@ the state folder>` in its environment. Beside its log `<state_dir>/logs/<name>.l
 these files, each written to a partial file first and moved in place, so each is there only
 whole:
 
+- `<name>.sh`: the script text, which the wrapper runs, written before the command starts;
 - `<name>.script`: the sha256 of the script text, written before the command starts;
 - `<name>.pid`: the wrapper's process id, written by the wrapper before it runs the script;
 - `<name>.exit`: the command's exit status, written by the wrapper once the script ended;
@@ -20,7 +21,9 @@ result is taken once: the next `run_long` starts afresh.
 
 The check whether it runs and the start happen together under `flock` on `<name>.lock`, held
 only for that moment, so two setups at once (two checkouts copying to the same board folder)
-start it once and both follow it.
+start it once and both follow it. They go to the board as one script on ssh's stdin
+(`Remote.run_script`), which carries the script text in a here-document: no argument holds it,
+whatever its size.
 """
 
 from __future__ import annotations
@@ -61,6 +64,7 @@ __all__ = ["run_long"]
 EXIT = ".exit"  # beside the log: the command's exit status, once it ended
 TAKEN = ".taken"  # the exit file, once a setup has taken the result
 SCRIPT = ".script"  # the sha256 of the script text it runs
+TEXT = ".sh"  # the script text it runs
 PID = ".pid"  # the wrapper's process id
 LOCK = ".lock"  # what the check and the start lock
 WRITTEN = (EXIT, SCRIPT, PID)  # the files written through a partial file
@@ -105,6 +109,18 @@ class _Long:
         return board_write_file_command(
             self.path(suffix), self.root, home=self.home, printf_value=word
         )
+
+    def write_text(self, script: str, sha256: str) -> str:
+        """The board command that writes `script` (its sha256 `sha256`) to `<name>.sh`, through a
+        partial file moved in place, from a here-document (a line ends it): its end marker
+        holds the sha256, so no line of the script is it. A script without a newline at its
+        end gets one."""
+        end = f"SIMA_DEMO_SCRIPT_{sha256}"
+        write = board_write_file_command(
+            self.path(TEXT), self.root, home=self.home, content_on_stdin=True
+        )
+        body = script if script.endswith("\n") else f"{script}\n"
+        return f"{{ {write}; }} <<'{end}' || exit 1\n{body}{end}"
 
     def make_logs(self) -> str:
         """The board command that makes the logs folder below its root, the demo's board folder,
@@ -221,9 +237,9 @@ def _start(ctx: Context, long: _Long, script: str, sha256: str) -> int | None:
     pid = q(long.path(PID))
     write_pid = long.write(PID, '"$$"')
     write_status = long.write(EXIT, '"$status"')
-    # `script` is interpreted once, by its own bash: an `exit` in it ends only that bash, and
-    # the status is still written.
-    wrapper = f"{write_pid} || exit 1; bash -c {q(script)}; status=$?; {write_status}"
+    # `script` runs from its file, in a bash of its own: an `exit` in it ends only that bash,
+    # and the status is still written.
+    wrapper = f"{write_pid} || exit 1; bash {q(long.path(TEXT))}; status=$?; {write_status}"
     start = detached_command([f"{LONG_MARK}={q(long.mark)}"], wrapper, long.log)
     command = "\n".join(
         [
@@ -237,6 +253,7 @@ def _start(ctx: Context, long: _Long, script: str, sha256: str) -> int | None:
             f"else {long.wrapper_search()}",
             'if [ -n "$found" ]; then echo running',
             f"else {long.remove_files()} || exit 1",
+            long.write_text(script, sha256),
             f"{long.write(SCRIPT, sha256)} || exit 1",
             f"cd {q(ctx.state_dir)} || exit 1",
             f"printf '\\n{long.header}\\n' \"$(date '+%F %T')\" >> {q(long.log)} || exit 1",
@@ -249,7 +266,7 @@ def _start(ctx: Context, long: _Long, script: str, sha256: str) -> int | None:
             f"fi; fi; }} 9>> {q(long.path(LOCK))}",
         ]
     )
-    out = ctx.remote.run(command).stdout
+    out = ctx.remote.run_script(command).stdout
     first, _, rest = out.partition("\n")
     if first == "running":
         return None

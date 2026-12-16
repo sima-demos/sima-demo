@@ -595,7 +595,7 @@ The `ctx` a step gets has:
 
 | Name | What it is |
 |---|---|
-| `ctx.board`, `ctx.remote.run("...")` | The context's board and a command on it over ssh. |
+| `ctx.board`, `ctx.remote.run("...")`, `ctx.remote.run_script("...")` | The context's board and a command on it over ssh; a bash text of any size, sent on ssh's stdin to `bash -s` (one argument of `run` holds at most 128 KiB). bash parses the script whole before it runs any of it, so one cut short on its way runs nothing; its commands read /dev/null as stdin, as `run`'s do. |
 | `ctx.role`, `ctx.boards`, `ctx.for_role(role)` | The context's role, every role's board, another role's context (same host, settings and setup). |
 | `ctx.setup` | The run's setup (`name`, `label`, `options`, `host_address`), None without one (see [Setups](#setups)). |
 | `ctx.checkout`, `ctx.mode`, `ctx.board_dir`, `ctx.state_dir`, `ctx.layout` | The checkout on the host, and how and where the demo lives on the board (see [Checkout modes](#checkout-modes)). |
@@ -613,7 +613,9 @@ The `ctx` a step gets has:
 
 `ctx.fetch_to_board(files, folder="downloads")` takes files pinned by their sha256
 (`steps.downloads.Pinned(url, sha256, size=None, name=None)`, `https://` only, or
-`steps.downloads.read_pins(path)` for a file of lines `url sha256 [size]`) and returns each file's
+`steps.downloads.read_pins(path)` for a file of lines `url sha256 [size]`; a name is letters,
+digits, `.`, `_`, `+`, `~` and `-`, the URL's `%2b` and `%7e` decoded, so quote a returned path
+in a command) and returns each file's
 name with its path on the board, in `folder` (relative to the demo's board folder, or in one of
 its `board_folders`), each verified, with a sidecar `<name>.sha256` (its sum and size) beside
 it. A file lies in a folder of its own sha256, `<folder>/<sha256>/<name>`, so two checkouts
@@ -633,7 +635,8 @@ text is followed to its end, then this one starts); when it ended while no setup
 next setup takes its result instead of running it again. So a step whose inputs can change
 without the text changing puts a stamp of its inputs into the text. Two setups at once start it
 once (the board needs `flock`). A board that does not answer for longer than `unreachable_s`
-seconds fails the step, the command running on.
+seconds fails the step, the command running on. The script, of any size, reaches the board on
+ssh's stdin and runs from the file `<state_dir>/logs/<name>.sh` (its `$0`).
 
 `run_long` needs the demo's board folder: it keeps the log and its own files in the state folder
 there and makes nothing at or above that folder. A step that creates it (`board.checkout()`) must
@@ -929,7 +932,9 @@ every ssh command and answers from rules (`fake.on("text", stdout="...")`, `unre
 `stub_executables` for host tools on a PATH of their own, a `FakeDocker` that plays the host's
 `docker` (containers, images and their labels, builds; `missing=True` for a host without it), and
 `make_context` for a `Context` in a temporary checkout. No test talks to a real board or Docker
-daemon.
+daemon. A call's `text`, which rules match and `fake.remote_commands` lists, is the command sent
+to the board; for `ctx.remote.run_script` the script, which `call.script` gives too (None for
+any other call).
 
 ```python
 from sima_demo.testing import FakeBoard, make_context, stub_executables

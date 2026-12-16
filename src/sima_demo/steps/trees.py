@@ -113,14 +113,21 @@ def root_missing(ctx: Context, root: str) -> str:
 
 
 def stream_to_board(
-    ctx: Context, create: Sequence[str], board: str, what: str, *, check: bool = True
+    ctx: Context,
+    create: Sequence[str],
+    board: str,
+    what: str,
+    *,
+    check: bool = True,
+    input: bytes | None = None,
 ) -> Completed:
-    """Run the host's `create` (a tar that writes its stream to stdout) piped over ssh into the
-    board command `board`. A board that does not answer raises BoardUnreachable; with `check`,
-    a failure of either side raises CommandFailed naming `what`."""
+    """Run the host's `create` (a tar that writes its stream to stdout, reading `input` as its
+    stdin) piped over ssh into the board command `board`. A board that does not answer raises
+    BoardUnreachable; with `check`, a failure of either side raises CommandFailed naming
+    `what`."""
     extract = [*ctx.remote.ssh_argv, board]
     pipeline = f"{shlex.join(create)} | {shlex.join(extract)}"
-    copied = ctx.run_logged(["bash", "-o", "pipefail", "-c", pipeline], check=False)
+    copied = ctx.run_logged(["bash", "-o", "pipefail", "-c", pipeline], input=input, check=False)
     return ctx.remote.checked(copied, f"{what} to {ctx.board.ssh_target}", check=check)
 
 

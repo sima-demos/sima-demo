@@ -22,6 +22,7 @@ import pytest
 from test_safety import SHELLS, run_board_command
 
 from sima_demo import Command, Demo, Part
+from sima_demo.readiness import SECTION
 from sima_demo.remote import Completed
 from sima_demo.safety import (
     UnsafeBoardPath,
@@ -328,7 +329,8 @@ def test_the_long_command_owns_everything_from_the_stamp_to_the_stamp(tmp_path: 
     outside = [text for text in fake.remote_commands if not text.startswith(("printf", "cat"))]
     fetch = max(index for index, text in enumerate(outside) if PROBE in text)
     assert outside[fetch + 1 :] == []  # a fix stopped before the run changed nothing
-    assert not [call for call in fake.calls if call.input is not None]  # no stamp written here
+    # no stamp written here (a script call has its text on stdin)
+    assert not [call for call in fake.calls if call.input is not None and call.script is None]
 
 
 def test_a_failed_run_swaps_nothing(tmp_path: Path, monkeypatch):
@@ -344,7 +346,39 @@ def test_a_failed_run_swaps_nothing(tmp_path: Path, monkeypatch):
     with pytest.raises(StepFailed, match="refusing to unpack"):
         step.fix(ctx)
     assert not [text for text in fake.remote_commands if "mv " in text or "chmod" in text]
-    assert not [call for call in fake.calls if call.input is not None]  # no stamp
+    # no stamp (a script call has its text on stdin)
+    assert not [call for call in fake.calls if call.input is not None and call.script is None]
+
+
+def test_unpacking_400_debs_passes_no_argument_over_the_limit(tmp_path: Path):
+    """400 packages: the fetch's look and the long command's check-and-start (the script with
+    every path, in its here-document) reach the board on ssh's stdin, so no argument of any
+    program comes near Linux's limit on one (128 KiB)."""
+    pins = [
+        Pinned(
+            f"{ORIGIN}/libexample{number:03d}-dev_2.1.13-1+b{number}_arm64.deb", sha(str(number))
+        )
+        for number in range(400)
+    ]
+    step = unpacked_step(debs=pins)
+    fake = FakeBoard()
+    fetched(fake, *pins)
+
+    def look(call: Call) -> Completed:
+        """Not running before the start; ended with exit status 0 after it."""
+        started = any("flock -w" in earlier.text for earlier in fake.calls)
+        files = ["0\n" if started else "", "", ""]  # exit, taken, script
+        return Completed(0, "".join(f"{part}\n{SECTION}\n" for part in ["\n", *files, 0]), "")
+
+    fake.on(SECTION, respond=look)
+    fake.on("flock -w", stdout="started 0\n")
+    ctx = context(tmp_path, step, fake)
+
+    step.fix(ctx)
+
+    (start,) = [call for call in fake.calls if "flock -w" in call.text]
+    assert start.script is not None and all(shlex.quote(at(pin)) in start.script for pin in pins)
+    assert max(len(argument) for call in fake.calls for argument in call.argv) < 128 * 1024
 
 
 def test_a_board_stamp_written_by_a_script_is_a_hash():

@@ -206,6 +206,30 @@ def test_the_check_and_the_start_happen_under_the_lock(tmp_path):
     assert [start.index(text) for text in order] == sorted(start.index(text) for text in order)
 
 
+def test_run_long_script_on_stdin(tmp_path):
+    """The check-and-start goes to the board on ssh's stdin and carries the script in a
+    here-document, written to `<name>.sh` under the lock; the wrapper runs that file. No
+    argument holds the script, whatever its size."""
+    fake = FakeBoard()
+    board = LongBoard(fake, ticks=[Tick(b"done\n", exit=0)])
+    ctx = context(fake, tmp_path)
+    script = f"{SCRIPT}\n: {'x' * 500_000}\necho end"
+
+    ctx.run_long("build", script)
+
+    [call] = [call for call in fake.calls if "flock -w" in call.text]
+    assert call.script is not None and call.argv[-1] == "bash -s"
+    assert max(len(argument) for call in fake.calls for argument in call.argv) <= 4096
+    [start] = board.starts
+    end = f"SIMA_DEMO_SCRIPT_{sha256(script)}"
+    text = f"{LOGS}/build.sh"
+    write = f"> {text}.partial ) && mv -f -T -- {text}.partial {text}; }} <<'{end}' || exit 1\n"
+    assert f"{write}{script}\n{end}\n" in start
+    assert f"bash {text}; status=$?" in start
+    order = [REMOVAL, write, f"> {LOGS}/build.script.partial", "setsid -f nohup"]
+    assert [start.index(text) for text in order] == sorted(start.index(text) for text in order)
+
+
 def test_a_start_that_finds_it_running_follows_it(tmp_path):
     fake = FakeBoard()
     board = LongBoard(fake, ticks=[Tick(b"[2/2] b\n", exit=0)])
@@ -536,9 +560,12 @@ def test_a_start_without_the_demo_folder_says_which_step_must_come_first(tmp_pat
 
 
 def run_here(call: Call) -> Completed:
-    """Runs a command for the board with `sh` on this machine."""
+    """Runs what an ssh call sends to the board, with its stdin, in `sh` on this machine, as
+    sshd runs it on the board."""
     assert call.remote is not None, call.argv
-    done = subprocess.run(["sh", "-c", call.remote], capture_output=True, timeout=60)
+    done = subprocess.run(
+        ["sh", "-c", call.argv[-1]], input=call.input, capture_output=True, timeout=60
+    )
     return Completed(done.returncode, done.stdout.decode(), done.stderr.decode())
 
 
@@ -590,10 +617,23 @@ def test_long_command_runs_detached_on_a_real_shell(root):
     assert (logs / "build.script").read_text() == f"{sha256(script)}\n"
     state = str(root / "board" / "state")
     assert printed(ctx)[1:] == [
-        f"build: [1/2] bash 'quoted' {mark(name, state)}",
+        f"build: [1/2] {logs / 'build.sh'} 'quoted' {mark(name, state)}",
         "build: [2/2] failing",
     ]
     assert not list(logs.glob("*.partial"))
+
+
+def test_a_long_script_runs_whole_on_a_real_shell(root):
+    """A script far beyond one argument's limit (128 KiB) runs detached, whole: from its file."""
+    ctx = real_context(root, own_name())
+    script = f"echo '[1/2] start'\n: {'x' * 300_000}\necho '[2/2] end'"
+
+    ctx.run_long("build", script, progress=r"^\[", poll_s=0.05)
+
+    assert printed(ctx)[1:] == ["build: [1/2] start", "build: [2/2] end"]
+    logs = root / "board" / "state" / "logs"
+    assert (logs / "build.sh").read_text() == f"{script}\n"
+    assert (logs / "build.script").read_text() == f"{sha256(script)}\n"
 
 
 def test_an_interrupted_long_command_is_followed_again_on_a_real_shell(root):

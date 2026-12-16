@@ -38,7 +38,7 @@ from pathlib import Path
 from sima_demo.boards import Board
 from sima_demo.context import Context, Host
 from sima_demo.demo import CHECKOUT_MARKER, Demo
-from sima_demo.remote import Completed, run_process
+from sima_demo.remote import SCRIPT_COMMAND, SCRIPT_END, SCRIPT_START, Completed, run_process
 from sima_demo.safety import UnsafeDelete
 from sima_demo.state import Fetch
 
@@ -74,10 +74,22 @@ class Call:
     env: Mapping[str, str] | None = None
 
     @property
+    def script(self) -> str | None:
+        """The script this call runs on the board, when it is `Remote.run_script`'s (`ssh ...
+        -- target bash -s`, the script on its stdin)."""
+        if self.argv[:1] != ["ssh"] or self.argv[-1] != SCRIPT_COMMAND or self.input is None:
+            return None
+        text = self.input.decode("utf-8", errors="replace")
+        if not (text.startswith(SCRIPT_START) and text.endswith(SCRIPT_END)):
+            return None
+        return text.removeprefix(SCRIPT_START).removesuffix(SCRIPT_END)
+
+    @property
     def remote(self) -> str | None:
-        """The command sent to the board, when this call is `ssh ... -- target command`."""
+        """The command sent to the board, when this call is `ssh ... -- target command`: for
+        `Remote.run_script`'s, the script."""
         if self.argv[:1] == ["ssh"] and "--" in self.argv:
-            return self.argv[-1]
+            return self.argv[-1] if self.script is None else self.script
         return None
 
     @property
@@ -88,6 +100,9 @@ class Call:
 @dataclass
 class FakeBoard:
     """Plays the host's tools and the board; `on()` sets what a command returns.
+
+    A call's text is the command sent to the board: for a script (`Remote.run_script`), the
+    script, so rules and `remote_commands` see it like any command.
 
     The board's home is served for `printf %s "$HOME"`; an unreachable board answers every ssh,
     rsync and tar-over-ssh call with ssh's exit status 255. Anything else succeeds with no output
