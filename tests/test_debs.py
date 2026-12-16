@@ -66,6 +66,11 @@ def context(tmp_path: Path, step, fake: FakeBoard, **demo_options):
     return make_context(demo, tmp_path / "checkout", fake=fake)
 
 
+def at(pin: Pinned) -> str:
+    """Where `fetch_to_board` puts a pin: in a folder of its sha256."""
+    return f"{DOWNLOADS}/{pin.sha256}/{pin.name}"
+
+
 def fetched(fake: FakeBoard, *pins: Pinned) -> None:
     """The board has these pins in its download folder already: fetch_to_board fetches none."""
     fake.on(PROBE, stdout="".join(f"{pin.name}\n" for pin in pins))
@@ -153,7 +158,7 @@ APT = (
     "--allow-change-held-packages -o Dpkg::Options::=--force-confdef "
     "-o Dpkg::Options::=--force-confold"
 )
-PATHS = f"{DOWNLOADS}/ros-x_1.0_arm64.deb {DOWNLOADS}/colcon_0.15_all.deb"
+PATHS = f"{at(A)} {at(B)}"
 MANUAL = f"sudo {APT} {PATHS} && sudo apt-mark hold ros-x"
 
 
@@ -235,7 +240,7 @@ def test_debs_from_a_function_of_the_context(tmp_path: Path, monkeypatch):
     ctx = context(tmp_path, step, fake)
     runs = recording(monkeypatch, ctx)
     step.fix(ctx)
-    assert runs[0][1].endswith(f"--force-confold {DOWNLOADS}/ros-x_1.0_arm64.deb")
+    assert runs[0][1].endswith(f"--force-confold {at(A)}")
     wrong = debs_installed("ros", lambda ctx: ["x"], packages={"ros-x": "1"}, readme="ROS")
     with pytest.raises(StepFailed, match="the debs of ros: .*list of Pinned"):
         wrong.fix(context(tmp_path, wrong, FakeBoard()))
@@ -762,9 +767,11 @@ def board_run(
     folder."""
     home = Path(os.path.realpath(tmp_path)) / "board" / "home" / "sima"
     root = home / "sima-demo" / "d"
-    package = deb(root / "downloads", "ros-x_1.0_arm64.deb", {"usr": None, "usr/x": "/usr"})
-    data = Path(package).read_bytes()
+    built = deb(tmp_path / "built", "ros-x_1.0_arm64.deb", {"usr": None, "usr/x": "/usr"})
+    data = Path(built).read_bytes()
     pin = Pinned(f"{ORIGIN}/ros-x_1.0_arm64.deb", hashlib.sha256(data).hexdigest())
+    (root / "downloads" / pin.sha256).mkdir(parents=True)
+    Path(at_root(root, pin)).write_bytes(data)
     for folder, content in (("sysroot.new", stale), ("sysroot", old)):
         if content is not None:
             (root / "trees" / folder).mkdir(parents=True)
@@ -793,6 +800,10 @@ def board_run(
     return status, calls, stderr, root
 
 
+def at_root(root: Path, pin: Pinned) -> str:
+    return str(root / "downloads" / pin.sha256 / pin.name)
+
+
 def stamp_on(root: Path) -> str | None:
     stamp = root / ".stamps" / "sysroot.sha256"
     return stamp.read_text() if stamp.exists() else None
@@ -805,7 +816,9 @@ def test_the_board_runs_the_whole_sequence_as_the_step_sends_it(tmp_path: Path):
     trees = root / "trees"
     assert sorted(os.listdir(trees)) == ["sysroot"]  # filled, swapped in
     assert os.readlink(trees / "sysroot" / "usr" / "x") == "."
-    pin_sum = hashlib.sha256((root / "downloads" / "ros-x_1.0_arm64.deb").read_bytes()).hexdigest()
+    (folder,) = os.listdir(root / "downloads")  # the folder of the deb's sha256
+    pin_sum = hashlib.sha256((root / "downloads" / folder / "ros-x_1.0_arm64.deb").read_bytes())
+    pin_sum = pin_sum.hexdigest()
     script = hashlib.sha256(Path(sysroot.__file__).read_bytes()).hexdigest()
     value = inputs_hash({"debs": pin_sum, "_sysroot.py": script})
     assert stamp_on(root) == f"{value}\n"

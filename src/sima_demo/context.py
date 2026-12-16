@@ -714,11 +714,13 @@ class Context:
 
         `folder` is relative to the demo's board folder (not one of its own folders, and not
         with a checkout the board sees over nfs), or absolute, strictly inside one of
-        `board_roots`; it is made below its root, which must exist. A file counts as there when
-        it has a sidecar `<name>.sha256` holding its pinned sum and its size; any other is
+        `board_roots`; it is made below its root, which must exist. Each file lies in a folder
+        of its own sha256, at `<folder>/<sha256>/<name>` (the returned path), so pins of one
+        name with different sums never replace each other. A file counts as there when it has
+        a sidecar `<name>.sha256` beside it holding its pinned sum and its size; any other is
         replaced: a board with internet downloads it, for an offline board the host downloads
-        it into `.demo/board-downloads` (kept for the next board) and sends it. A file with
-        another sum or size, or a download or copy that broke off, fails the fetch with
+        it into `.demo/board-downloads/<sha256>/<name>` (kept for the next board) and sends it.
+        A file with another sum or size, or a download or copy that broke off, fails the fetch with
         StepFailed in one line that names it and says what to do."""
         from sima_demo.steps.downloads import fetch_to_board  # downloads needs this module
 

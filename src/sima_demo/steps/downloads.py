@@ -1,26 +1,29 @@
 """Pinned downloads on the board: files a board step needs, each pinned by its sha256.
 
-A step asks `ctx.fetch_to_board(files, folder)` and gets each file's path on the board. A file
-counts as there when `<folder>/<name>` and its sidecar `<folder>/<name>.sha256` are files and
-the sidecar holds the pinned sum and the file's size as it is now. The sidecar is removed before
-a file is replaced and written only once the new one is verified and flushed to the disk (`sync`,
-then the sidecar flushed too), so a file cut short (by an interrupted copy, or by a power cut
-before the disk had it) has no sidecar or another size, and is fetched again and verified
-before the call returns; a file is never hashed again once its sidecar is there.
+A step asks `ctx.fetch_to_board(files, folder)` and gets each file's path on the board: a file
+lies in a folder of its own sha256, `<folder>/<sha256>/<name>`, so two pins of one name with
+different sums (two checkouts sharing an absolute folder) never replace each other's file. A file
+counts as there when `<folder>/<sha256>/<name>` and its sidecar `<name>.sha256` beside it are
+files and the sidecar holds the pinned sum and the file's size as it is now. The sidecar is
+removed before a file is replaced and written only once the new one is verified and flushed to
+the disk (`sync`, then the sidecar flushed too), so a file cut short (by an interrupted copy, or
+by a power cut before the disk had it) has no sidecar or another size, and is fetched again and
+verified before the call returns; a file is never hashed again once its sidecar is there.
 
 A board with internet downloads the missing files itself, in one script (curl into
 `<name>.part`, checked with `sha256sum`, moved into place). An offline board (`offline = true`
 in the boards file) never reaches out: the host downloads them into the checkout's
-`.demo/board-downloads/<sha256>` (verified, and kept for the next board) and sends the missing
-ones as one tar stream over ssh into the folder, where each is verified again before its sidecar
-is written.
+`.demo/board-downloads/<sha256>/<name>` (verified, and kept for the next board) and sends the
+missing ones as one tar stream over ssh into the folder, where each is verified again before its
+sidecar is written.
 
 Names (`NAME`) and URLs (`https://` only) are checked when a `Pinned` is made, and go into
 board commands only quoted. On the board nothing is removed but the single files
-`<folder>/<name>.sha256` and `<folder>/<name>.part`, with `safety.board_remove_files_command`
+`<folder>/<sha256>/<name>.sha256` and `.part`, with `safety.board_remove_files_command`
 (`rm -f`, which removes no folder, once the folder resolved to exactly itself); a file at
-`<name>` is replaced with `mv -T`, which never follows a symlink there. On the host, the cache
-is cleaned only through `ctx.delete_host`. Offline staging needs GNU tar on the host (for
+`<name>` is replaced with `mv -T`, which never follows a symlink there. Files that v0.3.0 put
+flat in `<folder>` stay where they are. On the host, the cache is cleaned only through
+`ctx.delete_host`. Offline staging needs GNU tar on the host (for
 `--transform`).
 """
 
@@ -63,7 +66,9 @@ HEX64 = re.compile(r"[0-9a-fA-F]{64}")
 SIDECAR = ".sha256"  # beside a file on the board: `<sha256> <size>`, once it is verified
 PART = ".part"  # beside a file on the board, and in the host's cache: a download until verified
 DOWNLOADS = "downloads"  # the default folder, in the demo's board folder
-HOST_CACHE = "board-downloads"  # in the checkout's .demo: the host's verified copies, by sha256
+HOST_CACHE = (
+    "board-downloads"  # in the checkout's .demo: the host's verified copies, by sha256/name
+)
 AGAIN = "run ./demo.py setup again"  # what to do when a fetch broke off
 SIZE = "stat -c %s -- "  # GNU stat: a file's size in bytes
 # The demo's board folder's own folders, which a download folder there must not be or lie in.
@@ -197,19 +202,20 @@ def _folder(ctx: Context, folder: str) -> tuple[str, str]:
 
 
 class _Files:
-    """One pinned file's paths in the download folder on the board, quoted for a command, and
-    the commands on them. `root` and `home` are the folder's board root and the board user's
-    home, for the removal of single files."""
+    """One pinned file's paths in its sha256's folder in the download folder on the board,
+    quoted for a command, and the commands on them. `root` and `home` are the download folder's
+    board root and the board user's home, for the removal of single files."""
 
     def __init__(self, pin: Pinned, folder: str, root: str, home: str):
-        path = f"{folder}/{pin.name}"
-        self.folder = shlex.quote(folder)
+        self.path = f"{folder}/{pin.sha256}"  # the file's own folder
+        path = f"{self.path}/{pin.name}"
+        self.folder = shlex.quote(self.path)
         self.name = shlex.quote(pin.name)
         self.file = shlex.quote(path)
         self.part = shlex.quote(f"{path}{PART}")
         self.sidecar = shlex.quote(f"{path}{SIDECAR}")
         self.sha256 = pin.sha256  # 64 hex digits: no quoting needed, in quotes or not
-        self._remove = partial(board_remove_files_command, folder, root=root, home=home)
+        self._remove = partial(board_remove_files_command, self.path, root=root, home=home)
         self._names = (f"{pin.name}{SIDECAR}", f"{pin.name}{PART}")
 
     def present(self) -> str:
@@ -257,7 +263,7 @@ def fetch_to_board(
         _stage(ctx, missing, on_board, path)
     elif missing:
         _download_on_board(ctx, missing, on_board, path)
-    return {pin.name: f"{path}/{pin.name}" for pin in pins}
+    return {pin.name: f"{on_board[pin.name].path}/{pin.name}" for pin in pins}
 
 
 def _checked(ctx: Context, result: Completed, what: str, *, logged: bool = False) -> None:
@@ -280,10 +286,12 @@ def _checked(ctx: Context, result: Completed, what: str, *, logged: bool = False
 def _missing(
     ctx: Context, pins: list[Pinned], on_board: dict[str, _Files], folder: str, root: str
 ) -> list[Pinned]:
-    """Make the folder (below its root, which must exist) and the pins not there in it."""
+    """Make the folder and each pin's sha256 folder in it (below the root, which must exist), and
+    the pins not there in them."""
     asked = [
         *root_present(root, root_missing(ctx, root)),
         *folders_below(root, folder),
+        *(command for pin in pins for command in folders_below(root, on_board[pin.name].path)),
         "{ " + "; ".join(on_board[pin.name].present() for pin in pins) + "; }",
     ]
     result = ctx.remote.run(" && ".join(asked), check=False)
@@ -317,6 +325,7 @@ def _download_on_board(
             "not keeping it; check the pin"
         )
         script += [
+            real_folder(files.path),
             files.clear(),
             f"{{ {shlex.join(curl)} -o {files.part} {shlex.quote(pin.url)} "
             f"|| {{ {files.remove_part()}; {failed}; }}; }}",
@@ -335,10 +344,13 @@ def _stage(ctx: Context, missing: list[Pinned], on_board: dict[str, _Files], fol
     names = ", ".join(pin.name for pin in missing)
     ctx.say(f"  copying {names} to {folder} on the board")
     create = ["tar", "-c", "-f", "-", "-C", str(cache), "--no-wildcards"]
-    create += [f"--transform=s|^{pin.sha256}$|{pin.name}{PART}|" for pin in missing]
-    create += ["--", *(pin.sha256 for pin in missing)]
+    create += [
+        f"--transform=s|^{pin.sha256}/{pin.name}$|{pin.sha256}/{pin.name}{PART}|" for pin in missing
+    ]
+    create += ["--", *(f"{pin.sha256}/{pin.name}" for pin in missing)]
     files = [on_board[pin.name] for pin in missing]
-    board = [real_folder(folder), *(file.clear() for file in files)]
+    board = [real_folder(folder), *(real_folder(file.path) for file in files)]
+    board += [file.clear() for file in files]
     board += [f"tar -x -f - -C {shlex.quote(folder)}"]
     board += [
         file.install(
@@ -352,15 +364,19 @@ def _stage(ctx: Context, missing: list[Pinned], on_board: dict[str, _Files], fol
 
 
 def _cached(ctx: Context, pin: Pinned, cache: Path) -> None:
-    """`<cache>/<sha256>`, the pinned file verified: the one there, or downloaded again (into a
-    `.part` that becomes it only once verified). A wrong download fails, naming the file, and
-    leaves nothing of it."""
-    cached, part = cache / pin.sha256, cache / f"{pin.sha256}{PART}"
+    """`<cache>/<sha256>/<name>`, the pinned file verified: the one there, or downloaded again
+    (into a `.part` that becomes it only once verified). A wrong download fails, naming the
+    file, and leaves nothing of it. A file at `<cache>/<sha256>` (v0.3.0's cache) makes way for
+    the folder."""
+    folder = cache / pin.sha256
+    cached, part = folder / pin.name, folder / f"{pin.name}{PART}"
     if cached.is_file() and not cached.is_symlink() and _wrong(cached, pin) is None:
         return
+    if not folder.is_dir() or folder.is_symlink():
+        ctx.delete_host_if_present(folder)
     ctx.delete_host_if_present(cached)
     ctx.delete_host_if_present(part)
-    cache.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     ctx.say(f"  downloading {pin.name} on this host (the board is offline)")
     try:
         try:

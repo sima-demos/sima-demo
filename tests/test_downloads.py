@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import shlex
 import subprocess
 from pathlib import Path
@@ -47,11 +48,17 @@ def sidecar(data: bytes) -> str:
     return f"{sha(data)} {len(data)}\n"
 
 
+def at(file: Pinned, folder: str = FOLDER) -> str:
+    """Where a pinned file lies on the board: in a folder of its sha256."""
+    return f"{folder}/{file.sha256}/{file.name}"
+
+
 def pin(name: str, **options) -> Pinned:
     return Pinned(f"{ORIGIN}/{name}", sha(CONTENT[name]), **options)
 
 
 A, B, C = pin("a.deb"), pin("b.deb", size=len(CONTENT["b.deb"])), pin("c.deb")
+ALL = {pin.name: at(pin) for pin in (A, B, C)}
 
 
 def origin(tmp_path: Path, content: dict[str, bytes] = CONTENT) -> Path:
@@ -226,7 +233,7 @@ def test_a_folder_in_a_declared_board_folder(tmp_path: Path):
     fake = FakeBoard()
     fake.on(PROBE, stdout=present("a.deb"))
     ctx = no_demo_checkout(tmp_path, fake, board_folders=lambda ctx: ["/media/nvme/debs"])
-    assert ctx.fetch_to_board([A], "/media/nvme/debs/v1") == {"a.deb": "/media/nvme/debs/v1/a.deb"}
+    assert ctx.fetch_to_board([A], "/media/nvme/debs/v1") == {"a.deb": at(A, "/media/nvme/debs/v1")}
     (probe,) = [text for text in fake.remote_commands if PROBE in text]
     assert "/media/nvme/debs does not exist on the board: create it, or mount the drive" in probe
     assert "mkdir -- /media/nvme/debs/v1" in probe
@@ -259,7 +266,7 @@ def test_files_are_checked_before_the_board_is_asked(tmp_path: Path, files, mess
 def test_the_same_pin_twice_is_one_file(tmp_path: Path):
     fake = FakeBoard()
     fake.on(PROBE, stdout=present("a.deb"))
-    assert no_demo_checkout(tmp_path, fake).fetch_to_board([A, A]) == {"a.deb": f"{FOLDER}/a.deb"}
+    assert no_demo_checkout(tmp_path, fake).fetch_to_board([A, A]) == {"a.deb": at(A)}
 
 
 # --- what is there --------------------------------------------------------------------------------
@@ -270,14 +277,15 @@ def test_present_and_verified_files_are_not_fetched(tmp_path: Path):
     fake.on(PROBE, stdout=present("a.deb", "b.deb"))
     ctx = no_demo_checkout(tmp_path, fake)
     paths = ctx.fetch_to_board([A, B])
-    assert paths == {"a.deb": f"{FOLDER}/a.deb", "b.deb": f"{FOLDER}/b.deb"}
+    assert paths == {"a.deb": at(A), "b.deb": at(B)}
     (probe,) = [text for text in fake.remote_commands if text != ASK_HOME]
     # the folder is made below the demo's folder, which must exist; then each file counts when
     # it and its sidecar are files (no symlinks) and the sidecar holds the pinned sum
     assert f"{ROOT} does not exist on the board: run ./demo.py setup" in probe
     assert folder_made(FOLDER) in probe
     for file in (A, B):
-        path, sidecar = f"{FOLDER}/{file.name}", f"{FOLDER}/{file.name}.sha256"
+        assert folder_made(f"{FOLDER}/{file.sha256}") in probe  # each sum's own folder
+        path, sidecar = at(file), f"{at(file)}.sha256"
         assert (
             f"if [ -f {path} ] && [ ! -L {path} ] && [ -f {sidecar} ] && [ ! -L {sidecar} ] "
             f'&& [ "$(cat -- {sidecar})" = "{file.sha256} $(stat -c %s -- {path})" ]; '
@@ -303,7 +311,7 @@ def installed(file: Pinned, path: str) -> list[str]:
         f"mv -f -T -- {path}.part {path}",
         f"sync -- {path}",
         f"printf '%s %s\\n' {file.sha256} \"$(stat -c %s -- {path})\" > {path}.sha256",
-        f"sync -- {path}.sha256 {FOLDER}",
+        f"sync -- {path}.sha256 {posixpath.dirname(path)}",
     ]
 
 
@@ -312,13 +320,13 @@ def test_online_board_downloads_missing_ones_in_one_script(tmp_path: Path):
     fake.on(PROBE, stdout=present("a.deb"))
     ctx = no_demo_checkout(tmp_path, fake)
     paths = ctx.fetch_to_board([A, B, C])
-    assert paths == {name: f"{FOLDER}/{name}" for name in ("a.deb", "b.deb", "c.deb")}
+    assert paths == ALL
     (script,) = [text for text in fake.remote_commands if "curl" in text]
     assert script.startswith(f'{{ [ "$(CDPATH= cd -P {FOLDER} 2>/dev/null && pwd -P)" = {FOLDER}')
     assert "command -v curl" in script and "curl is not on the board" in script
     assert f"{ORIGIN}/a.deb" not in script
     for file, limit in ((B, f"--max-filesize {B.size} "), (C, "")):
-        path = f"{FOLDER}/{file.name}"
+        path = at(file)
         steps = [
             f"rm -f -- {path}.sha256 {path}.part",  # no sidecar while the file is replaced
             f"curl -fL --retry 3 -sS -g {limit}-o {path}.part {file.url}",
@@ -340,12 +348,13 @@ def test_offline_board_never_runs_curl_on_the_board(tmp_path: Path):
     ctx = no_demo_checkout(tmp_path, fake, offline=True, environ=environ)
     fake.on(PROBE, stdout=present("a.deb"))
     paths = ctx.fetch_to_board([A, B, C])
-    assert paths == {name: f"{FOLDER}/{name}" for name in ("a.deb", "b.deb", "c.deb")}
+    assert paths == ALL
     assert not [text for text in fake.remote_commands if "curl" in text]
     cache = tmp_path / "checkout" / ".demo" / "board-downloads"
     assert [argv[-1] for argv in curls(ctx)] == [B.url, C.url]  # the host downloads them
-    assert sorted(os.listdir(cache)) == sorted([B.sha256, C.sha256])  # verified, kept
-    assert (cache / B.sha256).read_bytes() == CONTENT["b.deb"]
+    assert sorted(os.listdir(cache)) == sorted([B.sha256, C.sha256])  # a folder a sum
+    assert os.listdir(cache / B.sha256) == ["b.deb"]  # verified, kept
+    assert (cache / B.sha256 / "b.deb").read_bytes() == CONTENT["b.deb"]
     (stream,) = streams(fake)
     create, board = split_stream(stream)
     assert create == [
@@ -356,20 +365,17 @@ def test_offline_board_never_runs_curl_on_the_board(tmp_path: Path):
         "-C",
         str(cache),
         "--no-wildcards",
-        f"--transform=s|^{B.sha256}$|b.deb.part|",
-        f"--transform=s|^{C.sha256}$|c.deb.part|",
+        f"--transform=s|^{B.sha256}/b.deb$|{B.sha256}/b.deb.part|",
+        f"--transform=s|^{C.sha256}/c.deb$|{C.sha256}/c.deb.part|",
         "--",
-        B.sha256,
-        C.sha256,
+        f"{B.sha256}/b.deb",
+        f"{C.sha256}/c.deb",
     ]
     assert "curl" not in board
     assert board.startswith(f'{{ [ "$(CDPATH= cd -P {FOLDER} 2>/dev/null && pwd -P)" = {FOLDER}')
-    steps = [f"rm -f -- {FOLDER}/b.deb.sha256 {FOLDER}/b.deb.part", f"tar -x -f - -C {FOLDER}"]
+    steps = [f"rm -f -- {at(B)}.sha256 {at(B)}.part", f"tar -x -f - -C {FOLDER}"]
     for file in (B, C):
-        path = f"{FOLDER}/{file.name}"
-        steps += [
-            *installed(file, path),
-        ]
+        steps += installed(file, at(file))
     assert [board.index(step) for step in steps] == sorted(board.index(s) for s in steps)
     assert not [word for word in [*create, *shlex.split(board)] if word in TAR_ABSOLUTE]
     assert stream.argv[:4] == ["bash", "-o", "pipefail", "-c"]
@@ -390,16 +396,18 @@ def test_offline_host_cache_is_reused(tmp_path: Path):
 def test_a_damaged_cached_file_is_downloaded_again(tmp_path: Path):
     environ = host_curl(tmp_path, origin(tmp_path))
     cache = tmp_path / "checkout" / ".demo" / "board-downloads"
-    cache.mkdir(parents=True)
-    (cache / A.sha256).write_bytes(b"package")  # cut short
-    (cache / f"{B.sha256}.part").write_bytes(b"left by a stopped download")
+    (cache / A.sha256).mkdir(parents=True)
+    (cache / B.sha256).mkdir()
+    (cache / A.sha256 / "a.deb").write_bytes(b"package")  # cut short
+    (cache / B.sha256 / "b.deb.part").write_bytes(b"left by a stopped download")
     ctx = no_demo_checkout(tmp_path, FakeBoard(), offline=True, environ=environ)
     ctx.fetch_to_board([A, B])
     assert [argv[-1] for argv in curls(ctx)] == [A.url, B.url]
     assert sorted(os.listdir(cache)) == sorted([A.sha256, B.sha256])
-    assert (cache / A.sha256).read_bytes() == CONTENT["a.deb"]
-    assert str(cache / A.sha256) in ctx.host.remover.removed
-    assert str(cache / f"{B.sha256}.part") in ctx.host.remover.removed
+    assert (cache / A.sha256 / "a.deb").read_bytes() == CONTENT["a.deb"]
+    assert os.listdir(cache / B.sha256) == ["b.deb"]
+    assert str(cache / A.sha256 / "a.deb") in ctx.host.remover.removed
+    assert str(cache / B.sha256 / "b.deb.part") in ctx.host.remover.removed
 
 
 @pytest.mark.parametrize(
@@ -416,8 +424,9 @@ def test_wrong_sum_on_the_host_fails_and_keeps_nothing(tmp_path: Path, served: b
     with pytest.raises(StepFailed, match=f"{B.url} gave b.deb {message}"):
         ctx.fetch_to_board([A, B])
     cache = tmp_path / "checkout" / ".demo" / "board-downloads"
-    assert os.listdir(cache) == [A.sha256]  # a's, verified; nothing of b's
-    assert str(cache / f"{B.sha256}.part") in ctx.host.remover.removed
+    assert os.listdir(cache / A.sha256) == ["a.deb"]  # a's, verified; nothing of b's
+    assert os.listdir(cache / B.sha256) == []
+    assert str(cache / B.sha256 / "b.deb.part") in ctx.host.remover.removed
     assert streams(fake) == []  # the board got nothing
 
 
@@ -427,7 +436,8 @@ def test_a_failed_host_download_names_the_file(tmp_path: Path):
     ctx = no_demo_checkout(tmp_path, fake, offline=True, environ=environ)
     with pytest.raises(StepFailed, match=f"downloading b.deb from {B.url} on this host: curl"):
         ctx.fetch_to_board([A, B])
-    assert os.listdir(tmp_path / "checkout" / ".demo" / "board-downloads") == [A.sha256]
+    cache = tmp_path / "checkout" / ".demo" / "board-downloads"
+    assert os.listdir(cache / A.sha256) == ["a.deb"] and os.listdir(cache / B.sha256) == []
     assert streams(fake) == []
 
 
@@ -462,6 +472,17 @@ def board_curl(served: Path, log: Path) -> str:
         'echo "curl: (63) Maximum file size exceeded" >&2; return 63; fi; '
         f'cat -- {file} > "$sima_out"; }}; '
     )
+
+
+def slot(folder: Path, file: Pinned) -> Path:
+    """The folder of a pinned file's sha256 in the download folder `folder`."""
+    return folder / file.sha256
+
+
+def made(folder: Path, file: Pinned) -> Path:
+    """`slot`, made."""
+    (path := slot(folder, file)).mkdir(parents=True)
+    return path
 
 
 class LiveBoard:
@@ -525,30 +546,31 @@ def test_truncated_board_file_without_sidecar_is_replaced(tmp_path: Path, offlin
     board = LiveBoard(tmp_path, served)
     folder = board.root / "downloads"
     folder.mkdir()
-    (folder / "a.deb").write_bytes(CONTENT["a.deb"][:4])  # cut short, no sidecar
-    (folder / "a.deb.part").write_bytes(b"left by a stopped download")
-    (folder / "b.deb").write_bytes(b"another package\n")
-    (folder / "b.deb.sha256").write_text(sidecar(b"another package\n"))
-    (folder / "c.deb").write_bytes(CONTENT["c.deb"])
-    (folder / "c.deb.sha256").write_text(sidecar(CONTENT["c.deb"]))
+    a, b, c = (made(folder, file) for file in (A, B, C))
+    (a / "a.deb").write_bytes(CONTENT["a.deb"][:4])  # cut short, no sidecar
+    (a / "a.deb.part").write_bytes(b"left by a stopped download")
+    (b / "b.deb").write_bytes(b"another package\n")
+    (b / "b.deb.sha256").write_text(sidecar(b"another package\n"))
+    (c / "c.deb").write_bytes(CONTENT["c.deb"])
+    (c / "c.deb.sha256").write_text(sidecar(CONTENT["c.deb"]))
     environ = host_curl(tmp_path, served)
     ctx = no_demo_checkout(tmp_path, board.fake, offline=offline, environ=environ)
     paths = ctx.fetch_to_board([A, B, C])
-    assert paths == {name: str(folder / name) for name in ("a.deb", "b.deb", "c.deb")}
+    assert paths == {file.name: str(slot(folder, file) / file.name) for file in (A, B, C)}
     for file in (A, B, C):
-        assert (folder / file.name).read_bytes() == CONTENT[file.name]
-        assert (folder / f"{file.name}.sha256").read_text() == sidecar(CONTENT[file.name])
-    assert sorted(os.listdir(folder)) == sorted(
-        ["a.deb", "a.deb.sha256", "b.deb", "b.deb.sha256", "c.deb", "c.deb.sha256"]
-    )
+        assert (slot(folder, file) / file.name).read_bytes() == CONTENT[file.name]
+        assert (slot(folder, file) / f"{file.name}.sha256").read_text() == sidecar(
+            CONTENT[file.name]
+        )
+        assert sorted(os.listdir(slot(folder, file))) == [file.name, f"{file.name}.sha256"]
     fetched = [f"{ORIGIN}/a.deb", f"{ORIGIN}/b.deb"]
     assert (board.board_curls(), [argv[-1] for argv in curls(ctx)]) == (
         ([], fetched) if offline else (fetched, [])
     )
     # the board removes only the stale sidecars and parts, file by file, before the copy
     assert board.removed == [
-        f"PATH rm -f -- {folder}/a.deb.sha256 {folder}/a.deb.part",
-        f"PATH rm -f -- {folder}/b.deb.sha256 {folder}/b.deb.part",
+        f"PATH rm -f -- {a}/a.deb.sha256 {a}/a.deb.part",
+        f"PATH rm -f -- {b}/b.deb.sha256 {b}/b.deb.part",
     ]
     # and the next fetch finds them all there
     assert ctx.fetch_to_board([A, B, C]) == paths
@@ -562,9 +584,10 @@ def test_a_download_with_another_sum_on_the_board_is_not_kept(tmp_path: Path):
     with pytest.raises(StepFailed, match=f"b.deb from {B.url} does not have the pinned sha256"):
         ctx.fetch_to_board([A, B])
     folder = board.root / "downloads"
-    assert (folder / "a.deb").read_bytes() == CONTENT["a.deb"]  # downloaded before b
-    assert not (folder / "b.deb").exists() and not (folder / "b.deb.sha256").exists()
-    assert board.removed[-1] == f"PATH rm -f -- {folder}/b.deb.part"  # the bad download
+    assert (slot(folder, A) / "a.deb").read_bytes() == CONTENT["a.deb"]  # downloaded before b
+    b = slot(folder, B)
+    assert not (b / "b.deb").exists() and not (b / "b.deb.sha256").exists()
+    assert board.removed[-1] == f"PATH rm -f -- {b}/b.deb.part"  # the bad download
 
 
 def test_an_online_board_without_curl_says_so(tmp_path: Path):
@@ -594,15 +617,16 @@ def test_a_sidecar_with_the_sum_but_another_size_is_replaced(tmp_path: Path, off
     board = LiveBoard(tmp_path, served)
     folder = board.root / "downloads"
     folder.mkdir()
-    (folder / "a.deb").write_bytes(CONTENT["a.deb"][:4])
-    (folder / "a.deb.sha256").write_text(sidecar(CONTENT["a.deb"]))
+    a = made(folder, A)
+    (a / "a.deb").write_bytes(CONTENT["a.deb"][:4])
+    (a / "a.deb.sha256").write_text(sidecar(CONTENT["a.deb"]))
     ctx = no_demo_checkout(
         tmp_path, board.fake, offline=offline, environ=host_curl(tmp_path, served)
     )
-    assert ctx.fetch_to_board([A]) == {"a.deb": str(folder / "a.deb")}
-    assert (folder / "a.deb").read_bytes() == CONTENT["a.deb"]
-    assert (folder / "a.deb.sha256").read_text() == sidecar(CONTENT["a.deb"])
-    assert board.removed == [f"PATH rm -f -- {folder}/a.deb.sha256 {folder}/a.deb.part"]
+    assert ctx.fetch_to_board([A]) == {"a.deb": str(a / "a.deb")}
+    assert (a / "a.deb").read_bytes() == CONTENT["a.deb"]
+    assert (a / "a.deb.sha256").read_text() == sidecar(CONTENT["a.deb"])
+    assert board.removed == [f"PATH rm -f -- {a}/a.deb.sha256 {a}/a.deb.part"]
 
 
 def test_an_interrupted_stream_is_copied_again_by_the_next_fetch(tmp_path: Path):
@@ -618,15 +642,22 @@ def test_an_interrupted_stream_is_copied_again_by_the_next_fetch(tmp_path: Path)
     assert str(failed.value).startswith("the copy of a.deb, b.deb to the board broke off (")
     assert str(failed.value).endswith("): run ./demo.py setup again")
     folder = board.root / "downloads"
-    assert not [name for name in os.listdir(folder) if name.endswith(".sha256")]
+    assert not [
+        name
+        for file in (A, B)
+        for name in os.listdir(slot(folder, file))
+        if name.endswith(".sha256")
+    ]
     ctx = no_demo_checkout(tmp_path, board.fake, offline=True, environ=environ)
     assert ctx.fetch_to_board([A, B]) == {
-        "a.deb": str(folder / "a.deb"),
-        "b.deb": str(folder / "b.deb"),
+        "a.deb": str(slot(folder, A) / "a.deb"),
+        "b.deb": str(slot(folder, B) / "b.deb"),
     }
     for file in (A, B):
-        assert (folder / file.name).read_bytes() == CONTENT[file.name]
-        assert (folder / f"{file.name}.sha256").read_text() == sidecar(CONTENT[file.name])
+        assert (slot(folder, file) / file.name).read_bytes() == CONTENT[file.name]
+        assert (slot(folder, file) / f"{file.name}.sha256").read_text() == sidecar(
+            CONTENT[file.name]
+        )
     assert curls(ctx) == []  # from the host's cache
 
 
@@ -643,12 +674,80 @@ def test_a_download_bigger_than_its_pinned_size_is_stopped(tmp_path: Path, offli
     with pytest.raises(StepFailed, match=f"downloading b.deb from {B.url} on {where}"):
         ctx.fetch_to_board([B])
     folder = board.root / "downloads"
-    assert not (folder / "b.deb").exists() and not (folder / "b.deb.sha256").exists()
+    b = slot(folder, B)
+    assert not (b / "b.deb").exists() and not (b / "b.deb.sha256").exists()
     if offline:
         (argv,) = curls(ctx)
         assert argv[argv.index("--max-filesize") + 1] == str(B.size) and "-g" in argv
-        assert os.listdir(tmp_path / "checkout" / ".demo" / "board-downloads") == []
+        assert os.listdir(tmp_path / "checkout" / ".demo" / "board-downloads" / B.sha256) == []
     else:
         (script,) = [text for text in board.fake.remote_commands if "curl -fL" in text]
         assert f"--max-filesize {B.size} " in script
-        assert board.removed[-1] == f"PATH rm -f -- {folder}/b.deb.part"
+        assert board.removed[-1] == f"PATH rm -f -- {b}/b.deb.part"
+
+
+# --- a folder per sha256 --------------------------------------------------------------------------
+
+
+def test_fetch_paths_are_per_sum(tmp_path: Path):
+    fake = FakeBoard()
+    fake.on(PROBE, stdout=present("a.deb"))
+    paths = no_demo_checkout(tmp_path, fake).fetch_to_board([A])
+    assert paths == {"a.deb": f"{FOLDER}/{A.sha256}/a.deb"}
+    (probe,) = [text for text in fake.remote_commands if PROBE in text]
+    assert folder_made(f"{FOLDER}/{A.sha256}") in probe
+    assert f"{FOLDER}/a.deb" not in probe  # nothing at the flat path
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_two_sums_same_name_both_stay(tmp_path: Path, offline: bool):
+    """Two checkouts pinning one name with different sums into one absolute folder do not
+    replace each other's file, and each sidecar holds its own sum."""
+    mine, other = b"package, as one checkout pins it\n", b"package, as another pins it\n"
+    served = tmp_path / "served"
+    served.mkdir()
+    board = LiveBoard(tmp_path, served)
+    folder = board.root / "downloads"
+    pins = []
+    for number, data in enumerate((mine, other)):
+        (served / "x.deb").write_bytes(data)
+        pins.append(Pinned(f"{ORIGIN}/x.deb", sha(data)))
+        ctx = no_demo_checkout(
+            tmp_path / f"checkout{number}",
+            board.fake,
+            offline=offline,
+            environ=host_curl(tmp_path, served),
+        )
+        assert ctx.fetch_to_board([pins[-1]]) == {"x.deb": str(slot(folder, pins[-1]) / "x.deb")}
+    for pinned, data in zip(pins, (mine, other), strict=True):
+        assert (slot(folder, pinned) / "x.deb").read_bytes() == data
+        assert (slot(folder, pinned) / "x.deb.sha256").read_text() == sidecar(data)
+    assert sorted(os.listdir(folder)) == sorted(pinned.sha256 for pinned in pins)
+    # each fetch removed (stale sidecar and part) only in its own sum's folder
+    assert board.removed == [
+        f"PATH rm -f -- {slot(folder, pinned)}/x.deb.sha256 {slot(folder, pinned)}/x.deb.part"
+        for pinned in pins
+    ]
+
+
+def test_offline_stage_uses_per_sum_cache(tmp_path: Path):
+    ctx = no_demo_checkout(
+        tmp_path, FakeBoard(), offline=True, environ=host_curl(tmp_path, origin(tmp_path))
+    )
+    ctx.fetch_to_board([A])
+    cache = tmp_path / "checkout" / ".demo" / "board-downloads"
+    assert (cache / A.sha256 / "a.deb").read_bytes() == CONTENT["a.deb"]
+    assert os.listdir(cache) == [A.sha256]
+
+
+def test_a_flat_cache_file_of_v0_3_0_makes_way_for_the_folder(tmp_path: Path):
+    """v0.3.0 kept `<cache>/<sha256>` as a file: the folder of that name replaces it."""
+    cache = tmp_path / "checkout" / ".demo" / "board-downloads"
+    cache.mkdir(parents=True)
+    (cache / A.sha256).write_bytes(CONTENT["a.deb"])
+    ctx = no_demo_checkout(
+        tmp_path, FakeBoard(), offline=True, environ=host_curl(tmp_path, origin(tmp_path))
+    )
+    ctx.fetch_to_board([A])
+    assert (cache / A.sha256 / "a.deb").read_bytes() == CONTENT["a.deb"]
+    assert str(cache / A.sha256) in ctx.host.remover.removed
