@@ -38,9 +38,11 @@ from sima_demo.remote import Completed
 from sima_demo.safety import (
     UnsafeBoardPath,
     UnsafeDelete,
+    folders_below,
     paths_meet,
-    real_folder_test,
+    real_folder,
     refusal,
+    root_present,
 )
 from sima_demo.steps import IN_UP, Problem, Step, StepFailed
 from sima_demo.steps._files import checkout_file
@@ -104,38 +106,10 @@ def given_board_path(path: str) -> str:
     return path
 
 
-def real_folder(folder: str) -> str:
-    """A board command: `folder` resolves to exactly itself, else a refusal that fails."""
-    refused = refusal(
-        f"sima-demo: {folder} on the board is a symlink or inside one: not copying into it; "
-        "make it a real folder on the board"
-    )
-    return f"{{ {real_folder_test(folder)} || {{ {refused}; }}; }}"
-
-
 def root_missing(ctx: Context, root: str) -> str:
     """What to do when the board root `root` does not exist: the demo's own folder is made by
     setup, a declared one by its owner."""
     return "run ./demo.py setup" if root == ctx.layout.root else "create it, or mount the drive"
-
-
-def root_present(root: str, missing: str) -> list[str]:
-    """Board commands: `root` exists (else a refusal saying `missing`: what to do) and resolves
-    to exactly itself. Nothing is made at or above it."""
-    absent = refusal(f"sima-demo: {root} does not exist on the board: {missing}")
-    q = shlex.quote(root)
-    return [f"{{ [ -e {q} ] || [ -L {q} ] || {{ {absent}; }}; }}", real_folder(root)]
-
-
-def folders_below(root: str, folder: str) -> list[str]:
-    """Board commands that make each folder below `root` down to `folder` (when `folder` lies
-    below it), each checked to resolve to exactly itself before anything is made in it."""
-    made, path = [], root
-    for part in PurePosixPath(folder).relative_to(root).parts:
-        path = f"{path}/{part}"
-        made += [f"{{ [ -d {shlex.quote(path)} ] || mkdir -- {shlex.quote(path)}; }}"]
-        made += [real_folder(path)]
-    return made
 
 
 def stream_to_board(

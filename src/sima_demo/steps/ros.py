@@ -32,7 +32,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from sima_demo.context import demo_code
-from sima_demo.safety import UnsafeDelete, refusal
+from sima_demo.safety import UnsafeDelete, folders_below, refusal, root_present
 from sima_demo.steps import Problem, StepFailed, long_command_name
 from sima_demo.steps.board import key_values
 from sima_demo.steps.stamp import board_path, inputs_hash
@@ -40,10 +40,8 @@ from sima_demo.steps.trees import (
     NAME,
     BoardFolder,
     demo_board_path,
-    folders_below,
     given_board_path,
     root_missing,
-    root_present,
     step_stamp,
 )
 

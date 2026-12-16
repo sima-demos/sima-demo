@@ -41,7 +41,13 @@ from sima_demo.parts import (
 )
 from sima_demo.readiness import SECTION
 from sima_demo.remote import BoardUnreachable
-from sima_demo.safety import board_remove_files_command
+from sima_demo.safety import (
+    PARTIAL,
+    board_folder_command,
+    board_remove_files_command,
+    board_write_file_command,
+    real_folder,
+)
 from sima_demo.state import StateError
 from sima_demo.steps import StepFailed
 from sima_demo.steps.stamp import board_path
@@ -56,7 +62,6 @@ TAKEN = ".taken"  # the exit file, once a setup has taken the result
 SCRIPT = ".script"  # the sha256 of the script text it runs
 PID = ".pid"  # the wrapper's process id
 LOCK = ".lock"  # what the check and the start lock
-PARTIAL = ".partial"  # beside a file: the file until it is moved in place
 WRITTEN = (EXIT, SCRIPT, PID)  # the files written through a partial file
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MARK_HASH = 12  # hex digits of the state folder's sha256 in the mark
@@ -92,6 +97,17 @@ class _Long:
     def is_header(self, line: str) -> bool:
         before, _, after = self.header.partition("%s")
         return line.startswith(before) and line.endswith(after) and len(line) > len(before + after)
+
+    def write(self, suffix: str, word: str) -> str:
+        """The board command that writes the shell word `word` (`board_write_file_command`'s
+        `printf_value`) as a line to `<name><suffix>`, through a partial file moved in place."""
+        return board_write_file_command(
+            self.path(suffix), self.root, home=self.home, printf_value=word
+        )
+
+    def make_logs(self) -> str:
+        """The board command that makes the logs folder below its root, which must exist."""
+        return board_folder_command(self.logs, self.root, home=self.home)
 
     def remove_files(self) -> str:
         """The board command that removes the files of the run before, partial ones included
@@ -129,14 +145,6 @@ class _Look:
 def _bre_literal(text: str) -> str:
     """`text` as a grep basic regex that matches exactly it."""
     return re.sub(r"([.\[\]*^$\\])", r"\\\1", text)
-
-
-def _write_whole(path: str, word: str) -> str:
-    """Shell text that writes the shell word `word` as a line to `path`, through a partial file
-    moved in place."""
-    q = shlex.quote
-    partial = q(path + PARTIAL)
-    return f"printf '%s\\n' {word} > {partial} && mv -f -- {partial} {q(path)}"
 
 
 def _look(ctx: Context, long: _Long, since: int | None) -> _Look:
@@ -205,22 +213,22 @@ def _start(ctx: Context, long: _Long, script: str, sha256: str) -> int | None:
     wrapper that did not start raises StepFailed with the log's last line."""
     q = shlex.quote
     pid = q(long.path(PID))
-    write_pid = _write_whole(long.path(PID), '"$$"')
-    write_status = _write_whole(long.path(EXIT), '"$status"')
+    write_pid = long.write(PID, '"$$"')
+    write_status = long.write(EXIT, '"$status"')
     # `script` is interpreted once, by its own bash: an `exit` in it ends only that bash, and
     # the status is still written.
     wrapper = f"{write_pid} || exit 1; bash -c {q(script)}; status=$?; {write_status}"
     start = detached_command([f"{LONG_MARK}={q(long.mark)}"], wrapper, long.log)
     command = "\n".join(
         [
-            f"mkdir -p -- {q(long.logs)} || exit 1",
+            f"{long.make_logs()} || exit 1",
             f"{{ flock -w {LOCK_WAIT_S} 9; locked=$?",
             'if [ "$locked" -eq 1 ]; then echo busy',
             'elif [ "$locked" -ne 0 ]; then echo "flock failed: $locked" >&2; exit 1',
             f"else {long.wrapper_search()}",
             'if [ -n "$found" ]; then echo running',
             f"else {long.remove_files()} || exit 1",
-            f"{_write_whole(long.path(SCRIPT), sha256)} || exit 1",
+            f"{long.write(SCRIPT, sha256)} || exit 1",
             f"cd {q(ctx.state_dir)} || exit 1",
             f"printf '\\n{long.header}\\n' \"$(date '+%F %T')\" >> {q(long.log)} || exit 1",
             f"size=$(stat -c %s -- {q(long.log)}) || exit 1",
@@ -262,8 +270,10 @@ def _ended(ctx: Context, long: _Long, status: int | None, last: str | None) -> N
             "restarted): run ./demo.py setup again to start it again"
         )
     ctx.log_setup(f"{long.name}: exit status {status}")
-    # another setup that followed the same run may have taken it already
-    ctx.remote.run(f"mv -f -- {q(long.path(EXIT))} {q(long.path(TAKEN))} 2>/dev/null || true")
+    # another setup that followed the same run may have taken it already; the logs folder must
+    # resolve to exactly itself, as for every write there
+    take = f"mv -f -T -- {q(long.path(EXIT))} {q(long.path(TAKEN))}"
+    ctx.remote.run(f"{real_folder(long.logs)} && {{ {take} 2>/dev/null || true; }}")
     if status == 0:
         return
     if last is None:

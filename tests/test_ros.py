@@ -20,7 +20,12 @@ from test_safety import SHELLS, run_board_command
 
 from sima_demo import Command, Demo, Part
 from sima_demo.remote import Completed
-from sima_demo.safety import UnsafeBoardPath, board_remove_files_command, refusal
+from sima_demo.safety import (
+    UnsafeBoardPath,
+    board_remove_files_command,
+    board_write_file_command,
+    refusal,
+)
 from sima_demo.steps import Problem, StepFailed
 from sima_demo.steps.debs import debs_installed, debs_unpacked
 from sima_demo.steps.downloads import Pinned
@@ -160,12 +165,11 @@ def stamp_of(board: Board, *, files=FILES, msgs=MSGS, extra=None, argv=()) -> st
 
 
 def stamp_write(board: Board, value: str) -> str:
-    """The board text that writes the stamp `value`: a partial file moved over it."""
-    stamp = shlex.quote(f"{board.stamps}/nodes.sha256")
-    partial = shlex.quote(f"{board.stamps}/nodes.sha256.partial")
-    return (
-        f"mkdir -p -- {shlex.quote(str(board.stamps))} && printf '%s\\n' {value} > {partial} "
-        f"&& mv -f -- {partial} {stamp}"
+    """The board text that writes the stamp `value`: the library's board writer (test_safety
+    pins its text), in the demo's folder."""
+    stamp = f"{board.stamps}/nodes.sha256"
+    return board_write_file_command(
+        stamp, str(board.root), home=str(board.home), printf_value=value
     )
 
 
@@ -285,7 +289,7 @@ def test_fix_runs_colcon_as_a_long_command_with_sources_and_underlays(
     assert chain.startswith(f"{remove} && ")
     same = f"{unchanged(board, 'files', FILES)} && {unchanged(board, 'msgs', MSGS)}"
     assert chain.endswith(f" && {same} && {command} && {same} && {stamp_write(board, value)}")
-    made = chain.index(f"mkdir -- {q(board.ws)}; }}")
+    made = chain.index(f"mkdir -- {q(board.ws)} || [ -d {q(board.ws)} ]; }}")
     assert made < chain.index(f"[ -d {q(board.src)} ] ||") < chain.index(same)
     assert f"{board.src} is not on the board" in chain
     assert reads(board.fake) == [reads(board.fake)[0]]  # one read of the stamps, nothing else

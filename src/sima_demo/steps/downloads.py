@@ -38,17 +38,20 @@ from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
 from sima_demo.remote import BOARD_BASE, BOARD_CHECKOUT, BOARD_STATE, Completed
-from sima_demo.safety import board_remove_files_command, refusal
+from sima_demo.safety import (
+    board_remove_files_command,
+    folders_below,
+    real_folder,
+    refusal,
+    root_present,
+)
 from sima_demo.steps import StepFailed
 from sima_demo.steps._files import public_download, sha256_of
 from sima_demo.steps.stamp import board_path
 from sima_demo.steps.trees import (
     STAMPS,
     TREES,
-    folders_below,
-    real_folder,
     root_missing,
-    root_present,
     stream_to_board,
 )
 

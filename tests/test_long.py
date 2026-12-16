@@ -41,7 +41,12 @@ SUFFIXES = (
     ".pid.partial",
 )
 REMOVAL = f"rm -f -- {' '.join(f'{LOGS}/build{suffix}' for suffix in SUFFIXES)}"
-TAKE = f"mv -f -- {LOGS}/build.exit {LOGS}/build.taken"
+REAL_LOGS = (
+    f'{{ [ "$(CDPATH= cd -P {LOGS} 2>/dev/null && pwd -P)" = {LOGS} ] || '
+    f"{{ printf '%s\\n' 'sima-demo: {LOGS} on the board is a symlink or inside one: not writing "
+    "into it; make it a real folder on the board' >&2; false; }; }"
+)
+TAKE = f"{REAL_LOGS} && {{ mv -f -T -- {LOGS}/build.exit {LOGS}/build.taken 2>/dev/null || true; }}"
 
 
 def sha256(text: str) -> str:
@@ -183,8 +188,11 @@ def test_the_check_and_the_start_happen_under_the_lock(tmp_path):
     ctx.run_long("build", SCRIPT)
 
     [start] = board.starts
+    assert "mkdir -p" not in start and f"mkdir -- {FOLDER} " not in start
     order = [
-        f"mkdir -p -- {LOGS}",
+        f"{{ [ -e {FOLDER} ] || [ -L {FOLDER} ] || ",  # the demo's folder is not made
+        f"{{ [ -d {FOLDER}/state ] || mkdir -- {FOLDER}/state || [ -d {FOLDER}/state ]; }}",
+        f"{{ [ -d {LOGS} ] || mkdir -- {LOGS} || [ -d {LOGS} ]; }} && {REAL_LOGS} || exit 1",
         "flock -w 30 9",
         f"cat -- {LOGS}/build.pid",  # does its wrapper run?
         REMOVAL,  # the files of the run before, partial ones too
@@ -472,7 +480,8 @@ def run_here(call: Call) -> Completed:
 
 def real_context(root: Path, name: str, checkout: str = "checkout") -> Context:
     """A context of the demo `name` whose board is this machine, its board folder `root/board`
-    (copy mode), with real time."""
+    (copy mode, made as setup makes it), with real time."""
+    (root / "board").mkdir(exist_ok=True)
     fake = FakeBoard()
     fake.on("", respond=run_here)  # every command
     ctx = make_context(demo(name), root / checkout, fake=fake)

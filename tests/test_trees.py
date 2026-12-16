@@ -203,7 +203,8 @@ def test_fix_streams_tar_and_swaps_with_guarded_deletes(tmp_path: Path):
     assert "mkdir -p" not in made and f"mkdir -- {ROOT} " not in made
     assert f"{ROOT} does not exist on the board: run ./demo.py setup" in made
     assert f"&& {{ [ ! -L {OUT} ] || {{ printf " in made
-    assert f"&& {{ [ -d {TREES} ] || mkdir -- {TREES}; }} && {{ {real(TREES)} || " in made
+    made_trees = f"{{ [ -d {TREES} ] || mkdir -- {TREES} || [ -d {TREES} ]; }}"
+    assert f"&& {made_trees} && {{ {real(TREES)} || " in made
     assert made.endswith(f"; }}; }} && mkdir -- {NEW}")
     order = [real(ROOT), f"[ ! -L {OUT} ]", f"mkdir -- {TREES}", real(TREES), f"mkdir -- {NEW}"]
     assert [made.index(text) for text in order] == sorted(made.index(text) for text in order)
@@ -538,8 +539,13 @@ def test_delete_dummy_deletes_a_folder_strictly_inside_the_root(
 
 
 def folder_line(fake: FakeBoard) -> str:
-    """The fix's command that makes the folders (the third the board got, after the home)."""
-    (command,) = [text for text in fake.remote_commands if text.startswith("{ [ -e ")]
+    """The fix's command that makes the folders (the third the board got, after the home), not
+    the stamp's write, which starts with the same check of the root."""
+    (command,) = [
+        text
+        for text in fake.remote_commands
+        if text.startswith("{ [ -e ") and ".partial" not in text
+    ]
     return command
 
 
@@ -596,7 +602,7 @@ def test_a_demo_folder_under_a_symlink_gets_nothing_made_outside(tmp_path: Path)
     status, stderr = run_folder_line(tmp_path, home, fake)
     assert (
         status != 0
-        and "is a symlink or inside one: not copying into it; make it a real folder" in stderr
+        and "is a symlink or inside one: not writing into it; make it a real folder" in stderr
     )
     assert os.listdir(outside / "d") == []
 

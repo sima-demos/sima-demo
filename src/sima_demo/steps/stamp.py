@@ -30,6 +30,7 @@ from sima_demo.safety import (
     UnsafeBoardPath,
     UnsafeDelete,
     board_remove_files_command,
+    board_write_file_command,
     check_board_path,
     choose_delete_root,
     swap_command,
@@ -160,15 +161,17 @@ class BoardStamp:
         return result.stdout.strip() or None if result.returncode == 0 else None
 
     def write(self, value: str) -> None:
-        """Replace the stamp (a partial file moved over it); the value goes on stdin."""
-        self.ctx.remote.run(self._replace("cat"), input=f"{value}\n".encode())
+        """Replace the stamp (`board_write_file_command`: a partial file moved over it, its
+        folder made below its root when missing); the value goes on stdin."""
+        command = self._write(content_on_stdin=True)
+        self.ctx.remote.run(command, input=f"{value}\n".encode())
 
     def write_command(self, value: str) -> str:
         """The board command that replaces the stamp with `value` (a hash: hex digits), for a
         board script that writes it itself."""
         if not SHA256.fullmatch(value):
             raise ValueError(f"a board stamp is a sha256 in hex digits, not {value!r}")
-        return self._replace(f"printf '%s\\n' {value}")
+        return self._write(printf_value=value)
 
     def remove_command(self) -> str:
         """The board command that removes the stamp, for a board script that writes it again
@@ -181,13 +184,16 @@ class BoardStamp:
         q = shlex.quote(folder)
         return f"{{ {{ [ ! -e {q} ] && [ ! -L {q} ]; }} || {remove}; }}"
 
-    def _replace(self, source: str) -> str:
-        """The board command that writes what `source` prints to a partial file beside the
-        stamp and moves that over it."""
-        path, _ = board_path(self.ctx, self.path)
-        target, partial = shlex.quote(path), shlex.quote(f"{path}.partial")
-        folder = shlex.quote(str(PurePosixPath(path).parent))
-        return f"mkdir -p -- {folder} && {source} > {partial} && mv -f -- {partial} {target}"
+    def _write(self, *, content_on_stdin: bool = False, printf_value: str | None = None) -> str:
+        """`board_write_file_command` for the stamp, in the root it lies in."""
+        path, root = board_path(self.ctx, self.path)
+        return board_write_file_command(
+            path,
+            root,
+            home=self.ctx.remote.home(),
+            content_on_stdin=content_on_stdin,
+            printf_value=printf_value,
+        )
 
 
 def swap_in(ctx: Context, built: Path, out: Path, *, rename: Rename = os.rename) -> None:

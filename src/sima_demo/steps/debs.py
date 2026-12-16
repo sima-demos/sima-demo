@@ -30,12 +30,12 @@ from importlib import resources
 from typing import TYPE_CHECKING
 
 from sima_demo.context import demo_code
-from sima_demo.safety import board_delete_command
+from sima_demo.safety import board_delete_command, real_folder
 from sima_demo.steps import Problem, StepFailed, long_command_name
 from sima_demo.steps.board import deb_name, deb_version, deb_versions_command, key_values
 from sima_demo.steps.downloads import Pinned
 from sima_demo.steps.stamp import inputs_hash
-from sima_demo.steps.trees import BoardFolder, Target, real_folder, root_missing
+from sima_demo.steps.trees import BoardFolder, Target, root_missing
 
 if TYPE_CHECKING:
     from sima_demo.context import Context

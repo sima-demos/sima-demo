@@ -23,7 +23,12 @@ from test_safety import SHELLS, run_board_command
 
 from sima_demo import Command, Demo, Part
 from sima_demo.remote import Completed
-from sima_demo.safety import UnsafeBoardPath, board_delete_command, board_remove_files_command
+from sima_demo.safety import (
+    UnsafeBoardPath,
+    board_delete_command,
+    board_remove_files_command,
+    board_write_file_command,
+)
 from sima_demo.steps import Problem, StepFailed
 from sima_demo.steps import _sysroot as sysroot
 from sima_demo.steps.debs import debs_installed, debs_unpacked
@@ -254,11 +259,9 @@ def stamp_of(*pins: Pinned) -> str:
 
 
 def stamp_write(value: str) -> str:
-    """The board text that writes the stamp `value`: a partial file moved over it."""
-    stamp, partial, folder = STAMP, f"{STAMP}.partial", f"{ROOT}/.stamps"
-    return (
-        f"mkdir -p -- {folder} && printf '%s\\n' {value} > {partial} && mv -f -- {partial} {stamp}"
-    )
+    """The board text that writes the stamp `value`: the library's board writer (test_safety
+    pins its text), in the demo's folder."""
+    return board_write_file_command(STAMP, ROOT, home=HOME, printf_value=value)
 
 
 def test_unpacked_stamp_is_the_sorted_sums(tmp_path: Path, monkeypatch):

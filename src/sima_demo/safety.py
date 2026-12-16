@@ -11,14 +11,21 @@ is run over ssh: the same path checks, then the symlink, home, mount-table and b
 again on the board itself, and `rm --one-file-system`. Single files in a board folder (a download's
 `.part`, a stale sidecar) go with `board_remove_files_command`: `rm -f` of named files, once the
 folder is its own resolved path. No other module deletes a path it computed.
+
+Writes on the board stay inside a root the same way: `board_folder_command` makes a folder and
+`board_write_file_command` writes a file whole (a partial file moved in place), each only below a
+root that exists and through folders that resolve to exactly themselves.
 """
 
 from __future__ import annotations
 
 import os
+import posixpath
+import re
 import shlex
 import stat
 from collections.abc import Callable, Iterable, Sequence
+from pathlib import PurePosixPath
 
 MIN_ROOT_DEPTH = 2  # a root has at least this many folders below `/`: /home/x, never /home
 # The mount table of the process that reads it, on the host and on the board.
@@ -269,6 +276,100 @@ def check_board_path(path: str, root: str, *, home: str) -> str:
     """`path` normalised, when it passes `board_delete_command`'s checks on strings."""
     parts, _ = _checked_parts(path, root, home)
     return _join(parts)
+
+
+def real_folder(folder: str) -> str:
+    """A board command: `folder` resolves to exactly itself, else a refusal that fails."""
+    refused = refusal(
+        f"sima-demo: {folder} on the board is a symlink or inside one: not writing into it; "
+        "make it a real folder on the board"
+    )
+    return f"{{ {real_folder_test(folder)} || {{ {refused}; }}; }}"
+
+
+def root_present(root: str, missing: str) -> list[str]:
+    """Board commands: `root` exists (else a refusal saying `missing`: what to do) and resolves
+    to exactly itself. Nothing is made at or above it."""
+    absent = refusal(f"sima-demo: {root} does not exist on the board: {missing}")
+    q = shlex.quote(root)
+    return [f"{{ [ -e {q} ] || [ -L {q} ] || {{ {absent}; }}; }}", real_folder(root)]
+
+
+def folders_below(root: str, folder: str) -> list[str]:
+    """Board commands that make each folder below `root` down to `folder` (when `folder` lies
+    below it), each checked to resolve to exactly itself before anything is made in it. A
+    folder another command made at the same moment is no failure."""
+    made, path = [], root
+    for part in PurePosixPath(folder).relative_to(root).parts:
+        path = f"{path}/{part}"
+        q = shlex.quote(path)
+        made += [f"{{ [ -d {q} ] || mkdir -- {q} || [ -d {q} ]; }}", real_folder(path)]
+    return made
+
+
+# Beside a file `board_write_file_command` writes: the file until it is moved in place.
+PARTIAL = ".partial"
+# What a board root that is not there needs, in the board writers' refusals.
+ROOT_MISSING = "run ./demo.py setup, or create the folder"
+# `board_write_file_command`'s `printf_value`: a plain word, or one variable in double quotes.
+PRINTF_VALUE = re.compile(r'[A-Za-z0-9._-]+|"\$(\$|[A-Za-z_][A-Za-z0-9_]*)"')
+
+
+def _below_real_root(root: str, folder: str) -> list[str]:
+    """Board commands: `root` exists and resolves to exactly itself, then each folder below it
+    down to `folder` is made when missing, each checked (`folders_below`)."""
+    return [*root_present(root, ROOT_MISSING), *folders_below(root, folder)]
+
+
+def board_folder_command(folder: str, root: str, *, home: str) -> str:
+    """A POSIX shell command that makes the folder `folder` on the board, strictly inside `root`
+    (the string checks of `check_board_path`, with `home` the board user's home; else
+    UnsafeDelete, before any text is made). `root` must exist and resolve to exactly itself:
+    nothing is made at or above it. Each folder below it down to `folder` is made when missing
+    and checked to resolve to exactly itself before anything is made in it (`folders_below`)."""
+    folder, root = check_board_path(folder, root, home=home), check_delete_root(root, homes=[home])
+    return " && ".join(_below_real_root(root, folder))
+
+
+def board_write_file_command(
+    path: str,
+    root: str,
+    *,
+    home: str,
+    content_on_stdin: bool = False,
+    printf_value: str | None = None,
+) -> str:
+    """A POSIX shell command that writes the file `path` on the board, strictly inside `root`,
+    whole: into `<path>.partial`, then moved over `path` (`mv -f -T`, which also refuses a
+    `path` that is a folder). What it writes is the command's stdin (`content_on_stdin`) or one
+    line, `printf_value`: a shell word the command prints as it is, a plain word (letters,
+    digits, `.`, `_`, `-`) or one variable in double quotes (`"$status"`, `"$$"`).
+
+    Before anything is written, the folder holding `path` exists and resolves to exactly itself:
+    `root` must exist and resolve to exactly itself (nothing is made at or above it), and each
+    folder below it down to that folder is made when missing, each checked first
+    (`folders_below`). `path` and `root` get the string checks of `check_board_path` (with
+    `home` the board user's home); they, or both or neither way of giving the content, raise
+    UnsafeDelete or ValueError before any text is made."""
+    if content_on_stdin == (printf_value is not None):
+        raise ValueError("give the content either on stdin or as printf_value, exactly one")
+    if printf_value is not None and not (
+        isinstance(printf_value, str) and PRINTF_VALUE.fullmatch(printf_value)
+    ):
+        raise ValueError(
+            f"printf_value is a plain word or one variable in double quotes, not {printf_value!r}"
+        )
+    path, root = check_board_path(path, root, home=home), check_delete_root(root, homes=[home])
+    folder = posixpath.dirname(path)
+    source = "cat" if content_on_stdin else f"printf '%s\\n' {printf_value}"
+    target, partial = shlex.quote(path), shlex.quote(f"{path}{PARTIAL}")
+    return " && ".join(
+        [
+            *_below_real_root(root, folder),
+            f"{source} > {partial}",
+            f"mv -f -T -- {partial} {target}",
+        ]
+    )
 
 
 # The board's mount-table check, an awk program (POSIX awk, its items ended by `;`, run with

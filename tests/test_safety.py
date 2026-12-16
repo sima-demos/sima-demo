@@ -17,7 +17,9 @@ from sima_demo.safety import (
     MOUNTINFO,
     UnsafeDelete,
     board_delete_command,
+    board_folder_command,
     board_remove_files_command,
+    board_write_file_command,
     check_board_path,
     check_delete_path,
     check_delete_root,
@@ -544,12 +546,13 @@ def run_board_command(
     sort: bool = True,
     awk: str | None = AWK,
     mountinfo: str | None = ROOT_MOUNT,
+    stdin: str = "",
 ) -> tuple[int, list[str], str]:
     """`run_with_stubbed_rm` for a board command that holds `deletes` board delete commands (0
     or more), each `rm` of theirs replaced by the recording function, with the host's real
     `tools` (`mv`, `mkdir`, `chmod`: they act only on the files the test made in `folder`) on
-    PATH too. `home` and `folder` must lie in the test's `tmp_path`. Returns the exit status,
-    the recorded calls and what the command wrote to stderr."""
+    PATH too, and `stdin` as its input. `home` and `folder` must lie in the test's `tmp_path`.
+    Returns the exit status, the recorded calls and what the command wrote to stderr."""
     in_test_temp(home, tmp_path)
     in_test_temp(folder, tmp_path)
     deleting = "rm -rf --one-file-system -- "
@@ -599,6 +602,7 @@ def run_board_command(
     done = subprocess.run(
         [*shell, "-c", script],
         env={"HOME": home, "PATH": str(stub_bin)},
+        input=stdin,
         capture_output=True,
         text=True,
         check=False,
@@ -1360,3 +1364,188 @@ def test_board_remove_files_command_run_in_tmp_path(tmp_path: Path, linked: bool
         assert f"refusing to remove files in {given} on the board: it is a symlink" in stderr
     else:
         assert (status, calls, stderr) == (0, [f"PATH rm -f -- {folder}/a.part"], "")
+
+
+# --- board writes: a file written whole, a folder made, only below a real root ------------------
+
+STAMPS = f"{BOARD_ROOT}/.stamps"
+STAMP = f"{STAMPS}/maps.sha256"
+VALUE = "a" * 64
+
+
+def test_board_write_file_command_is_exactly_this():
+    def real(folder: str) -> str:
+        return (
+            f'{{ [ "$(CDPATH= cd -P {folder} 2>/dev/null && pwd -P)" = {folder} ] || '
+            f"{{ printf '%s\\n' 'sima-demo: {folder} on the board is a symlink or inside one: not "
+            "writing into it; make it a real folder on the board' >&2; false; }; }"
+        )
+
+    root = (
+        f"{{ [ -e {BOARD_ROOT} ] || [ -L {BOARD_ROOT} ] || {{ printf '%s\\n' 'sima-demo: "
+        f"{BOARD_ROOT} does not exist on the board: run ./demo.py setup, or create the folder' "
+        f">&2; false; }}; }} && {real(BOARD_ROOT)}"
+    )
+    stamps = f"{{ [ -d {STAMPS} ] || mkdir -- {STAMPS} || [ -d {STAMPS} ]; }} && {real(STAMPS)}"
+    move = f"mv -f -T -- {STAMP}.partial {STAMP}"
+    assert board_write_file_command(STAMP, BOARD_ROOT, home=BOARD_HOME, printf_value=VALUE) == (
+        f"{root} && {stamps} && printf '%s\\n' {VALUE} > {STAMP}.partial && {move}"
+    )
+    assert board_write_file_command(
+        STAMP, BOARD_ROOT + "/", home=BOARD_HOME, content_on_stdin=True
+    ) == (f"{root} && {stamps} && cat > {STAMP}.partial && {move}")
+    # a file right in the root: only the root's checks before it
+    assert board_write_file_command(
+        f"{BOARD_ROOT}/x", BOARD_ROOT, home=BOARD_HOME, printf_value='"$$"'
+    ) == (
+        f"{root} && printf '%s\\n' \"$$\" > {BOARD_ROOT}/x.partial && "
+        f"mv -f -T -- {BOARD_ROOT}/x.partial {BOARD_ROOT}/x"
+    )
+    assert board_folder_command(f"{STAMPS}//", BOARD_ROOT, home=BOARD_HOME) == f"{root} && {stamps}"
+
+
+@pytest.mark.parametrize(
+    ("path", "root", "home"),
+    [
+        (BOARD_ROOT, BOARD_ROOT, BOARD_HOME),  # the root itself
+        (BOARD_ROOT + "/../x", BOARD_ROOT, BOARD_HOME),
+        ("/elsewhere/x", BOARD_ROOT, BOARD_HOME),
+        ("relative/x", BOARD_ROOT, BOARD_HOME),
+        ("", BOARD_ROOT, BOARD_HOME),
+        ("/home/sima/x", "/home/sima", BOARD_HOME),  # the home as root
+        ("/home/x", "/", BOARD_HOME),
+        (STAMP, BOARD_ROOT, ""),
+    ],
+)
+def test_board_writes_refuse_on_strings(path, root, home):
+    with pytest.raises(UnsafeDelete):
+        board_write_file_command(path, root, home=home, printf_value=VALUE)
+    with pytest.raises(UnsafeDelete):
+        board_folder_command(path, root, home=home)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {},
+        {"content_on_stdin": True, "printf_value": VALUE},
+        {"printf_value": ""},
+        {"printf_value": "$(touch x)"},
+        {"printf_value": "a b"},
+        {"printf_value": "'a'"},
+        {"printf_value": '"$x"y'},
+        {"printf_value": '"${x}"'},
+        {"printf_value": "$x"},
+        {"printf_value": None},
+    ],
+)
+def test_board_write_file_command_takes_one_plain_way_of_content(content):
+    with pytest.raises(ValueError, match="content|printf_value"):
+        board_write_file_command(STAMP, BOARD_ROOT, home=BOARD_HOME, **content)
+
+
+@pytest.fixture
+def board_root(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A board in tmp_path: its home, the demo's folder (the root) in it, and a folder outside
+    it."""
+    top = Path(os.path.realpath(tmp_path)) / "board"
+    home, outside = top / "home" / "sima", top / "outside"
+    for folder in (home / "sima-demo" / "d", outside):
+        folder.mkdir(parents=True)
+    return home, home / "sima-demo" / "d", outside
+
+
+TOOLS = ("mkdir", "mv", "cat")
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("on_stdin", [False, True])
+def test_a_board_write_makes_its_folders_below_the_root_and_writes_whole(
+    tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str, on_stdin: bool
+):
+    home, root, _ = board_root
+    path = root / ".stamps" / "deep" / "maps.sha256"
+    content = {"content_on_stdin": True} if on_stdin else {"printf_value": VALUE}
+    command = board_write_file_command(str(path), str(root), home=str(home), **content)
+    status, calls, stderr = run_board_command(
+        tmp_path,
+        command,
+        str(home),
+        tmp_path,
+        deletes=0,
+        tools=TOOLS,
+        shell=SHELLS[shell],
+        stdin=f"{VALUE}\n" if on_stdin else "",
+    )
+    assert (status, calls, stderr) == (0, [], "")
+    assert path.read_text() == f"{VALUE}\n"
+    assert os.listdir(path.parent) == ["maps.sha256"]  # no partial file left
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_board_write_makes_nothing_without_its_root(
+    tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str
+):
+    home, root, _ = board_root
+    root.rmdir()  # the test's own empty folder, made by the fixture
+    for command in (
+        board_write_file_command(f"{root}/.stamps/x", str(root), home=str(home), printf_value="1"),
+        board_folder_command(f"{root}/state/logs", str(root), home=str(home)),
+    ):
+        status, calls, stderr = run_board_command(
+            tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS, shell=SHELLS[shell]
+        )
+        assert (status, calls) == (1, [])
+        assert f"sima-demo: {root} does not exist on the board: run ./demo.py setup" in stderr
+        assert os.listdir(root.parent) == []  # the demo's folder itself is not made
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("linked", ["root", "below"])
+def test_a_board_write_through_a_symlink_writes_nothing(
+    tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str, linked: str
+):
+    home, root, outside = board_root
+    if linked == "root":
+        root.rmdir()
+        root.symlink_to(outside)
+        refused = root
+    else:
+        (root / ".stamps").symlink_to(outside)
+        refused = root / ".stamps"
+    command = board_write_file_command(
+        f"{root}/.stamps/x", str(root), home=str(home), printf_value="1"
+    )
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS, shell=SHELLS[shell]
+    )
+    assert (status, calls) == (1, [])
+    assert f"sima-demo: {refused} on the board is a symlink or inside one" in stderr
+    assert os.listdir(outside) == []
+
+
+def test_a_board_write_over_a_folder_moves_nothing_into_it(
+    tmp_path: Path, board_root: tuple[Path, Path, Path]
+):
+    home, root, _ = board_root
+    (root / "x").mkdir()
+    command = board_write_file_command(f"{root}/x", str(root), home=str(home), printf_value="1")
+    status, calls, _ = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS
+    )
+    assert status != 0 and calls == []
+    assert os.listdir(root / "x") == []
+
+
+def test_a_folder_made_by_another_command_at_the_same_moment_is_no_failure(
+    tmp_path: Path, board_root: tuple[Path, Path, Path]
+):
+    """Two setups make the same logs folder at once: this one's mkdir finds it made."""
+    home, root, _ = board_root
+    racing = 'mkdir() { command mkdir "$@"; return 1; }; '  # it is there, mkdir fails
+    command = board_folder_command(f"{root}/state/logs", str(root), home=str(home))
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS, prelude=racing
+    )
+    assert (status, calls, stderr) == (0, [], "")
+    assert (root / "state" / "logs").is_dir()
