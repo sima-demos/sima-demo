@@ -34,6 +34,7 @@ from sima_demo.setups import Setup
 INSTANCE = re.compile(r"[A-Za-z0-9-]+")
 HEALTH_TIMEOUT = 3  # seconds
 
+WAITING_MAX = 120  # characters of the app's `waiting` text that are kept
 Health = Literal["ready", "starting", "other", "none"]
 
 
@@ -123,6 +124,14 @@ class Failing:
     """The app answers but is trying again after a failure; `reason` is that error on one line."""
 
     reason: str
+
+
+@dataclass(frozen=True)
+class Starting:
+    """The app answers, is not ready and says what it waits for; `detail` is that text on one line
+    (at most `WAITING_MAX` characters)."""
+
+    detail: str
 
 
 def check_instance(instance: str) -> str:
@@ -525,9 +534,12 @@ def http_status(url: str) -> int | None:
         return None
 
 
-def health(page_url: str, instance: str, fetch: Fetch = urlopen_fetch) -> Health | Failing:
-    """What the page's health says: ready, starting, Failing (the app is trying again after a
-    failure), other (another app answers: not the one `up` started) or none (nothing answers).
+def health(
+    page_url: str, instance: str, fetch: Fetch = urlopen_fetch
+) -> Health | Failing | Starting:
+    """What the page's health says: ready, starting (Starting when the app says what it waits
+    for), Failing (the app is trying again after a failure), other (another app answers: not the
+    one `up` started) or none (nothing answers).
     A PageCertificateError from `fetch` is no answer of the page's: it is raised."""
     try:
         body = json.loads(fetch(f"{page_url}/api/health"))
@@ -540,4 +552,8 @@ def health(page_url: str, instance: str, fetch: Fetch = urlopen_fetch) -> Health
     if body.get("ready"):
         return "ready"
     error = " ".join(str(body.get("error") or "").split())
-    return Failing(error) if error else "starting"
+    if error:
+        return Failing(error)
+    waiting = body.get("waiting")
+    detail = " ".join(waiting.split())[:WAITING_MAX] if isinstance(waiting, str) else ""
+    return Starting(detail) if detail else "starting"

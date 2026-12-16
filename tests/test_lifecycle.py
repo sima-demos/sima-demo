@@ -162,6 +162,11 @@ class World:
         answers = {
             "ready": {"ready": True, "instance": self.app},
             "starting": {"ready": False, "instance": self.app},
+            "waiting": {
+                "ready": False,
+                "waiting": "loading  models\n(2/3)",
+                "instance": self.app,
+            },
             "failing": {
                 "ready": False,
                 "error": "the pipeline stopped:\n no frame",
@@ -684,6 +689,26 @@ def test_up_says_how_long_it_waits_and_what_the_app_reports(world: World):
         "  waiting for the first results (15 s)",
         "  waiting for the first results (30 s); the app says: the pipeline stopped: no frame",
     ]
+
+
+def test_up_says_the_detail(world: World):
+    demo, _ = make_demo(world, up_timeout_s=40)
+    ready(world, demo)
+    world.health_state = "waiting"
+    result = world.run(demo, "up")
+    assert result.code == 5
+    assert [line for line in result.lines if "waiting" in line] == [
+        "  waiting for the first results (loading models (2/3)) (15 s)",
+        "  waiting for the first results (loading models (2/3)) (30 s)",
+    ]
+
+
+def test_status_shows_the_detail(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    world.health_state = "waiting"
+    assert world.run(demo, "status").lines[2] == "app        STARTING (loading models (2/3))"
 
 
 def test_up_again_changes_nothing(world: World):

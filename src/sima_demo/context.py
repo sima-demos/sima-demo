@@ -66,6 +66,7 @@ from sima_demo.state import (
     Failing,
     Fetch,
     Health,
+    Starting,
     StateError,
     health,
     http_status,
@@ -405,7 +406,7 @@ class Context:
         path = self.demo.page.path
         return self._page_origin + ("" if path == "/" else path)
 
-    def page_health(self, instance: str) -> Health | Failing:
+    def page_health(self, instance: str) -> Health | Failing | Starting:
         """What the page's health (`<origin>/api/health`, `state.health`) says to the part
         `instance` started; a page with a certificate of its own is checked against exactly that
         certificate (the host's fetch gets it as `cafile`), and one that does not show it raises

@@ -21,6 +21,7 @@ from sima_demo.state import (
     Failing,
     PageCertificateError,
     PartRecord,
+    Starting,
     StateError,
     UpRecord,
     _pinned_context,
@@ -434,6 +435,32 @@ def test_health_mapping(body, expected):
     fetch = fetching(body)
     assert health("http://board:8080", "i1", fetch) == expected
     assert fetch.urls == ["http://board:8080/api/health"]
+
+
+def test_health_waiting_detail():
+    body = reply(instance="i1", ready=False, waiting="loading  models\n(2/3)")
+    assert health("http://board:8080", "i1", fetching(body)) == Starting("loading models (2/3)")
+
+
+def test_health_waiting_is_cut_to_120_characters():
+    body = reply(instance="i1", ready=False, waiting="x" * 200)
+    assert health("http://board:8080", "i1", fetching(body)) == Starting("x" * 120)
+
+
+@pytest.mark.parametrize("waiting", [3, "", " \n ", None, ["a"]])
+def test_health_waiting_not_text(waiting):
+    body = reply(instance="i1", ready=False, waiting=waiting)
+    assert health("http://board:8080", "i1", fetching(body)) == "starting"
+
+
+def test_health_error_wins_over_waiting():
+    body = reply(instance="i1", ready=False, error="no frame", waiting="loading")
+    assert health("http://board:8080", "i1", fetching(body)) == Failing("no frame")
+
+
+def test_health_ready_ignores_waiting():
+    body = reply(instance="i1", ready=True, waiting="loading")
+    assert health("http://board:8080", "i1", fetching(body)) == "ready"
 
 
 def test_health_failing_carries_the_error_as_one_line():

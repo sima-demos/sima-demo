@@ -5,8 +5,9 @@ Built in:
 
 - `GET /api/config`: what the page shows about the demo (`config`, a dict or a callable).
 - `GET /api/health`: the app's `health()` plus `instance` (the mark `./demo.py up` gave the start,
-  `DEMO_INSTANCE`) and `error` (None unless the app says); 200 once `ready`, else 503. `up` waits
-  for it and `status` reads it.
+  `DEMO_INSTANCE`) and `error` (None unless the app says) and `waiting` (None unless the app, while
+  not ready, says in one line what it waits for); 200 once `ready`, else 503. `up` waits for it and
+  `status` reads it.
 - `GET /api/events`: server-sent events, the dicts the app `publish`es (or `every` publishes), each
   to every page that listens; `initial_events` first for a page that just connected, a keep-alive
   comment when nothing happens.
@@ -361,10 +362,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(status, error)
 
     def _health(self) -> dict:
-        """The app's health with `instance` (and `error`). An app whose health raises is not ready,
-        and says why: the host must still see the instance to know it is the app it started."""
+        """The app's health with `instance` (and `error`, `waiting`). An app whose health raises is
+        not ready, and says why: the host must still see the instance to know it is the app it
+        started."""
         try:
-            return {"error": None, **self.server.health(), "instance": self.server.instance}
+            return {
+                "error": None,
+                "waiting": None,
+                **self.server.health(),
+                "instance": self.server.instance,
+            }
         except Exception as error:
             self.server.handle_error(self.request, self.client_address)
             reason = str(error) or type(error).__name__

@@ -874,12 +874,27 @@ threading.Event().wait()  # or the app's own loop: the app ends when this return
 ```
 
 Built in: `GET /api/config`, `GET /api/health` (200 once `ready`; `up` waits for it, `status`
-reads it), `GET /api/events` (server-sent events: what the app `publish`es or `every` ticks),
+reads it; see "Saying what the app waits for" below), `GET /api/events` (server-sent events: what the app `publish`es or `every` ticks),
 `POST /api/offer?channel=N` (the page's WebRTC offer, relayed to Insight). Your `routes` map
 `(method, path)` to a handler; a path ending in `/` matches everything under it. Handlers return a
 JSON-able value or `(status, bytes, content type)`, or raise `ApiError(status, code, message)`.
 `PageServer` listens on every IPv4 and, where the board has IPv6, every IPv6 address of the board.
 The board's Python environment is never modified: the base needs nothing installed.
+
+### Saying what the app waits for
+
+While the app is not ready, its `health()` may carry `waiting`: one line of text saying what it
+waits for. The server serves it as `waiting` (null when the app sets none). Whitespace is collapsed
+and the text is cut to 120 characters; a `waiting` that is not text, or empty, counts as none, and
+an `error` wins over it. `up` adds it to its 15-second line (`waiting for the first results
+(loading Llama-3.2-3B (2 of 3 models))`) and `status` to the part's state (`STARTING (loading
+Llama-3.2-3B (2 of 3 models))`). An app that sets no `waiting` behaves as before.
+
+```python
+state = {"ready": False, "waiting": "loading Llama-3.2-3B (2 of 3 models)"}
+# PageServer(..., health=lambda: dict(state)); change state["waiting"] as loading goes on,
+# set state["ready"] = True (and "waiting" to None) at the end
+```
 
 ## Testing a step
 

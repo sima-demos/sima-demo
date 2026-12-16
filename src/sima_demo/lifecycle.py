@@ -44,7 +44,7 @@ from sima_demo.parts import (
 )
 from sima_demo.readiness import LogState, ReadyHold, log_state, read_log_and_processes
 from sima_demo.remote import BoardUnreachable
-from sima_demo.state import APP_PART, Failing, PageCertificateMismatch
+from sima_demo.state import APP_PART, Failing, PageCertificateMismatch, Starting
 from sima_demo.steps import StepFailed
 
 __all__ = [
@@ -240,13 +240,14 @@ def liveness(placed: Placed) -> Liveness:
 @dataclass
 class Look:
     """What one look at a part found: whether it runs, what of it is not ready (`pending`), why
-    it fails while it keeps trying (`failing`), whether another app answers on the page's port
-    (`other`), a crash loop's last log lines (`crashed`), its restarts and its `LogLines` nodes
-    (name, OK, STARTING or DOWN, restarts)."""
+    it fails while it keeps trying (`failing`), what the app says it waits for (`waiting`),
+    whether another app answers on the page's port (`other`), a crash loop's last log lines
+    (`crashed`), its restarts and its `LogLines` nodes (name, OK, STARTING or DOWN, restarts)."""
 
     alive: bool
     pending: list[str] = field(default_factory=list)
     failing: str | None = None
+    waiting: str | None = None
     other: bool = False
     crashed: tuple[str, ...] | None = None
     restarts: int = 0
@@ -267,6 +268,8 @@ class Look:
             text = "STARTING (another app answers on the page's port)"
         elif self.failing is not None:
             text = f"FAILING ({self.failing}; trying again)"
+        elif self.waiting is not None:
+            text = f"STARTING ({self.waiting})"
         else:
             text = "STARTING" if self.pending else "OK"
         return text + with_restarts(self.restarts)
@@ -322,7 +325,11 @@ class Watch:
         if state == "other":
             look.other = True
         elif state != "ready":
-            look.pending.append("the first results")
+            if isinstance(state, Starting):
+                look.waiting = state.detail
+                look.pending.append(f"the first results ({state.detail})")
+            else:
+                look.pending.append("the first results")
             if isinstance(state, Failing):
                 look.failing = state.reason
 
