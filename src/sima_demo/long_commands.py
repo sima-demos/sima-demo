@@ -46,6 +46,7 @@ from sima_demo.safety import (
     board_folder_command,
     board_remove_files_command,
     board_write_file_command,
+    no_symlink,
     real_folder,
 )
 from sima_demo.state import StateError
@@ -106,8 +107,13 @@ class _Long:
         )
 
     def make_logs(self) -> str:
-        """The board command that makes the logs folder below its root, which must exist."""
-        return board_folder_command(self.logs, self.root, home=self.home)
+        """The board command that makes the logs folder below its root, the demo's board folder,
+        which must exist: a step that makes it runs first."""
+        missing = (
+            "make sure a step that creates the demo's board folder (board.checkout()) runs "
+            f"before {self.name}, then ./demo.py setup"
+        )
+        return board_folder_command(self.logs, self.root, home=self.home, missing=missing)
 
     def remove_files(self) -> str:
         """The board command that removes the files of the run before, partial ones included
@@ -222,6 +228,9 @@ def _start(ctx: Context, long: _Long, script: str, sha256: str) -> int | None:
     command = "\n".join(
         [
             f"{long.make_logs()} || exit 1",
+            # the lock and the log are appended to (`9>>`, `>>`), which follows a symlink; the
+            # pid, script and exit files are written by board_write_file_command
+            f"{no_symlink(long.path(LOCK))} && {no_symlink(long.log)} || exit 1",
             f"{{ flock -w {LOCK_WAIT_S} 9; locked=$?",
             'if [ "$locked" -eq 1 ]; then echo busy',
             'elif [ "$locked" -ne 0 ]; then echo "flock failed: $locked" >&2; exit 1',

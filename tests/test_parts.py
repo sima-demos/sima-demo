@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from test_safety import SHELLS, run_board_command
 
 from sima_demo import (
     HOST,
@@ -312,6 +313,39 @@ def test_command_start_marks_the_part_and_runs_it_detached_in_the_state_folder(t
         f"DEMO_STATE_DIR={state} setsid -f nohup bash -c "
     ) in text
     assert text.endswith(f" >> {state}/logs/web.log 2>&1 < /dev/null")
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("kind", ["command", "python app"])
+def test_a_part_whose_log_is_a_symlink_is_not_started(tmp_path, kind: str, shell: str):
+    """`>>` would append through the symlink, out of the board folder: the start refuses
+    before any redirect (the app's header line, the detached part's output). Run in tmp_path
+    with `rm` recorded; the link points to a file outside and to a missing one there."""
+    top = Path(os.path.realpath(tmp_path))
+    if kind == "command":
+        demo = Demo("cats", parts=[web_part()], page=Page("web", 8091), steps=[])
+    else:
+        demo = Demo("cats", "cat_app", steps=[], python="/opt/py/bin/python3")
+        (top / "board" / "checkout" / "board").mkdir(parents=True)
+    ctx = copy_context(demo, top)
+    part = demo.parts[0]
+    logs = top / "board" / "state" / "logs"
+    logs.mkdir(parents=True)
+    outside = top / "outside"
+    outside.mkdir()
+    (outside / "victim").write_text("keep me\n")
+    log = logs / f"{part.name}.log"
+    for target in (outside / "victim", outside / "made"):
+        log.unlink(missing_ok=True)  # the test's own link, made just below
+        log.symlink_to(target)
+        text = start_command(ctx, part, INSTANCE, {}, started=STARTED)
+        status, calls, stderr = run_board_command(
+            top, text, str(top / "home"), top, deletes=0, tools=("mkdir",), shell=SHELLS[shell]
+        )
+        assert (status, calls) == (1, [])
+        assert f"sima-demo: {log} is a symlink: not writing through it" in stderr
+        assert sorted(os.listdir(outside)) == ["victim"]
+        assert (outside / "victim").read_text() == "keep me\n"
 
 
 def test_python_app_start_is_todays_app(tmp_path):

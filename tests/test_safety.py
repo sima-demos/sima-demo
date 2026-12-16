@@ -1389,38 +1389,43 @@ def test_board_write_file_command_is_exactly_this():
 
     def no_link(path: str) -> str:
         return (
-            f"{{ [ ! -L {path} ] || {{ printf '%s\\n' 'sima-demo: {path} on the board is a "
-            "symlink: not writing through it; remove it' >&2; false; }; }"
+            f"{{ [ ! -L {path} ] || {{ printf '%s\\n' 'sima-demo: {path} is a symlink: not "
+            "writing through it; remove it' >&2; false; }; }"
         )
 
     stamps = f"{{ [ -d {STAMPS} ] || mkdir -- {STAMPS} || [ -d {STAMPS} ]; }} && {real(STAMPS)}"
     links = f"{no_link(f'{STAMP}.partial')} && {no_link(STAMP)}"
+    stale = (
+        f'if [ "$(CDPATH= cd -P {STAMPS} 2>/dev/null && pwd -P)" = {STAMPS} ]; then rm -f -- '
+        f"{STAMP}.partial; else printf '%s\\n' 'sima-demo: refusing to remove files in {STAMPS} "
+        "on the board: it is a symlink or inside one' >&2; false; fi"
+    )
     move = f"mv -f -T -- {STAMP}.partial {STAMP}"
     assert board_write_file_command(STAMP, BOARD_ROOT, home=BOARD_HOME, printf_value=VALUE) == (
-        f"{root} && {stamps} && {links} && printf '%s\\n' {VALUE} > {STAMP}.partial && {move}"
+        f"{root} && {stamps} && {links} && {stale} && "
+        f"( set -C; printf '%s\\n' {VALUE} > {STAMP}.partial ) && {move}"
     )
     assert board_write_file_command(
         STAMP, BOARD_ROOT + "/", home=BOARD_HOME, content_on_stdin=True
-    ) == (f"{root} && {stamps} && {links} && cat > {STAMP}.partial && {move}")
-    # a file right in the root: only the root's checks before it
-    x = f"{BOARD_ROOT}/x"
-    assert board_write_file_command(x, BOARD_ROOT, home=BOARD_HOME, printf_value='"$$"') == (
-        f"{root} && {no_link(f'{x}.partial')} && {no_link(x)} && "
-        f"printf '%s\\n' \"$$\" > {x}.partial && mv -f -T -- {x}.partial {x}"
+    ) == (
+        f"{root} && {stamps} && {links} && {stale} && ( set -C; cat > {STAMP}.partial ) && {move}"
     )
     assert board_folder_command(f"{STAMPS}//", BOARD_ROOT, home=BOARD_HOME) == f"{root} && {stamps}"
+    assert board_folder_command(STAMPS, BOARD_ROOT, home=BOARD_HOME, missing="do X") == (
+        f"{root.replace('run ./demo.py setup, or create the folder', 'do X')} && {stamps}"
+    )
 
 
 @pytest.mark.parametrize(
     ("path", "root", "home"),
     [
         (BOARD_ROOT, BOARD_ROOT, BOARD_HOME),  # the root itself
-        (BOARD_ROOT + "/../x", BOARD_ROOT, BOARD_HOME),
-        ("/elsewhere/x", BOARD_ROOT, BOARD_HOME),
-        ("relative/x", BOARD_ROOT, BOARD_HOME),
+        (BOARD_ROOT + "/../x/y", BOARD_ROOT, BOARD_HOME),
+        ("/elsewhere/x/y", BOARD_ROOT, BOARD_HOME),
+        ("relative/x/y", BOARD_ROOT, BOARD_HOME),
         ("", BOARD_ROOT, BOARD_HOME),
-        ("/home/sima/x", "/home/sima", BOARD_HOME),  # the home as root
-        ("/home/x", "/", BOARD_HOME),
+        ("/home/sima/x/y", "/home/sima", BOARD_HOME),  # the home as root
+        ("/home/x/y", "/", BOARD_HOME),
         (STAMP, BOARD_ROOT, ""),
     ],
 )
@@ -1429,6 +1434,13 @@ def test_board_writes_refuse_on_strings(path, root, home):
         board_write_file_command(path, root, home=home, printf_value=VALUE)
     with pytest.raises(UnsafeDelete):
         board_folder_command(path, root, home=home)
+
+
+def test_a_board_write_of_a_file_right_in_the_root_is_refused():
+    """Its stale partial file could not go through board_remove_files_command, which removes
+    files only in a folder strictly inside the root."""
+    with pytest.raises(UnsafeDelete, match="lies in a folder inside"):
+        board_write_file_command(f"{BOARD_ROOT}/x", BOARD_ROOT, home=BOARD_HOME, printf_value="1")
 
 
 @pytest.mark.parametrize(
@@ -1453,16 +1465,31 @@ def test_board_write_file_command_takes_one_plain_way_of_content(content):
 
 @pytest.fixture
 def board_root(tmp_path: Path) -> tuple[Path, Path, Path]:
-    """A board in tmp_path: its home, the demo's folder (the root) in it, and a folder outside
-    it."""
+    """A board in tmp_path: its home, the demo's folder (the root) in it with a folder `s`, and
+    a folder outside it."""
     top = Path(os.path.realpath(tmp_path)) / "board"
     home, outside = top / "home" / "sima", top / "outside"
-    for folder in (home / "sima-demo" / "d", outside):
+    for folder in (home / "sima-demo" / "d" / "s", outside):
         folder.mkdir(parents=True)
     return home, home / "sima-demo" / "d", outside
 
 
 TOOLS = ("mkdir", "mv", "cat")
+
+
+def run_write(tmp_path: Path, home: Path, command: str, shell: str = "dash", stdin: str = ""):
+    """Run a board write in tmp_path with `rm` recorded: the stale partial file it removes stays
+    (the stub only records the `rm -f`), so the write must never open it."""
+    return run_board_command(
+        tmp_path,
+        command,
+        str(home),
+        tmp_path,
+        deletes=0,
+        tools=TOOLS,
+        shell=SHELLS[shell],
+        stdin=stdin,
+    )
 
 
 @pytest.mark.parametrize("shell", SHELLS)
@@ -1474,17 +1501,10 @@ def test_a_board_write_makes_its_folders_below_the_root_and_writes_whole(
     path = root / ".stamps" / "deep" / "maps.sha256"
     content = {"content_on_stdin": True} if on_stdin else {"printf_value": VALUE}
     command = board_write_file_command(str(path), str(root), home=str(home), **content)
-    status, calls, stderr = run_board_command(
-        tmp_path,
-        command,
-        str(home),
-        tmp_path,
-        deletes=0,
-        tools=TOOLS,
-        shell=SHELLS[shell],
-        stdin=f"{VALUE}\n" if on_stdin else "",
+    status, calls, stderr = run_write(
+        tmp_path, home, command, shell, stdin=f"{VALUE}\n" if on_stdin else ""
     )
-    assert (status, calls, stderr) == (0, [], "")
+    assert (status, calls, stderr) == (0, [f"PATH rm -f -- {path}.partial"], "")
     assert path.read_text() == f"{VALUE}\n"
     assert os.listdir(path.parent) == ["maps.sha256"]  # no partial file left
 
@@ -1494,14 +1514,13 @@ def test_a_board_write_makes_nothing_without_its_root(
     tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str
 ):
     home, root, _ = board_root
-    root.rmdir()  # the test's own empty folder, made by the fixture
+    (root / "s").rmdir()  # the test's own empty folders, made by the fixture
+    root.rmdir()
     for command in (
         board_write_file_command(f"{root}/.stamps/x", str(root), home=str(home), printf_value="1"),
         board_folder_command(f"{root}/state/logs", str(root), home=str(home)),
     ):
-        status, calls, stderr = run_board_command(
-            tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS, shell=SHELLS[shell]
-        )
+        status, calls, stderr = run_write(tmp_path, home, command, shell)
         assert (status, calls) == (1, [])
         assert f"sima-demo: {root} does not exist on the board: run ./demo.py setup" in stderr
         assert os.listdir(root.parent) == []  # the demo's folder itself is not made
@@ -1514,6 +1533,7 @@ def test_a_board_write_through_a_symlink_writes_nothing(
 ):
     home, root, outside = board_root
     if linked == "root":
+        (root / "s").rmdir()
         root.rmdir()
         root.symlink_to(outside)
         refused = root
@@ -1523,9 +1543,7 @@ def test_a_board_write_through_a_symlink_writes_nothing(
     command = board_write_file_command(
         f"{root}/.stamps/x", str(root), home=str(home), printf_value="1"
     )
-    status, calls, stderr = run_board_command(
-        tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS, shell=SHELLS[shell]
-    )
+    status, calls, stderr = run_write(tmp_path, home, command, shell)
     assert (status, calls) == (1, [])
     assert f"sima-demo: {refused} on the board is a symlink or inside one" in stderr
     assert os.listdir(outside) == []
@@ -1538,51 +1556,59 @@ def test_a_board_write_through_a_symlinked_file_changes_nothing_outside(
 ):
     """`>` would follow a symlink and truncate what it points to, outside the root."""
     home, root, outside = board_root
+    folder = root / "s"
     victim = outside / "victim"
     victim.write_text("keep me\n")
-    path = root / "x"
+    path = folder / "x"
     if linked == "partial":
-        (root / "x.partial").symlink_to(victim)
+        (folder / "x.partial").symlink_to(victim)
     elif linked == "dangling partial":
-        (root / "x.partial").symlink_to(outside / "made")
+        (folder / "x.partial").symlink_to(outside / "made")
     else:
         path.symlink_to(victim)
-    refused = root / "x.partial" if "partial" in linked else path
+    refused = folder / "x.partial" if "partial" in linked else path
     command = board_write_file_command(str(path), str(root), home=str(home), printf_value="1")
-    status, calls, stderr = run_board_command(
-        tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS, shell=SHELLS[shell]
-    )
-    assert (status, calls) == (1, [])
-    assert f"sima-demo: {refused} on the board is a symlink: not writing through it" in stderr
+    status, calls, stderr = run_write(tmp_path, home, command, shell)
+    assert (status, calls) == (1, [])  # refused before anything is removed or written
+    assert f"sima-demo: {refused} is a symlink: not writing through it" in stderr
     assert sorted(os.listdir(outside)) == ["victim"] and victim.read_text() == "keep me\n"
-    assert os.listdir(root) == (["x"] if linked == "target" else ["x.partial"])  # nothing new
-    assert all(entry.is_symlink() for entry in root.iterdir())  # the links stay as they were
+    assert os.listdir(folder) == (["x"] if linked == "target" else ["x.partial"])  # nothing new
+    assert all(entry.is_symlink() for entry in folder.iterdir())  # the links stay as they were
 
 
-def test_a_regular_stale_partial_file_is_overwritten(
-    tmp_path: Path, board_root: tuple[Path, Path, Path]
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("stale", ["hard link", "regular"])
+def test_a_stale_partial_file_is_removed_never_written_into(
+    tmp_path: Path, board_root: tuple[Path, Path, Path], shell: str, stale: str
 ):
-    home, root, _ = board_root
-    (root / "x.partial").write_text("half a stamp")
-    command = board_write_file_command(f"{root}/x", str(root), home=str(home), printf_value="1")
-    status, calls, stderr = run_board_command(
-        tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS
-    )
-    assert (status, calls, stderr) == (0, [], "")
-    assert os.listdir(root) == ["x"] and (root / "x").read_text() == "1\n"
+    """A stale partial file goes with `rm -f` (here only recorded, so it stays), and the new one
+    is created with noclobber: a hard link of a file outside the root is never truncated."""
+    home, root, outside = board_root
+    folder = root / "s"
+    victim = outside / "victim"
+    victim.write_text("keep me\n")
+    partial = folder / "x.partial"
+    if stale == "hard link":
+        os.link(victim, partial)
+    else:
+        partial.write_text("half a stamp\n")
+    command = board_write_file_command(f"{folder}/x", str(root), home=str(home), printf_value="1")
+    status, calls, _ = run_write(tmp_path, home, command, shell)
+    assert status != 0 and calls == [f"PATH rm -f -- {partial}"]
+    assert victim.read_text() == "keep me\n" and sorted(os.listdir(outside)) == ["victim"]
+    assert partial.read_text() == ("keep me\n" if stale == "hard link" else "half a stamp\n")
+    assert os.listdir(folder) == ["x.partial"]  # no target either
 
 
 def test_a_board_write_over_a_folder_moves_nothing_into_it(
     tmp_path: Path, board_root: tuple[Path, Path, Path]
 ):
     home, root, _ = board_root
-    (root / "x").mkdir()
-    command = board_write_file_command(f"{root}/x", str(root), home=str(home), printf_value="1")
-    status, calls, _ = run_board_command(
-        tmp_path, command, str(home), tmp_path, deletes=0, tools=TOOLS
-    )
-    assert status != 0 and calls == []
-    assert os.listdir(root / "x") == []
+    (root / "s" / "x").mkdir()
+    command = board_write_file_command(f"{root}/s/x", str(root), home=str(home), printf_value="1")
+    status, calls, _ = run_write(tmp_path, home, command)
+    assert status != 0 and calls == [f"PATH rm -f -- {root}/s/x.partial"]
+    assert os.listdir(root / "s" / "x") == []
 
 
 def test_a_folder_made_by_another_command_at_the_same_moment_is_no_failure(

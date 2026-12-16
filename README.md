@@ -585,6 +585,13 @@ without the text changing puts a stamp of its inputs into the text. Two setups a
 once (the board needs `flock`). A board that does not answer for longer than `unreachable_s`
 seconds fails the step, the command running on.
 
+`run_long` needs the demo's board folder: it keeps the log and its own files in the state folder
+there and makes nothing at or above that folder. A step that creates it (`board.checkout()`) must
+run before the step that calls `run_long`; without the folder, the step fails with "make sure a
+step that creates the demo's board folder (board.checkout()) runs before <name>, then ./demo.py
+setup". A log, lock, pid, script or exit file that is a symlink is refused, never written
+through.
+
 Ready-made steps, in `sima_demo.steps`:
 
 | Step | Ensures |
@@ -621,7 +628,7 @@ old one and swaps it in, so an interrupted build leaves the old output usable.
 | `tree_hash(root, skip=("__pycache__",))` | A tree's hash: its paths, modes, contents and symlinks by target, without the `skip` names. |
 | `hash_files(folder, paths)`, `sha256_of(path)` | A set of files' hash (paths relative to `folder`, missing files left out), one file's sha256. |
 | `HostStamp(path)` | A stamp file on the host: `read()` (None when there is none), `write(value)` (atomic). |
-| `BoardStamp(ctx, path)` | A stamp file on the board, strictly inside one of `ctx.board_roots`: `read()`, `write(value)`, and `write_command(value)` and `remove_command()` for a board script that writes it itself. |
+| `BoardStamp(ctx, path)` | A stamp file on the board, in a folder inside one of `ctx.board_roots` (not in the root itself): `read()`, `write(value)`, and `write_command(value)` and `remove_command()` for a board script that writes it itself. A write removes a stale partial file first and never writes through a symlink. |
 | `swap_in(ctx, built, out)` | Puts `built`, made beside `out` on the host, in place of `out` by way of `<out>.old`, which is deleted after (only inside `ctx.host_roots`). |
 | `board_swap_command(ctx, new, out)` | The board command that does the same on the board, inside one of `ctx.board_roots`. |
 

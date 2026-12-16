@@ -590,9 +590,11 @@ def stamp_on(board: Board) -> str | None:
 def test_the_board_builds_in_the_workspace_and_writes_the_stamp_last(tmp_path: Path):
     status, calls, stderr, board = board_run(tmp_path, old=True)
     assert status == 0, stderr
-    assert order(tmp_path) == ["rm", "colcon"]
-    # the old stamp's removal first (PATH's rm, one file: recorded, nothing deleted)
-    assert calls == [f"PATH rm -f -- {board.stamps}/nodes.sha256"]
+    assert order(tmp_path) == ["rm", "colcon", "rm"]  # the stamp, the build, the stale partial
+    # the old stamp's removal first (PATH's rm, one file: recorded, nothing deleted), last the
+    # stamp writer's removal of a stale partial file
+    stamp = f"{board.stamps}/nodes.sha256"
+    assert calls == [f"PATH rm -f -- {stamp}", f"PATH rm -f -- {stamp}.partial"]
     ws = Path(board.ws)
     assert (ws / "colcon-call").read_text().splitlines() == [
         board.ws,
@@ -614,7 +616,7 @@ def test_a_failed_build_writes_no_stamp(tmp_path: Path):
     assert status != 0 and "Failed   <<< sima_nodes" in stderr
     # the old stamp's removal (recorded, nothing deleted) came before colcon ran
     assert calls == [f"PATH rm -f -- {board.stamps}/nodes.sha256"]
-    assert order(tmp_path) == ["rm", "colcon"]
+    assert order(tmp_path) == ["rm", "colcon"]  # no stamp write after the failed build
     assert stamp_on(board) == "0" * 64 + "\n"  # the old one, there only as rm was a stub
 
 

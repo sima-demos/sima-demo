@@ -1385,7 +1385,10 @@ class _Session:
             code = exit_code(error)
             if code is None:
                 raise
-            raise ExitError(f"{error}; selftest checked nothing", code) from error
+            message = f"{error}; selftest checked nothing"
+            if isinstance(error, UsageError):  # said as up says it: with the --help hint
+                raise UsageError(message) from error
+            raise ExitError(message, code) from error
         self.host.say(f"selftest: measuring for {report.duration_s:g} s")
         parts = [PartCheck(self._placed(ctx, part, record.instance)) for part in record.parts]
         window = open_window(ctx, report.duration_s)

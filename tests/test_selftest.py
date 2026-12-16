@@ -371,6 +371,26 @@ def test_up_failure_keeps_ups_exit_code(world: World, failure: str, code: int, s
     assert written["pass"] is False and written["results"] == [] and says in written["error"]
 
 
+@pytest.mark.parametrize(
+    ("args", "hint"),
+    [
+        (("--set", "NOWHERE=1"), True),  # a usage error, as up says it
+        (("--setup", "nowhere"), True),
+        (("--board", "sima@bad host"), False),  # a configuration error: no hint
+    ],
+)
+def test_selftests_own_usage_errors_keep_the_help_hint(
+    world: World, args: tuple[str, ...], hint: bool
+):
+    (world.checkout / "setups.toml").write_text(SETUPS)
+    result = world.run(stack_demo(), "selftest", "--duration", "5", *args)
+    up = world.run(stack_demo(), "up", *args)
+    assert result.code == up.code == 2, result.out + result.err
+    [line] = result.err.splitlines()
+    assert "; selftest checked nothing" in line
+    assert line.endswith(" (./demo.py --help)") == hint == up.err.rstrip().endswith("--help)")
+
+
 def test_a_check_that_never_returns_is_a_failed_result(world: World, monkeypatch):
     monkeypatch.setattr("sima_demo.selftest.CHECK_GRACE_S", 0.2)
     never = threading.Event()

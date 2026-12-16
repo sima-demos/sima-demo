@@ -315,20 +315,29 @@ ROOT_MISSING = "run ./demo.py setup, or create the folder"
 PRINTF_VALUE = re.compile(r'[A-Za-z0-9._-]+|"\$(\$|[A-Za-z_][A-Za-z0-9_]*)"')
 
 
-def _below_real_root(root: str, folder: str) -> list[str]:
-    """Board commands: `root` exists and resolves to exactly itself, then each folder below it
-    down to `folder` is made when missing, each checked (`folders_below`)."""
-    return [*root_present(root, ROOT_MISSING), *folders_below(root, folder)]
+def no_symlink(path: str) -> str:
+    """A shell command: `path` is no symlink (it may be missing), else a refusal that fails. For
+    a file a redirect writes or appends to: `>` and `>>` follow a symlink, out of any root."""
+    refused = refusal(f"sima-demo: {path} is a symlink: not writing through it; remove it")
+    return f"{{ [ ! -L {shlex.quote(path)} ] || {{ {refused}; }}; }}"
 
 
-def board_folder_command(folder: str, root: str, *, home: str) -> str:
+def _below_real_root(root: str, folder: str, missing: str = ROOT_MISSING) -> list[str]:
+    """Board commands: `root` exists (else a refusal saying `missing`: what to do) and resolves
+    to exactly itself, then each folder below it down to `folder` is made when missing, each
+    checked (`folders_below`)."""
+    return [*root_present(root, missing), *folders_below(root, folder)]
+
+
+def board_folder_command(folder: str, root: str, *, home: str, missing: str = ROOT_MISSING) -> str:
     """A POSIX shell command that makes the folder `folder` on the board, strictly inside `root`
     (the string checks of `check_board_path`, with `home` the board user's home; else
-    UnsafeDelete, before any text is made). `root` must exist and resolve to exactly itself:
-    nothing is made at or above it. Each folder below it down to `folder` is made when missing
-    and checked to resolve to exactly itself before anything is made in it (`folders_below`)."""
+    UnsafeDelete, before any text is made). `root` must exist and resolve to exactly itself
+    (else a refusal saying `missing`: what to do): nothing is made at or above it. Each folder
+    below it down to `folder` is made when missing and checked to resolve to exactly itself
+    before anything is made in it (`folders_below`)."""
     folder, root = check_board_path(folder, root, home=home), check_delete_root(root, homes=[home])
-    return " && ".join(_below_real_root(root, folder))
+    return " && ".join(_below_real_root(root, folder, missing))
 
 
 def board_write_file_command(
@@ -349,10 +358,14 @@ def board_write_file_command(
     `root` must exist and resolve to exactly itself (nothing is made at or above it), and each
     folder below it down to that folder is made when missing, each checked first
     (`folders_below`). Then neither `<path>.partial` nor `path` may be a symlink (a write
-    through one could reach outside the root); a regular stale partial file is overwritten.
+    through one could reach outside the root). A stale partial file is removed
+    (`board_remove_files_command`: `rm -f`, which never writes to it: it may be a hard link of
+    a file elsewhere) and the new one is created with noclobber (`set -C`, in a subshell), so a
+    partial file that is still there is never written into.
     `path` and `root` get the string checks of `check_board_path` (with `home` the board user's
-    home); they, or both or neither way of giving the content, raise UnsafeDelete or ValueError
-    before any text is made."""
+    home), and `path` must lie in a folder inside `root`, not in `root` itself; they, or both or
+    neither way of giving the content, raise UnsafeDelete or ValueError before any text is
+    made."""
     if content_on_stdin == (printf_value is not None):
         raise ValueError("give the content either on stdin or as printf_value, exactly one")
     if printf_value is not None and not (
@@ -363,22 +376,27 @@ def board_write_file_command(
         )
     path, root = check_board_path(path, root, home=home), check_delete_root(root, homes=[home])
     folder = posixpath.dirname(path)
+    if folder == root:  # its stale partial file goes with board_remove_files_command
+        raise UnsafeDelete(
+            f"refusing to write {path!r}: a file written on the board lies in a folder inside "
+            f"{root!r}, not in it"
+        )
     source = "cat" if content_on_stdin else f"printf '%s\\n' {printf_value}"
     target, partial = shlex.quote(path), shlex.quote(f"{path}{PARTIAL}")
-    # `>` follows a symlink and truncates what it points to, which may lie outside the root: a
-    # partial file that is a symlink is refused, and so is a target that is one. A regular stale
-    # partial file is overwritten.
-    linked = []
-    for quoted, name in ((partial, f"{path}{PARTIAL}"), (target, path)):
-        refused = refusal(
-            f"sima-demo: {name} on the board is a symlink: not writing through it; remove it"
-        )
-        linked.append(f"{{ [ ! -L {quoted} ] || {{ {refused}; }}; }}")
+    # `>` follows a symlink and truncates what it points to, which may lie outside the root, and
+    # truncates a hard link's inode, which a file outside may share: a partial file or a target
+    # that is a symlink is refused, a stale partial file is removed (the link, never its data),
+    # and the new one is only created, never opened when it is there.
+    stale = board_remove_files_command(
+        folder, [posixpath.basename(f"{path}{PARTIAL}")], root, home=home
+    )
     return " && ".join(
         [
             *_below_real_root(root, folder),
-            *linked,
-            f"{source} > {partial}",
+            no_symlink(f"{path}{PARTIAL}"),
+            no_symlink(path),
+            stale,
+            f"( set -C; {source} > {partial} )",
             f"mv -f -T -- {partial} {target}",
         ]
     )

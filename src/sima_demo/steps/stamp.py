@@ -148,7 +148,9 @@ def board_path(ctx: Context, path: str) -> tuple[str, str]:
 
 class BoardStamp:
     """The value an output on the board was built from, kept in the file `path` there. The path
-    must lie strictly inside one of the context's `board_roots`, as for a delete."""
+    must lie strictly inside one of the context's `board_roots`, as for a delete, and its
+    `write` and `write_command` need it in a folder inside that root (`.stamps`, say), not in
+    the root itself (`board_write_file_command`)."""
 
     def __init__(self, ctx: Context, path: str):
         self.ctx = ctx

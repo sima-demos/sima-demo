@@ -800,7 +800,8 @@ def stamp_on(root: Path) -> str | None:
 
 def test_the_board_runs_the_whole_sequence_as_the_step_sends_it(tmp_path: Path):
     status, calls, stderr, root = board_run(tmp_path)
-    assert (status, calls) == (0, []), stderr
+    partial = root / ".stamps" / "sysroot.sha256.partial"
+    assert (status, calls) == (0, [f"PATH rm -f -- {partial}"]), stderr  # the stamp's writer
     trees = root / "trees"
     assert sorted(os.listdir(trees)) == ["sysroot"]  # filled, swapped in
     assert os.readlink(trees / "sysroot" / "usr" / "x") == "."
@@ -816,8 +817,13 @@ def test_the_swap_replaces_the_old_folder_then_the_stamp_is_written(tmp_path: Pa
     trees = root / "trees"
     assert status == 0, stderr
     stamp = root / ".stamps" / "sysroot.sha256"
-    # first the old stamp's removal (PATH's rm, one file), then the old folder's guarded delete
-    assert calls == [f"PATH rm -f -- {stamp}", str(trees / "sysroot.old")]
+    # first the old stamp's removal (PATH's rm, one file), then the old folder's guarded delete,
+    # then the stamp writer's removal of a stale partial file
+    assert calls == [
+        f"PATH rm -f -- {stamp}",
+        str(trees / "sysroot.old"),
+        f"PATH rm -f -- {stamp}.partial",
+    ]
     assert os.readlink(trees / "sysroot" / "usr" / "x") == "."
     assert (trees / "sysroot.old" / "file").read_bytes() == b"old"  # rm only recorded
     assert stamp_on(root) not in (None, "0" * 64 + "\n")  # the new stamp, written last

@@ -19,9 +19,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from test_safety import SHELLS, run_board_command
 
 from sima_demo import Command, Demo, Part
 from sima_demo.context import Context, Layout
+from sima_demo.long_commands import _Long, _start
 from sima_demo.readiness import SECTION
 from sima_demo.remote import Completed
 from sima_demo.steps import StepFailed
@@ -466,6 +468,67 @@ def test_progress_must_be_a_regex(tmp_path):
     with pytest.raises(ValueError, match="progress"):
         ctx.run_long("build", SCRIPT, progress="[unclosed")
     assert fake.calls == []
+
+
+# --- the start's guards, run in tmp_path with rm recorded -----------------------------------------
+
+
+def start_text(tmp_path: Path, root: Path) -> str:
+    """The board command `run_long` starts `build` with, for the demo folder `root` (copy mode),
+    as the board gets it (the fake answers that the command already runs)."""
+    fake = FakeBoard(home=str(root.parent))
+    texts = []
+
+    def running(call: Call) -> Completed:
+        texts.append(call.remote)
+        return Completed(0, "running\n", "")
+
+    fake.on("flock -w", respond=running)
+    ctx = make_context(demo(), tmp_path / "checkout", fake=fake)
+    ctx.layout = Layout.copy(str(root))
+    long = _Long("build", "cats:build:0", f"{root}/state/logs", str(root), str(root.parent))
+    assert _start(ctx, long, SCRIPT, sha256(SCRIPT)) is None
+    [text] = texts
+    return text
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("name", ["build.lock", "build.log"])
+def test_a_start_refuses_a_lock_or_log_that_is_a_symlink(tmp_path, name: str, shell: str):
+    """`9>> <name>.lock` and `>> <name>.log` would follow the link out of the board folder."""
+    top = Path(os.path.realpath(tmp_path))
+    root, outside = top / "home" / "cats", top / "outside"
+    logs = root / "state" / "logs"
+    logs.mkdir(parents=True)
+    outside.mkdir()
+    (outside / "victim").write_text("keep me\n")
+    text = start_text(tmp_path, root)
+    for target in (outside / "victim", outside / "made"):
+        (logs / name).unlink(missing_ok=True)  # the test's own link, made just below
+        (logs / name).symlink_to(target)
+        status, calls, stderr = run_board_command(
+            top, text, str(top / "home"), top, deletes=0, tools=("mkdir",), shell=SHELLS[shell]
+        )
+        assert (status, calls) == (1, [])
+        assert f"sima-demo: {logs / name} is a symlink: not writing through it" in stderr
+        assert sorted(os.listdir(outside)) == ["victim"]
+        assert (outside / "victim").read_text() == "keep me\n"
+        assert os.listdir(logs) == [name]  # nothing else made
+
+
+def test_a_start_without_the_demo_folder_says_which_step_must_come_first(tmp_path):
+    top = Path(os.path.realpath(tmp_path))
+    (top / "home").mkdir()
+    root = top / "home" / "cats"
+    status, calls, stderr = run_board_command(
+        top, start_text(tmp_path, root), str(top / "home"), top, deletes=0, tools=("mkdir",)
+    )
+    assert (status, calls) == (1, [])
+    assert stderr == (
+        f"sima-demo: {root} does not exist on the board: make sure a step that creates the "
+        "demo's board folder (board.checkout()) runs before build, then ./demo.py setup\n"
+    )
+    assert os.listdir(top / "home") == []
 
 
 # --- the real commands, on this machine's shell -----------------------------------------------

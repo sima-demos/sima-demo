@@ -22,6 +22,7 @@ from sima_demo.boards import BoardError, describe
 from sima_demo.context import HOST_STATE, demo_code
 from sima_demo.names import PART_NAME
 from sima_demo.remote import Completed, shell_python
+from sima_demo.safety import no_symlink
 from sima_demo.state import APP_PART, HOST, StateError, check_instance
 from sima_demo.steps import StepFailed
 from sima_demo.steps._files import checkout_file
@@ -548,6 +549,7 @@ def start_command(
         header = f"--- {started}: ./demo.py up on {describe(board.board)}"
         start += [
             f"cd {q(board.board_dir + '/board')} || exit 1",
+            f"{no_symlink(log)} || exit 1",  # `>>` would append through it
             f"printf '\\n%s\\n' {q(header)} >> {q(log)}",
         ]
         assignments.append(f'PYTHONPATH={q(board.base_dir)}"${{PYTHONPATH:+:$PYTHONPATH}}"')
@@ -563,13 +565,14 @@ def detached_command(assignments: Sequence[str], text: str, log: str) -> str:
     """The shell text that runs the bash text `text` detached, in a session of its own, with the
     variables `assignments` (shell words `NAME=value`, quoted already) in its environment, which
     its children inherit; its output and errors are appended to `log`, its standard input is
-    /dev/null. It returns once the process runs.
+    /dev/null. It returns once the process runs. A `log` that is a symlink is refused first:
+    `>>` would append to what it points to.
 
     `setsid -f` forks it off; an `&` job would not do: a non-interactive shell starts it with
     SIGINT and SIGQUIT ignored, which no exec undoes, so INT could not stop it."""
     return (
-        f"env {' '.join(assignments)} setsid -f nohup bash -c {shlex.quote(text)} "
-        f">> {shlex.quote(log)} 2>&1 < /dev/null"
+        f"{no_symlink(log)} && env {' '.join(assignments)} setsid -f nohup bash -c "
+        f"{shlex.quote(text)} >> {shlex.quote(log)} 2>&1 < /dev/null"
     )
 
 
