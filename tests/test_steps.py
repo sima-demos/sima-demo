@@ -922,6 +922,29 @@ def test_hf_models_path_escape_refused(rig: Rig, files):
     assert not (rig.checkout / "models").exists()
 
 
+@pytest.mark.parametrize(
+    ("files", "nested"),
+    [
+        ({"a": b"1", "a/b": b"2"}, ("a", "a/b")),
+        ({"x/a/b/c": b"1", "x/a": b"2", "y": b"3"}, ("x/a", "x/a/b/c")),
+    ],
+)
+def test_hf_models_refuses_a_file_that_is_the_folder_of_another(rig: Rig, files, nested):
+    """`a` and `a/b` cannot both be files: refused in one line before anything is downloaded
+    (Hugging Face serves nothing here: nothing may be asked)."""
+    step = hf_models(lambda ctx: model_files(files), HF_REPO, COMMIT, into="models/packages")
+    folder, path = nested
+    for run in (step.check, step.fix):
+        with pytest.raises(StepFailed) as failed:
+            run(rig.ctx())
+        assert str(failed.value) == (
+            "the demo's list of model files (models): ValueError: "
+            f"{folder!r} is a file and the folder of {path!r} at once"
+        )
+    assert rig.calls("curl") == []
+    assert not (rig.checkout / "models").exists()
+
+
 def test_a_model_file_through_a_symlink_out_of_its_folder_is_refused(rig: Rig):
     serve_from_hugging_face(rig)
     outside = rig.root / "outside"

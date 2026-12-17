@@ -24,7 +24,14 @@ from typing import TYPE_CHECKING, Protocol
 
 from sima_demo.context import demo_code
 from sima_demo.steps import Problem, StepFailed
-from sima_demo.steps._files import SHA256, checkout_file, fresh_folder, public_download, sha256_of
+from sima_demo.steps._files import (
+    SHA256,
+    checkout_file,
+    fresh_folder,
+    public_download,
+    refuse_nested,
+    sha256_of,
+)
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -250,7 +257,8 @@ class _ManifestModels(ABC):
     def _files(self, ctx: Context) -> list[ModelFile]:
         """The files, each checked to land inside the folder: the manifest's (OSError,
         UnicodeDecodeError or ValueError when it cannot be read), or the function's (StepFailed
-        naming it when it fails or gives anything but distinct ModelFiles)."""
+        naming it when it fails or gives anything but distinct ModelFiles, or one that is the folder
+        of another)."""
         if self.manifest is not None:
             files = [
                 ModelFile(package.name, package.size, package.sha256)
@@ -264,6 +272,7 @@ class _ManifestModels(ABC):
                         raise TypeError(f"{file!r} is not a ModelFile")
                 if len({file.path for file in files}) != len(files):
                     raise ValueError("it names a file more than once")
+                refuse_nested(file.path for file in files)
         folder = self._folder(ctx)
         real = Path(os.path.realpath(folder))
         for file in files:

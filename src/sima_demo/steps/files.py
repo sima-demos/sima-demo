@@ -34,7 +34,7 @@ from sima_demo.safety import (
     refusal,
 )
 from sima_demo.steps import Problem, Step, StepFailed, in_up_value
-from sima_demo.steps._files import SHA256
+from sima_demo.steps._files import SHA256, refuse_nested
 from sima_demo.steps.trees import (
     NAME,
     NFS,
@@ -94,11 +94,7 @@ def checked_files(given: object) -> dict[str, str | None]:
             except UnicodeEncodeError as error:
                 raise ValueError(f"the content of {path!r} is no UTF-8 text: {error}") from error
         files[path] = content
-    for path in files:
-        parts = path.split("/")
-        for depth in range(1, len(parts)):
-            if (folder := "/".join(parts[:depth])) in files:
-                raise ValueError(f"{folder!r} is a file and the folder of {path!r} at once")
+    refuse_nested(files)
     return files
 
 

@@ -4,7 +4,7 @@ public downloads."""
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -23,6 +23,17 @@ def checkout_file(path: str, what: str) -> str:
     if not parts or path.startswith("/") or ".." in parts or "\\" in path:
         raise ValueError(f"the {what} {path!r} is not a path inside the checkout")
     return path
+
+
+def refuse_nested(paths: Iterable[str]) -> None:
+    """Raise ValueError when a path of `paths` (relative, names joined by single `/`) is the
+    folder of another: the two cannot both be files."""
+    given = set(paths)
+    for path in sorted(given):
+        parts = path.split("/")
+        for depth in range(1, len(parts)):
+            if (folder := "/".join(parts[:depth])) in given:
+                raise ValueError(f"{folder!r} is a file and the folder of {path!r} at once")
 
 
 def public_download(ctx: Context, url: str, out: Path, *, max_size: int | None = None) -> None:
