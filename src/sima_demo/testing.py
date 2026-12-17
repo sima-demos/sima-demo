@@ -30,6 +30,7 @@ import os
 import re
 import shlex
 import shutil
+import tarfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -193,12 +194,16 @@ LABEL_TEMPLATE = re.compile(r'\{\{ index \.Config\.Labels "([^"{}\\]+)" \}\}')
 @dataclass
 class FakeDocker:
     """Plays `docker` on the host for `HostTools`: `run -d`, `inspect`, `image inspect` (an
-    id, or a label), `build`, `stop`, `rm -f`, `logs` and `info`, with the containers it was told
-    to run and the images it has (`images`, name to id; a test adds them). `calls` has every
-    argv (without `docker`).
+    id, or a label), `build`, `stop`, `rm -f`, `logs`, `info`, `save -o`, `load -i` and `tag`,
+    with the containers it was told to run and the images it has (`images`, name to id; a test
+    adds them). `calls` has every argv (without `docker`).
     `missing` plays a host without docker (exit 127); `daemon_error` one whose daemon does not
     answer; a test changes a container's `running` and `restarts` directly and gives it output
-    with `say`. Its answers and error texts are those of Docker 29."""
+    with `say`. `save -o` writes a small archive as Docker lays it out (`manifest.json`, the
+    image's config with its labels as a blob, a layer), `load -i` reads one (gzip or not) and
+    names the image it loaded; `load_labels` makes a load give the image other labels than the
+    archive's (another file under the name). Its answers and error texts are those of Docker
+    29."""
 
     missing: bool = False
     daemon_error: str | None = None
@@ -208,6 +213,8 @@ class FakeDocker:
     images: dict[str, str] = field(default_factory=dict)
     image_labels: dict[str, dict[str, str]] = field(default_factory=dict)  # image name to labels
     build_error: str | None = None  # `docker build` fails with this on stderr
+    save_error: str | None = None  # `docker save` fails with this on stderr
+    load_labels: dict[str, str] | None = None  # a loaded image's labels, instead of the archive's
     _ids: itertools.count = field(default_factory=itertools.count)
 
     def __call__(
@@ -250,6 +257,18 @@ class FakeDocker:
                 return self._remove(name)
             case ["logs", "--timestamps", "--tail", count, name] if count.isdigit():
                 return self._logs(name, int(count))
+            case ["save", "-o", path, image]:
+                return self._save(Path(path), image)
+            case ["load", "-i", path]:
+                return self._load(Path(path))
+            case ["tag", source, target]:
+                if source not in self.images:
+                    return Completed(
+                        1, "", f"Error response from daemon: No such image: {source}\n"
+                    )
+                self.images[target] = self.images[source]
+                self.image_labels[target] = dict(self.image_labels.get(source, {}))
+                return Completed(0, "", "")
         return Completed(125, "", f"unknown docker command: {shlex.join(arguments)}\n")
 
     def _build(self, rest: list[str]) -> Completed:
@@ -268,6 +287,45 @@ class FakeDocker:
             self.images[tag] = f"sha256:{next(self._ids):064x}"
             self.image_labels[tag] = labels
         return Completed(0, "Successfully built\n", "")
+
+    def _save(self, path: Path, image: str) -> Completed:
+        """`docker save -o`: the image's archive at `path`, laid out as Docker's (a manifest
+        naming the config blob, which holds the labels, and a layer)."""
+        if self.save_error is not None:
+            return Completed(1, "", f"{self.save_error}\n")
+        if image not in self.images:
+            return Completed(
+                1, "", f"Error response from daemon: reference does not exist: {image}\n"
+            )
+        digest = self.images[image].removeprefix("sha256:")
+        config = json.dumps({"config": {"Labels": self.image_labels.get(image, {})}}).encode()
+        manifest = [{"Config": f"blobs/sha256/{digest}", "RepoTags": [image], "Layers": []}]
+        members = {
+            "blobs/sha256/" + "1" * 64: b"layer contents, not JSON",
+            f"blobs/sha256/{digest}": config,
+            "manifest.json": json.dumps(manifest).encode(),
+        }
+        with tarfile.open(path, "w") as archive:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        return Completed(0, "", "")
+
+    def _load(self, path: Path) -> Completed:
+        """`docker load -i`: the image of the archive `path` (as `_save` writes it, compressed or
+        not) under its name, which it says."""
+        try:
+            with tarfile.open(path, "r:*") as archive:
+                [entry] = json.load(archive.extractfile("manifest.json"))
+                config = json.load(archive.extractfile(entry["Config"]))
+        except (OSError, tarfile.TarError, KeyError, ValueError):
+            return Completed(1, "", "Error response from daemon: unexpected EOF\n")
+        [image] = entry["RepoTags"]
+        self.images[image] = "sha256:" + entry["Config"].rsplit("/", 1)[1]
+        labels = config["config"]["Labels"]
+        self.image_labels[image] = dict(labels if self.load_labels is None else self.load_labels)
+        return Completed(0, f"Loaded image: {image}\n", "")
 
     def _run(self, name: str, rest: list[str], env: Mapping[str, str]) -> Completed:
         if name in self.containers:
@@ -371,7 +429,8 @@ class FakeDocker:
 class HostTools:
     """The host's runner for a test: ssh, rsync and bash go to the fake board, docker to the
     fake docker, every other tool runs for real, which with `stub_executables`' PATH is its stub.
-    Calls of the other tools are recorded in `calls` with their stdin."""
+    Calls of the other tools are recorded in `calls` with their stdin. With `on_line`, a real
+    tool's lines reach it as they come, the fakes' once they answered (standard output first)."""
 
     fake: FakeBoard
     environ: Mapping[str, str]
@@ -385,13 +444,18 @@ class HostTools:
         input: bytes | None = None,
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
+        on_line: Callable[[str], None] | None = None,
     ) -> Completed:
-        if argv[0] in ("ssh", "rsync", "bash"):
-            return self.fake(argv, input=input, cwd=cwd, env=env)
-        if argv[0] == "docker":
-            return self.docker(argv, input=input, cwd=cwd, env=env)
+        if argv[0] in ("ssh", "rsync", "bash", "docker"):
+            fake = self.docker if argv[0] == "docker" else self.fake
+            result = fake(argv, input=input, cwd=cwd, env=env)
+            if on_line is not None:
+                for line in [*result.stdout.splitlines(), *result.stderr.splitlines()]:
+                    on_line(line)
+            return result
         self.calls.append(Call(list(argv), input, cwd, env))
-        return run_process(argv, input=input, cwd=cwd, env=self.environ if env is None else env)
+        environment = self.environ if env is None else env
+        return run_process(argv, input=input, cwd=cwd, env=environment, on_line=on_line)
 
 
 class Clock:

@@ -4,6 +4,8 @@ public downloads."""
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -29,3 +31,16 @@ def public_download(ctx: Context, url: str, out: Path, *, max_size: int | None =
     many bytes."""
     limit = ["--max-filesize", str(max_size)] if max_size is not None else []
     ctx.run_logged(["curl", "-fsSL", "-g", "--max-time", "1800", *limit, "-o", str(out), url])
+
+
+@contextmanager
+def fresh_folder(ctx: Context, name: str) -> Iterator[Path]:
+    """A fresh, empty folder `name` in the checkout's `.demo` for the block, deleted after it
+    whatever happens (through the guarded delete)."""
+    folder = ctx.host_state / name
+    ctx.delete_host_if_present(folder)
+    folder.mkdir(parents=True)
+    try:
+        yield folder
+    finally:
+        ctx.delete_host_if_present(folder)

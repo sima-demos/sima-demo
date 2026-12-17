@@ -10,7 +10,7 @@ from sima_demo import Demo, StepFailed
 from sima_demo.host_parts import image_label
 from sima_demo.remote import Completed
 from sima_demo.steps import Problem
-from sima_demo.steps.docker import docker_image
+from sima_demo.steps.docker import docker_image, load_image, save_image
 from sima_demo.testing import BOARD_ADDRESS, FakeDocker, make_context
 
 TAG = "demo/web:1"
@@ -325,3 +325,169 @@ def test_image_label_refuses_a_bad_label_name(tmp_path, label):
     _, ctx, _ = make(tmp_path)
     with pytest.raises(ValueError, match="plain label name"):
         image_label(ctx, TAG, label)
+
+
+# --- the wanted hash, build arguments left out of it ----------------------------------------------
+
+
+def test_wanted_public(tmp_path):
+    step, ctx, docker = make(tmp_path)
+    wanted = step.wanted(ctx)
+    assert len(wanted) == 64 and int(wanted, 16) >= 0
+    step.fix(ctx)
+    assert docker.image_labels[TAG] == {"sima-demo.inputs": wanted}
+    assert step.wanted(ctx) == wanted
+    (ctx.checkout / "web" / "src" / "main.py").write_text("changed\n")
+    assert step.wanted(ctx) != wanted
+    (ctx.checkout / "web" / "Dockerfile").unlink()
+    with pytest.raises(StepFailed, match="web/Dockerfile is missing"):
+        step.wanted(ctx)
+
+
+def test_unhashed_args(tmp_path):
+    args = {"MODE": "fast", "WORKERS": "4"}
+    step, ctx, docker = make(tmp_path, build_args=lambda ctx: args, unhashed_args=["WORKERS"])
+    step.fix(ctx)
+    assert step.check(ctx) is None
+    assert "WORKERS=4" in build_calls(docker)[0]
+    args["WORKERS"] = "16"
+    assert step.check(ctx) is None
+    args["MODE"] = "slow"
+    assert step.check(ctx).state == "outdated"
+    step.fix(ctx)
+    assert "WORKERS=16" in build_calls(docker)[1]
+    # Leaving an argument out of the hash is the same as not having it: the hash of the others.
+    alone = _made({"build_args": {"MODE": "slow"}})
+    assert alone.wanted(ctx) == step.wanted(ctx)
+    assert _made({"build_args": {"MODE": "slow", "WORKERS": "1"}}).wanted(ctx) != step.wanted(ctx)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"build_args": {"A": "1"}, "unhashed_args": ["B"]},
+        {"build_args": {"A": "1"}, "unhashed_args": "A"},
+        {"build_args": {"A": "1"}, "unhashed_args": ["A B"]},
+        {"build_args": None, "unhashed_args": ["A"]},
+    ],
+)
+def test_unhashed_args_must_name_build_arguments(options):
+    with pytest.raises(ValueError):  # noqa: PT011
+        _made(options)
+
+
+def test_an_unhashed_name_the_rendered_args_lack_is_a_step_failure(tmp_path):
+    step, ctx, _ = make(tmp_path, build_args=lambda ctx: {"A": "1"}, unhashed_args=["WORKERS"])
+    with pytest.raises(StepFailed, match="WORKERS"):
+        step.check(ctx)
+
+
+# --- saving and loading the image -----------------------------------------------------------------
+
+
+def test_save_load_label_check(tmp_path):
+    step, ctx, docker = make(tmp_path)
+    saved = tmp_path / "carry" / "web.tar.gz"
+    with pytest.raises(StepFailed, match=r"setup --only web-image"):
+        save_image(ctx, step, saved)
+    assert not saved.parent.exists() or not any(saved.parent.iterdir())
+    step.fix(ctx)
+    save_image(ctx, step, saved)
+    assert saved.read_bytes()[:2] == b"\x1f\x8b"  # gzip
+    assert sorted(path.name for path in saved.parent.iterdir()) == ["web.tar.gz"]
+    assert not (ctx.checkout / ".demo" / "image-save").exists()
+    assert f"saved image {TAG} to {saved}" in ctx.host.stdout.getvalue()
+
+    # Another machine, the same checkout: the image is loaded and carries the wanted label.
+    other_step, other, other_docker = make(tmp_path / "other")
+    assert other_step.check(other) is not None
+    load_image(other, other_step, saved)
+    assert other_step.check(other) is None
+    assert ["load", "-i", str(saved)] in other_docker.calls
+    assert f"loaded image {TAG} from {saved}" in other.host.stdout.getvalue()
+
+    # Already up to date: not loaded again.
+    loads = other_docker.calls.count(["load", "-i", str(saved)])
+    load_image(other, other_step, saved)
+    assert other_docker.calls.count(["load", "-i", str(saved)]) == loads
+    assert "already up to date" in other.host.stdout.getvalue()
+
+    # A checkout whose inputs differ refuses the file before loading it: its tag stays as it is.
+    third_step, third, third_docker = make(tmp_path / "third")
+    third_step.fix(third)
+    before = third_docker.images[TAG]
+    (third.checkout / "web" / "src" / "main.py").write_text("print('another')\n")
+    with pytest.raises(StepFailed, match="built from other inputs than this checkout"):
+        load_image(third, third_step, saved)
+    assert not any(call[0] == "load" for call in third_docker.calls)
+    assert third_docker.images[TAG] == before
+
+
+def test_a_loaded_image_with_another_label_is_refused(tmp_path):
+    """The label is checked again once docker has loaded the file (another file under the name)."""
+    step, ctx, docker = make(tmp_path)
+    step.fix(ctx)
+    saved = tmp_path / "web.tar.gz"
+    save_image(ctx, step, saved)
+    other_step, other, other_docker = make(tmp_path / "other")
+    other_docker.load_labels = {"sima-demo.inputs": "f" * 64}
+    with pytest.raises(StepFailed, match="built from other inputs than this checkout"):
+        load_image(other, other_step, saved)
+    assert other_step.check(other) is not None
+
+
+def test_a_failed_save_leaves_no_partial_file(tmp_path):
+    step, ctx, docker = make(tmp_path)
+    step.fix(ctx)
+    saved = tmp_path / "web.tar.gz"
+    saved.write_bytes(b"the file before")
+    docker.save_error = "Error response from daemon: write failed"
+    with pytest.raises(StepFailed, match="write failed"):
+        save_image(ctx, step, saved)
+    assert saved.read_bytes() == b"the file before"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["checkout", "web.tar.gz"]
+    assert not (ctx.checkout / ".demo" / "image-save").exists()
+
+
+def test_a_save_that_fails_while_compressing_leaves_no_partial_file(tmp_path, monkeypatch):
+    step, ctx, docker = make(tmp_path)
+    step.fix(ctx)
+    saved = tmp_path / "web.tar.gz"
+
+    def disk_full(source, target, length):
+        target.write(source.read(10))
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("sima_demo.steps.docker.shutil.copyfileobj", disk_full)
+    with pytest.raises(StepFailed, match="No space left on device"):
+        save_image(ctx, step, saved)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["checkout"]
+    assert not (ctx.checkout / ".demo" / "image-save").exists()
+
+
+@pytest.mark.parametrize("name", ["", ".", ".."])
+def test_save_refuses_a_path_that_names_no_file(tmp_path, name):
+    step, ctx, docker = make(tmp_path)
+    step.fix(ctx)
+    with pytest.raises(StepFailed, match="names no file"):
+        save_image(ctx, step, Path(name))
+    assert not any(call[0] == "save" for call in docker.calls)
+
+
+def test_save_refuses_a_folder(tmp_path):
+    step, ctx, docker = make(tmp_path)
+    step.fix(ctx)
+    with pytest.raises(StepFailed, match="is a folder"):
+        save_image(ctx, step, tmp_path)
+    assert not any(call[0] == "save" for call in docker.calls)
+
+
+def test_load_refuses_what_is_not_an_image_file(tmp_path):
+    step, ctx, docker = make(tmp_path)
+    with pytest.raises(StepFailed, match="is not a file"):
+        load_image(ctx, step, tmp_path / "missing.tar.gz")
+    junk = tmp_path / "junk.tar.gz"
+    junk.write_bytes(b"not an archive")
+    with pytest.raises(StepFailed, match="is not an image docker saved"):
+        load_image(ctx, step, junk)
+    assert not any(call[0] == "load" for call in docker.calls)

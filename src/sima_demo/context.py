@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import stat
@@ -503,6 +504,7 @@ class Context:
         input: bytes | None = None,
         check: bool = True,
         log_stdout: bool = True,
+        progress: str | None = None,
     ) -> Completed:
         """Run a host tool for a fix, its command line and output appended to setup.log.
 
@@ -511,9 +513,26 @@ class Context:
         input is /dev/null unless `input` is given, and sima-cli is told not to check for updates
         (`NO_PROMPTS`; `env` can override it). A failure raises StepFailed naming the
         tool, unless `check` is False.
+
+        `progress` (a regex) shows a long tool's progress: each output line (of either stream)
+        it matches (`re.search`) is also said, indented, as it comes. A `progress` that is not a
+        regex is a ValueError, before the tool runs. setup.log still gets the output once the
+        tool has ended.
         """
+        try:
+            pattern = None if progress is None else re.compile(progress)
+        except (re.error, TypeError) as error:
+            raise ValueError(f"run_logged's progress {progress!r} is not a regex") from error
         environment = {**self.host.environ, **NO_PROMPTS, **(env or {})}
-        result = self.host.runner(list(argv), input=input, cwd=cwd, env=environment)
+        streaming = {}
+        if pattern is not None:
+
+            def said(line: str) -> None:
+                if pattern.search(line):
+                    self.say(f"    {line.rstrip()}")
+
+            streaming = {"on_line": said}
+        result = self.host.runner(list(argv), input=input, cwd=cwd, env=environment, **streaming)
         where = f" (in {cwd})" if cwd is not None else ""
         status = f"exit status {result.returncode}"
         stdout = result.stdout if log_stdout else ""

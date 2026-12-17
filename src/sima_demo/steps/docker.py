@@ -3,8 +3,12 @@
 `docker_image` is an image `tag` built from a Dockerfile in the checkout. The hash of its inputs
 (`inputs_hash`) is one value over the Dockerfile, the build context's path, each input (a file,
 or a tree by `tree_hash` without the `skip` names: dependency and build folders that change
-nothing) and the build arguments, sorted by name. The image carries it as its label
-`sima-demo.inputs`; the check compares the two, the fix builds the image with the new hash.
+nothing) and the build arguments but those named `unhashed_args`, sorted by name. The image
+carries it as its label `sima-demo.inputs`; the check compares the two, the fix builds the image
+with the new hash, and `step.wanted(ctx)` gives it.
+
+`save_image` and `load_image` carry the image to a machine that cannot build it (offline): a
+gzip-compressed `docker save` of it, loaded only into a checkout whose inputs hash is the label.
 
 Every path is relative to the checkout and stays inside it: an absolute path, a `..` and a
 symlink that leads out are refused. The build is one `docker build` argv, never a shell. A build
@@ -13,18 +17,24 @@ argument's value shows in `ps` while it runs and is in setup.log: pass settings,
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import posixpath
 import re
+import shutil
+import tarfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sima_demo.context import demo_code
 from sima_demo.host_parts import docker_available, image_label
+from sima_demo.parts import DOCKER_IMAGE
+from sima_demo.safety import UnsafeDelete, host_partial, remove_host_partial
 from sima_demo.state import HOST
 from sima_demo.steps import Problem, StepFailed, in_up_value
+from sima_demo.steps._files import fresh_folder
 from sima_demo.steps.stamp import inputs_hash, tree_hash
 from sima_demo.steps.trees import NAME
 
@@ -66,7 +76,7 @@ def _tag(value: object) -> str:
     return value
 
 
-def _args(value: object) -> dict[str, str]:
+def _args(value: object, unhashed: Sequence[str] = ()) -> dict[str, str]:
     if not isinstance(value, Mapping):
         raise ValueError(f"build_args are a mapping of names to texts, not {value!r}")
     for key, text in value.items():
@@ -74,7 +84,18 @@ def _args(value: object) -> dict[str, str]:
             raise ValueError(f"{key!r} is not a build argument name (a-z, A-Z, 0-9, '_')")
         if not (isinstance(text, str) and "\0" not in text):
             raise ValueError(f"the build argument {key} is a text, not {text!r}")
+    if unknown := [name for name in unhashed if name not in value]:
+        raise ValueError(f"unhashed_args names {', '.join(unknown)}, which is no build argument")
     return dict(value)
+
+
+def _names(value: object) -> tuple[str, ...]:
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise ValueError(f"unhashed_args is a list of build argument names, not {value!r}")
+    for name in value:
+        if not (isinstance(name, str) and ARG_NAME.fullmatch(name)):
+            raise ValueError(f"{name!r} is not a build argument name (a-z, A-Z, 0-9, '_')")
+    return tuple(value)
 
 
 class _DockerImage:
@@ -88,6 +109,7 @@ class _DockerImage:
         context: str,
         inputs: Sequence[str],
         build_args: Mapping[str, str] | Callable[[Context], Mapping[str, str]] | None,
+        unhashed_args: Sequence[str],
         skip: Sequence[str],
         readme: str,
         optional: bool,
@@ -109,23 +131,39 @@ class _DockerImage:
         self.context = _inside(context, "build context")
         self.inputs = tuple(dict.fromkeys(_inside(path, "input") for path in inputs))
         self.skip = tuple(skip)
-        self.build_args = build_args if callable(build_args) else _args(build_args or {})
+        self.unhashed_args = _names(unhashed_args)
+        self.build_args = (
+            build_args if callable(build_args) else _args(build_args or {}, self.unhashed_args)
+        )
 
     def _rendered(self, ctx: Context) -> tuple[str, dict[str, str]]:
         """The tag and the build arguments, rendered for this context and checked."""
         with demo_code(f"image {self.name}'s tag or build arguments"):
             tag = _tag(self.tag(ctx) if callable(self.tag) else self.tag)
-            args = _args(self.build_args(ctx) if callable(self.build_args) else self.build_args)
+            given = self.build_args(ctx) if callable(self.build_args) else self.build_args
+            args = _args(given, self.unhashed_args)
         return tag, args
+
+    def wanted(self, ctx: Context) -> str:
+        """The hash of the image's inputs for this context: the label `sima-demo.inputs` an
+        image built from this checkout carries. StepFailed when the checkout lacks an input."""
+        hashed = self._hash(ctx, self._rendered(ctx)[1])
+        if isinstance(hashed, Problem):
+            raise StepFailed(hashed.message)
+        return hashed
 
     def _lacks(self, path: str) -> Problem:
         return Problem(f"{path} is missing: check out the whole repository", self.readme)
 
     def _hash(self, ctx: Context, args: Mapping[str, str]) -> str | Problem:
-        """The hash of the image's inputs; a Problem when the checkout lacks one of them."""
+        """The hash of the image's inputs (the build arguments but the unhashed ones); a Problem
+        when the checkout lacks one of them."""
+        hashed = sorted(
+            (key, value) for key, value in args.items() if key not in self.unhashed_args
+        )
         described: dict[str, str | Path] = {
             "context": self.context,
-            "build_args": json.dumps(sorted(args.items())),
+            "build_args": json.dumps(hashed),
         }
         if _real(ctx, self.context, "build context") is None:
             return self._lacks(self.context)
@@ -181,6 +219,7 @@ def docker_image(
     context: str = ".",
     inputs: Sequence[str],
     build_args: Mapping[str, str] | Callable[[Context], Mapping[str, str]] | None = None,
+    unhashed_args: Sequence[str] = (),
     skip: Sequence[str] = DEFAULT_SKIP,
     readme: str,
     optional: bool = False,
@@ -192,11 +231,142 @@ def docker_image(
     change. `tag` and `build_args` may be functions of the context. The step's role is the host.
     Without Docker the check raises DockerUnavailable (exit 6).
 
+    `unhashed_args` names build arguments that are passed to the build but left out of the hash
+    (a number of parallel jobs, which changes how the image is built, not what it holds): a
+    change of theirs alone does not build it again. Each must be among the build arguments.
+    `step.wanted(ctx)` is the hash the image's label must carry.
+
     The context's contents enter the hash only through `inputs`: with the default `context="."`
     the `inputs` must cover everything the Dockerfile `COPY`s. A tag takes no registry port
     (`host:5000/x`) and no digest (`@sha256:...`).
 
     Build arguments are settings, not secrets: their values show in `ps` and in setup.log."""
     return _DockerImage(
-        name, tag, dockerfile, context, inputs, build_args, skip, readme, optional, in_up
+        name,
+        tag,
+        dockerfile,
+        context,
+        inputs,
+        build_args,
+        unhashed_args,
+        skip,
+        readme,
+        optional,
+        in_up,
     )
+
+
+# --- carrying the image to another machine --------------------------------------------------------
+
+# In the checkout's .demo: the uncompressed `docker save`, while it lasts.
+SAVE_FOLDER = "image-save"
+LOADED = re.compile(r"Loaded image(?: ID)?: (\S+)")  # `docker load`'s line naming what it loaded
+SMALL_MEMBER = 4 * 1024 * 1024  # an archive's JSON members the label check reads stay below this
+
+
+def _current(ctx: Context, step: _DockerImage) -> tuple[str, str, str | None]:
+    """The image's tag, the hash its label must carry and the label the host's image carries
+    (None: the host has no such image)."""
+    docker_available(ctx)
+    tag = step._rendered(ctx)[0]
+    wanted = step.wanted(ctx)
+    return tag, wanted, image_label(ctx, tag, INPUTS_LABEL)
+
+
+def save_image(ctx: Context, step: _DockerImage, path: Path) -> None:
+    """Save the image of the `docker_image` step `step` to the file `path` (gzip-compressed
+    `docker save`), for `load_image` on a machine that cannot build it. The image must be as
+    this checkout builds it, else StepFailed with the setup command that builds it. The save
+    goes uncompressed into the checkout's `.demo/image-save` (so the checkout's disk needs room
+    for the whole image), is compressed into `<path>.partial` and moved over `path` only once
+    whole: a failed save leaves `path` as it was and no partial file."""
+    path = Path(path)
+    try:
+        host_partial(str(path))
+    except UnsafeDelete:
+        raise StepFailed(
+            f"{str(path)!r} names no file: name the file to save the image to"
+        ) from None
+    if path.is_dir():
+        raise StepFailed(f"{path} is a folder: name the file to save the image to")
+    tag, wanted, found = _current(ctx, step)
+    if found != wanted:
+        raise StepFailed(
+            f"the image {tag} is not built or was built from other inputs than this checkout: "
+            f"run ./demo.py setup --only {step.name} first"
+        )
+    ctx.say(f"  saving image {tag} to {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = Path(host_partial(str(path)))
+    try:
+        with fresh_folder(ctx, SAVE_FOLDER) as folder:
+            archive = folder / "image.tar"
+            ctx.run_logged(["docker", "save", "-o", str(archive), tag])
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+            with (
+                open(archive, "rb") as source,
+                open(os.open(partial, flags, 0o644), "wb") as out,
+                gzip.GzipFile(fileobj=out, mode="wb", compresslevel=6, mtime=0) as compressed,
+            ):
+                shutil.copyfileobj(source, compressed, 1024 * 1024)
+        os.replace(partial, path)
+    except OSError as error:
+        raise StepFailed(f"saving the image {tag} to {path} failed: {error}") from None
+    finally:
+        remove_host_partial(str(path))
+    ctx.say(f"  saved image {tag} to {path} ({path.stat().st_size // 1_000_000} MB)")
+
+
+def _saved_label(path: Path) -> str:
+    """The label `sima-demo.inputs` of the one image in the archive `path` (`docker save`'s
+    tar, compressed or not), read without loading it; "" when it has none. StepFailed when the
+    file is no such archive."""
+    found: dict[str, bytes] = {}
+    try:
+        with tarfile.open(path, "r|*") as archive:
+            for member in archive:
+                if member.isfile() and member.size <= SMALL_MEMBER:
+                    data = archive.extractfile(member).read()
+                    if data[:1] in (b"{", b"["):  # JSON: the manifest and image configs
+                        found[member.name] = data
+        [entry] = json.loads(found["manifest.json"])
+        config = json.loads(found[entry["Config"]])
+        labels = config.get("config", {}).get("Labels") or {}
+    except (OSError, EOFError, tarfile.TarError, KeyError, ValueError, TypeError, AttributeError):
+        raise StepFailed(
+            f"{path} is not an image docker saved (a docker save of one image, gzip or not)"
+        ) from None
+    label = labels.get(INPUTS_LABEL, "") if isinstance(labels, dict) else ""
+    return label if isinstance(label, str) else ""
+
+
+def load_image(ctx: Context, step: _DockerImage, path: Path) -> None:
+    """Load the image of the `docker_image` step `step` from the file `path` (`save_image`'s)
+    and tag it as the step's tag. The archive's label is checked before it is loaded, so an
+    image from other inputs never replaces the tag (StepFailed: check out the commit it was saved
+    from, or build it), and checked again once docker has loaded it. When the host's image is
+    already as this checkout builds it, nothing is loaded."""
+    path = Path(path)
+    if not path.is_file():
+        raise StepFailed(f"{path} is not a file: name the file save_image wrote")
+    tag, wanted, found = _current(ctx, step)
+    if found == wanted:
+        ctx.say(f"  the image {tag} is already up to date: {path} not loaded")
+        return
+    other = (
+        f"the image in {path} was built from other inputs than this checkout: check out the "
+        f"commit it was saved from, or build it with ./demo.py setup --only {step.name}"
+    )
+    ctx.say(f"  checking {path}")
+    if _saved_label(path) != wanted:
+        raise StepFailed(other)
+    ctx.say(f"  loading {path}")
+    result = ctx.run_logged(["docker", "load", "-i", str(path)])
+    named = next((m[1] for m in map(LOADED.fullmatch, result.stdout.splitlines()) if m), None)
+    if named is None or not DOCKER_IMAGE.fullmatch(named):
+        raise StepFailed(f"docker load of {path} did not name an image")
+    if image_label(ctx, named, INPUTS_LABEL) != wanted:
+        raise StepFailed(other)
+    if named != tag:
+        ctx.run_logged(["docker", "tag", named, tag])
+    ctx.say(f"  loaded image {tag} from {path}")

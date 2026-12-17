@@ -11,12 +11,14 @@ import hashlib
 import os
 import posixpath
 import re
+import selectors
 import shlex
 import subprocess
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal, Protocol
+from typing import IO, Literal, Protocol
 
 from sima_demo.boards import Board, BoardError, check_board
 from sima_demo.safety import (
@@ -105,6 +107,10 @@ class Completed:
 
 
 class Runner(Protocol):
+    """Runs a host command. `on_line` is passed only by a caller that wants the output's lines
+    as they come (`Context.run_logged` with `progress`): a runner that takes it calls it with
+    each line of both streams, without its line end, as well as returning the output whole."""
+
     def __call__(
         self,
         argv: Sequence[str],
@@ -125,11 +131,15 @@ def run_process(
     input: bytes | None = None,
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
+    on_line: Callable[[str], None] | None = None,
 ) -> Completed:
     """The real Runner: `argv` without a shell, stdin from `input` (/dev/null when None, so no
     tool can wait for an answer), in `cwd` with the environment `env` (None: this process's),
-    output captured. A program that is not installed exits 127, as in a shell."""
+    output captured; with `on_line`, each line of either stream is also passed to it as it comes.
+    A program that is not installed exits 127, as in a shell."""
     try:
+        if on_line is not None:
+            return _run_streamed(argv, input, cwd, env, on_line)
         done = subprocess.run(
             list(argv),
             input=input,
@@ -142,6 +152,68 @@ def run_process(
     except FileNotFoundError:
         return Completed(127, "", f"{argv[0]}: command not found\n")
     return Completed(done.returncode, _text(done.stdout), _text(done.stderr))
+
+
+def _feed(stdin: IO[bytes], data: bytes) -> None:
+    """Write `data` to a process's stdin and close it; a process that stopped reading is fine."""
+    try:
+        stdin.write(data)
+    except BrokenPipeError:
+        pass
+    finally:
+        try:
+            stdin.close()
+        except BrokenPipeError:
+            pass
+
+
+def _run_streamed(
+    argv: Sequence[str],
+    input: bytes | None,
+    cwd: Path | None,
+    env: Mapping[str, str] | None,
+    on_line: Callable[[str], None],
+) -> Completed:
+    """`run_process` with `on_line`: both streams read as they come (a line ends at `\n`; a
+    `\r` before it is dropped), each whole line passed to `on_line`, the last one also without
+    its line end. An exception from `on_line` (Ctrl-C too) kills the process."""
+    with subprocess.Popen(
+        list(argv),
+        stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=None if env is None else dict(env),
+    ) as process:
+        try:
+            feeder = None
+            if input is not None:
+                feeder = threading.Thread(target=_feed, args=(process.stdin, input), daemon=True)
+                feeder.start()
+            output = {process.stdout: bytearray(), process.stderr: bytearray()}
+            unended = {process.stdout: b"", process.stderr: b""}
+            with selectors.DefaultSelector() as selector:
+                for stream in output:
+                    selector.register(stream, selectors.EVENT_READ)
+                while selector.get_map():
+                    for key, _ in selector.select():
+                        stream = key.fileobj
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            selector.unregister(stream)
+                            lines = [unended[stream]] if unended[stream] else []
+                        else:
+                            output[stream] += chunk
+                            *lines, unended[stream] = (unended[stream] + chunk).split(b"\n")
+                        for line in lines:
+                            on_line(_text(line.removesuffix(b"\r")))
+            returncode = process.wait()
+            if feeder is not None:
+                feeder.join()
+        except BaseException:
+            process.kill()
+            raise
+    return Completed(returncode, _text(output[process.stdout]), _text(output[process.stderr]))
 
 
 def _tail(stderr: str, lines: int = 3) -> str:

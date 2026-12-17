@@ -30,7 +30,7 @@ from sima_demo.boards import Board, describe
 from sima_demo.remote import Completed, _make_folder
 from sima_demo.steps.board import baseline, checkout, key_values, neat, pairing
 from sima_demo.steps.insight import INSIGHT_URL, insight, insight_slot, slot_codec, source
-from sima_demo.steps.models import hf_models, model_browser, release_models
+from sima_demo.steps.models import ModelFile, hf_models, model_browser, release_models
 from sima_demo.steps.page import node, page
 from sima_demo.testing import make_context, stub_executables
 
@@ -99,7 +99,7 @@ elif url.startswith("https://github.com/"):
     serve(f"{stub}/public/{name}")
 elif url.startswith("https://huggingface.co/") and os.path.isfile(f"{stub}/hf-commit") and \
         f"/resolve/{open(f'{stub}/hf-commit').read()}/" in url:
-    serve(f"{stub}/hf/{name}")
+    serve(f"{stub}/hf/" + url.split(f"/resolve/{open(f'{stub}/hf-commit').read()}/", 1)[1])
 else:
     serve("/nonexistent")
 """,
@@ -805,6 +805,157 @@ def test_hf_models_refuse_arguments_they_cannot_use(arguments):
         hf_models(*arguments)
 
 
+# --- model files in folders, from the demo's own list ---------------------------------------------
+
+FOLDERED = {
+    "detector/model.tar.gz": b"detector package",
+    "tracker/v2/model.tar.gz": b"tracker package",
+}
+
+
+def model_files(files: Mapping[str, bytes] = FOLDERED) -> list[ModelFile]:
+    return [
+        ModelFile(path, len(data), hashlib.sha256(data).hexdigest()) for path, data in files.items()
+    ]
+
+
+def serve_from_hugging_face(rig: Rig, files: Mapping[str, bytes] = FOLDERED) -> None:
+    rig.set("hf-commit", COMMIT)
+    for path, data in files.items():
+        rig.set(f"hf/{path}", data)
+
+
+def test_hf_models_callable_with_folders(rig: Rig):
+    serve_from_hugging_face(rig)
+    seen = []
+
+    def files(ctx: Context) -> list[ModelFile]:
+        seen.append(ctx)
+        return model_files()
+
+    step = hf_models(files, HF_REPO, COMMIT, into="models/packages")
+    ctx = rig.ctx()
+    packages = rig.checkout / "models" / "packages"
+    packages.mkdir(parents=True)
+    (packages / "detector").mkdir()
+    (packages / "detector" / "model.tar.gz").write_bytes(b"an older package")
+    assert step.check(ctx).message == (
+        "missing or not as the demo's list of model files pins it: detector/model.tar.gz "
+        "tracker/v2/model.tar.gz"
+    )
+    assert seen == [ctx]
+    step.fix(ctx)
+    assert step.check(ctx) is None
+    for path, data in FOLDERED.items():
+        assert (packages / path).read_bytes() == data
+    assert rig.calls("curl") == [
+        f"curl -fsSL -g --max-time 1800 -o {rig.checkout}/.demo/download/{path} "
+        f"https://huggingface.co/{HF_REPO}/resolve/{COMMIT}/{path}"
+        for path in FOLDERED
+    ]
+    assert "  downloading tracker/v2/model.tar.gz (0 MB)" in ctx.host.stdout.getvalue()
+    assert not (rig.checkout / ".demo" / "download").exists()
+
+
+def test_hf_models_manifest_files_may_go_into_another_folder(rig: Rig):
+    hugging_face(rig)
+    step = hf_models("models/manifest", HF_REPO, COMMIT, into="models/packages")
+    step.fix(rig.ctx())
+    assert step.check(rig.ctx()) is None
+    for name, data in PACKAGES.items():
+        assert (rig.checkout / "models" / "packages" / name).read_bytes() == data
+        assert not (rig.checkout / "models" / name).exists()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/abs/model",
+        "../model",
+        "a/../../model",
+        "a/..",
+        "..",
+        ".",
+        "./a",
+        "a/./b",
+        "a//b",
+        "a/",
+        "a\\b",
+        "a\0b",
+        "-a",
+        "a/.hidden",
+        "a b",
+    ],
+)
+def test_a_model_file_path_that_is_no_relative_path_of_names_is_refused(path):
+    with pytest.raises(ValueError, match="not a relative path of names"):
+        ModelFile(path, 1, "0" * 64)
+
+
+@pytest.mark.parametrize(
+    ("size", "sha256"), [(-1, "0" * 64), (True, "0" * 64), ("1", "0" * 64), (1, "0" * 63)]
+)
+def test_a_model_file_with_a_bad_size_or_sum_is_refused(size, sha256):
+    with pytest.raises(ValueError):  # noqa: PT011
+        ModelFile("a/b", size, sha256)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        lambda ctx: [ModelFile("/abs", 1, "0" * 64)],
+        lambda ctx: ["detector/model.tar.gz"],
+        lambda ctx: model_files() + model_files(),
+        lambda ctx: 1 / 0,
+    ],
+)
+def test_hf_models_path_escape_refused(rig: Rig, files):
+    """A list the demo's code gets wrong fails the step in one line, before any download."""
+    step = hf_models(files, HF_REPO, COMMIT, into="models/packages")
+    for run in (step.check, step.fix):
+        with pytest.raises(StepFailed) as failed:
+            run(rig.ctx())
+        assert str(failed.value).startswith("the demo's list of model files (models): ")
+        assert "\n" not in str(failed.value)
+    assert rig.calls("curl") == []
+    assert not (rig.checkout / "models").exists()
+
+
+def test_a_model_file_through_a_symlink_out_of_its_folder_is_refused(rig: Rig):
+    serve_from_hugging_face(rig)
+    outside = rig.root / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("keep")
+    packages = rig.checkout / "models" / "packages"
+    packages.mkdir(parents=True)
+    (packages / "tracker").symlink_to(outside)
+    step = hf_models(lambda ctx: model_files(), HF_REPO, COMMIT, into="models/packages")
+    for run in (step.check, step.fix):
+        with pytest.raises(
+            StepFailed, match="tracker/v2/model.tar.gz leads out of models/packages"
+        ):
+            run(rig.ctx())
+    assert rig.calls("curl") == []
+    assert sorted(path.name for path in outside.iterdir()) == ["keep"]
+    assert not (packages / "detector").exists()
+
+
+@pytest.mark.parametrize(
+    ("manifest", "into"),
+    [
+        (lambda ctx: [], None),
+        (lambda ctx: [], "/models"),
+        (lambda ctx: [], "../models"),
+        (lambda ctx: [], ""),
+        ("models/manifest", "models/../../x"),
+    ],
+)
+def test_hf_models_refuse_a_folder_they_cannot_use(manifest, into):
+    with pytest.raises(ValueError):  # noqa: PT011
+        hf_models(manifest, HF_REPO, COMMIT, into=into)
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -1077,6 +1228,36 @@ def test_a_fix_can_set_the_variable_itself_and_give_a_tool_input(rig: Rig):
         rig.ctx().run_logged(["asks"], env={"SIMA_CLI_CHECK_FOR_UPDATE": "1"})
     rig.ctx().run_logged(["asks"], input=b"answer")
     assert not (rig.stub / "stdin").read_text() == "/dev/null"
+
+
+PROGRESS = r"""#!/usr/bin/env python3
+import sys
+print("starting")
+print("step 1 of 2", flush=True)
+print("a warning", file=sys.stderr)
+print("step 2 of 2")
+"""
+
+
+def test_run_logged_progress(rig: Rig):
+    (rig.stub / "bin" / "long").write_text(PROGRESS)
+    (rig.stub / "bin" / "long").chmod(0o755)
+    ctx = rig.ctx()
+    result = ctx.run_logged(["long"], progress=r"^step \d")
+    assert ctx.host.stdout.getvalue() == "    step 1 of 2\n    step 2 of 2\n"
+    assert result.stdout == "starting\nstep 1 of 2\nstep 2 of 2\n"
+    assert result.stderr == "a warning\n"
+    assert "starting\nstep 1 of 2\nstep 2 of 2\na warning\n[exit status 0]" in rig.setup_log()
+    ctx.run_logged(["long"])
+    assert ctx.host.stdout.getvalue() == "    step 1 of 2\n    step 2 of 2\n"  # no progress: quiet
+
+
+def test_run_logged_refuses_a_bad_progress_regex_before_it_runs(rig: Rig):
+    (rig.stub / "bin" / "long").write_text(PROGRESS)
+    (rig.stub / "bin" / "long").chmod(0o755)
+    with pytest.raises(ValueError, match=r"progress '\(' is not a regex"):
+        rig.ctx().run_logged(["long"], progress="(")
+    assert rig.tools.calls == []
 
 
 # --- A board that does not answer ---------------------------------------------------------------

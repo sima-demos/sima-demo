@@ -222,6 +222,39 @@ def test_run_process_without_input_gives_the_program_no_stdin_to_wait_on():
     assert run_process([sys.executable, "-c", probe], input=b"x").stdout == "False\n"
 
 
+def test_run_process_passes_each_line_as_it_comes(tmp_path):
+    """The program prints a line, then waits until `on_line` has seen it: it ends only when
+    lines arrive while it runs."""
+    seen = tmp_path / "seen"
+    program = (
+        "import os, sys, time\n"
+        "print('first', flush=True)\n"
+        "for _ in range(1000):\n"
+        f"    if os.path.exists({str(seen)!r}): break\n"
+        "    time.sleep(0.01)\n"
+        "else:\n"
+        "    sys.exit(3)\n"
+        "print('to stderr\\r', file=sys.stderr)\n"
+        "sys.stdout.write(sys.stdin.read() + '\\nno line end')\n"
+    )
+    lines = []
+
+    def on_line(line):
+        lines.append(line)
+        if line == "first":
+            seen.touch()
+
+    result = run_process([sys.executable, "-c", program], input=b"given", on_line=on_line)
+    assert result == Completed(0, "first\ngiven\nno line end", "to stderr\r\n")
+    assert lines[0] == "first"
+    assert sorted(lines[1:]) == ["given", "no line end", "to stderr"]
+
+
+def test_run_process_with_on_line_reports_a_missing_program_as_a_shell_would():
+    result = run_process(["/nonexistent/sima-demo-tool"], on_line=print)
+    assert result == Completed(127, "", "/nonexistent/sima-demo-tool: command not found\n")
+
+
 def test_run_process_reports_a_missing_program_as_a_shell_would():
     result = run_process(["sima-demo-no-such-program"])
     assert result.returncode == 127

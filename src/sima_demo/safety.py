@@ -8,7 +8,9 @@ on the host), the tree at it (`check_tree`: no folder on another device, no home
 another path) and the mount table (`check_mounts`: no mount point at the path or below it) and
 hands it to the remover, `shutil.rmtree`. On the board, the command from `board_delete_command`
 is run over ssh: the same path checks, then the symlink, home, mount-table and bind-mount checks
-again on the board itself, and `rm --one-file-system`. Single files in a board folder (a download's
+again on the board itself, and `rm --one-file-system`. On the host, a write to a file the user
+named (a saved image) goes through `<file>.partial`, which `remove_host_partial` removes when the
+write fails: that one regular file, nothing else. Single files in a board folder (a download's
 `.part`, a stale sidecar) go with `board_remove_files_command`: `rm -f` of named files, once the
 folder is its own resolved path; `board_rotate_file_command` uses it to start a part's log anew
 (the log moves to `<log>.1`). No other module deletes a path it computed.
@@ -262,6 +264,31 @@ def guarded_delete(path: str, root: str, remover: Callable[[str], None], *, home
     check_tree(checked, home=home)
     check_mounts(checked)
     remover(checked)
+
+
+def host_partial(path: str) -> str:
+    """The partial file of a write to the host file `path` (a path the user named, outside the
+    demo's folders): `<path>.partial` beside it, the file until it is moved in place. Refused
+    (UnsafeDelete) when `path` names no file: empty, with a NUL byte, or ending in `/`, `.` or
+    `..`."""
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise UnsafeDelete(f"refusing the file {path!r}: it names no file")
+    if posixpath.basename(path) in ("", ".", ".."):
+        raise UnsafeDelete(f"refusing the file {path!r}: it names no file")
+    return path + PARTIAL
+
+
+def remove_host_partial(path: str, *, unlink: Callable[[str], None] = os.unlink) -> None:
+    """Remove the partial file of a write to `path` that did not finish (`host_partial(path)`),
+    when it is a regular file: never a folder, never what a symlink points to, nothing at any
+    other name. `unlink` is the remover (tests stub it)."""
+    partial = host_partial(path)
+    try:
+        found = os.lstat(partial)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(found.st_mode):
+        unlink(partial)
 
 
 def real_folder_test(folder: str) -> str:

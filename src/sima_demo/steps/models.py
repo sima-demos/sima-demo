@@ -1,6 +1,7 @@
 """Ready-made steps for the demo's models: one package from SiMa's Model Browser, or the packages
 a manifest pins (name, size, sha256) from a release of the demo's GitHub repository or from a
-commit of a Hugging Face model repository.
+commit of a Hugging Face model repository. From Hugging Face, the files may also come from the
+demo's own list (`ModelFile`s, which may lie in folders), read from a manifest of its own format.
 
 Downloads go to the checkout's `.demo/download`, which is made fresh for each fix and deleted
 after it (through the guarded delete); a package moves into place only once it is complete.
@@ -10,18 +11,20 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import tarfile
 import zipfile
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from sima_demo.context import demo_code
 from sima_demo.steps import Problem, StepFailed
-from sima_demo.steps._files import SHA256, checkout_file, public_download, sha256_of
+from sima_demo.steps._files import SHA256, checkout_file, fresh_folder, public_download, sha256_of
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -44,16 +47,9 @@ def _repo(value: str, what: str) -> str:
     return value
 
 
-@contextmanager
-def download_folder(ctx: Context) -> Iterator[Path]:
+def download_folder(ctx: Context) -> AbstractContextManager[Path]:
     """A fresh, empty `.demo/download` for the block, deleted after it whatever happens."""
-    folder = ctx.host_state / DOWNLOAD
-    ctx.delete_host_if_present(folder)
-    folder.mkdir(parents=True)
-    try:
-        yield folder
-    finally:
-        ctx.delete_host_if_present(folder)
+    return fresh_folder(ctx, DOWNLOAD)
 
 
 # --- the Model Browser ----------------------------------------------------------------------------
@@ -154,16 +150,53 @@ def model_browser(model_id: str, variant: str, file: str):
 
 
 @dataclass(frozen=True)
+class ModelFile:
+    """A model file a step pins: `path` relative to the folder it lands in (names of letters,
+    digits, `.`, `_` and `-`, each starting with a letter or digit, joined by single `/`: no
+    `..`, no absolute path), its size in bytes and its sha256. Anything else is a ValueError."""
+
+    path: str
+    size: int
+    sha256: str
+
+    def __post_init__(self):
+        if not (
+            isinstance(self.path, str) and all(NAME.fullmatch(p) for p in self.path.split("/"))
+        ):
+            raise ValueError(
+                f"the model file {self.path!r} is not a relative path of names (letters, digits, "
+                "'.', '_' and '-', each starting with a letter or digit) joined by '/'"
+            )
+        if isinstance(self.size, bool) or not isinstance(self.size, int) or self.size < 0:
+            raise ValueError(
+                f"the model file {self.path}'s size is a number of bytes, not {self.size!r}"
+            )
+        if not (isinstance(self.sha256, str) and SHA256.fullmatch(self.sha256)):
+            raise ValueError(
+                f"the model file {self.path}'s sha256 is 64 hex digits, not {self.sha256!r}"
+            )
+
+    def is_at(self, path: Path) -> bool:
+        """`path` is this file: of its size and with its sha256."""
+        return _pinned_at(path, self.size, self.sha256)
+
+
+@dataclass(frozen=True)
 class Package:
+    """A line of a manifest `read_manifest` reads: a package beside the manifest."""
+
     name: str
     size: int
     sha256: str
 
     def is_at(self, path: Path) -> bool:
         """`path` is this package: of its size and with its sha256."""
-        return (
-            path.is_file() and path.stat().st_size == self.size and sha256_of(path) == self.sha256
-        )
+        return _pinned_at(path, self.size, self.sha256)
+
+
+def _pinned_at(path: Path, size: int, sha256: str) -> bool:
+    """`path` is a file of `size` bytes with the sum `sha256`."""
+    return path.is_file() and path.stat().st_size == size and sha256_of(path) == sha256
 
 
 def read_manifest(path: Path) -> list[Package]:
@@ -186,20 +219,67 @@ def read_manifest(path: Path) -> list[Package]:
     return packages
 
 
+Files = str | Callable[["Context"], Sequence[ModelFile]]  # a manifest, or the demo's own list
+LIST = "list of model files"  # a function's list, as messages call it ("the demo's ...")
+
+
 class _ManifestModels(ABC):
-    """The packages a manifest pins, beside it; a subclass says where they come from."""
+    """The files a manifest pins, beside it (or in `into`), or the files a function of the
+    context gives, in `into`; a subclass says where they come from."""
 
     name = "models"
     readme = "Models"
     fixable = True
 
-    def __init__(self, manifest: str):
-        self.manifest = checkout_file(manifest, "manifest")
+    def __init__(self, manifest: Files, into: str | None = None):
+        if callable(manifest):
+            if into is None:
+                raise ValueError(
+                    "model files a function gives need the folder they go into (into=)"
+                )
+            self.manifest: str | None = None
+            self.listed = manifest
+        else:
+            self.manifest = checkout_file(manifest, "manifest")
+        self.into = None if into is None else checkout_file(into, "model folder")
 
-    def _packages(self, ctx: Context) -> list[Package]:
-        return read_manifest(ctx.checkout / self.manifest)
+    @property
+    def _pinned_by(self) -> str:
+        return self.manifest if self.manifest is not None else f"the demo's {LIST}"
+
+    def _files(self, ctx: Context) -> list[ModelFile]:
+        """The files, each checked to land inside the folder: the manifest's (OSError,
+        UnicodeDecodeError or ValueError when it cannot be read), or the function's (StepFailed
+        naming it when it fails or gives anything but distinct ModelFiles)."""
+        if self.manifest is not None:
+            files = [
+                ModelFile(package.name, package.size, package.sha256)
+                for package in read_manifest(ctx.checkout / self.manifest)
+            ]
+        else:
+            with demo_code(f"{LIST} ({self.name})"):
+                files = list(self.listed(ctx))
+                for file in files:
+                    if not isinstance(file, ModelFile):
+                        raise TypeError(f"{file!r} is not a ModelFile")
+                if len({file.path for file in files}) != len(files):
+                    raise ValueError("it names a file more than once")
+        folder = self._folder(ctx)
+        real = Path(os.path.realpath(folder))
+        for file in files:
+            if not Path(os.path.realpath(folder / file.path)).is_relative_to(real):
+                raise StepFailed(
+                    f"the model file {file.path} leads out of {self._folder_name} (a symlink?)"
+                )
+        return files
+
+    @property
+    def _folder_name(self) -> str:
+        return self.into if self.into is not None else posixpath.dirname(self.manifest) or "."
 
     def _folder(self, ctx: Context) -> Path:
+        if self.into is not None:
+            return ctx.checkout / self.into
         return (ctx.checkout / self.manifest).parent
 
     @abstractmethod
@@ -208,7 +288,7 @@ class _ManifestModels(ABC):
 
     def check(self, ctx: Context) -> Problem | None:
         try:
-            packages = self._packages(ctx)
+            files = self._files(ctx)
         except FileNotFoundError:
             return Problem(
                 f"{self.manifest} is missing: check out the whole repository", self.readme
@@ -216,42 +296,45 @@ class _ManifestModels(ABC):
         except (OSError, UnicodeDecodeError, ValueError) as error:
             return Problem(f"{self.manifest} is damaged: {error}", self.readme)
         folder = self._folder(ctx)
-        missing = [package.name for package in packages if not package.is_at(folder / package.name)]
+        missing = [file.path for file in files if not file.is_at(folder / file.path)]
         if not missing:
             return None
         return Problem(
-            f"missing or not as {self.manifest} pins it: {' '.join(missing)}", self.readme
+            f"missing or not as {self._pinned_by} pins it: {' '.join(missing)}", self.readme
         )
 
     def fix(self, ctx: Context) -> None:
         try:
-            packages = self._packages(ctx)
+            files = self._files(ctx)
         except (OSError, UnicodeDecodeError, ValueError) as error:
             raise StepFailed(f"{self.manifest} cannot be read: {error}") from None
         source = self._source(ctx)
         folder = self._folder(ctx)
         with download_folder(ctx) as download:
-            for package in packages:
-                target = folder / package.name
-                if package.is_at(target):
+            for file in files:
+                target = folder / file.path
+                if file.is_at(target):
                     continue
-                ctx.say(f"  downloading {package.name} ({package.size // 1_000_000} MB)")
-                source.download(package.name, download / package.name)
-                if not package.is_at(download / package.name):
-                    raise StepFailed(f"{package.name} is not as {self.manifest} pins it")
+                ctx.say(f"  downloading {file.path} ({file.size // 1_000_000} MB)")
+                downloaded = download / file.path
+                downloaded.parent.mkdir(parents=True, exist_ok=True)
+                source.download(file.path, downloaded)
+                if not file.is_at(downloaded):
+                    raise StepFailed(f"{file.path} is not as {self._pinned_by} pins it")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(download / package.name, target)
+                os.replace(downloaded, target)
 
 
 class _Source(Protocol):
     def download(self, name: str, out: Path) -> None:
-        """Download the package `name` to `out`; raises StepFailed or CommandFailed."""
+        """Download the file `name` (a path in the source) to `out`; raises StepFailed or
+        CommandFailed."""
         ...
 
 
 class _ReleaseModels(_ManifestModels):
     def __init__(self, manifest: str, repo: str, tag: str):
-        super().__init__(manifest)
+        super().__init__(checkout_file(manifest, "manifest"))  # a release's assets lie flat
         self.repo = _repo(repo, "GitHub repository")
         self.tag = _name(tag, "release tag")
 
@@ -334,8 +417,8 @@ def release_models(manifest: str, repo: str, tag: str):
 
 
 class _HuggingFaceModels(_ManifestModels):
-    def __init__(self, manifest: str, repo: str, revision: str):
-        super().__init__(manifest)
+    def __init__(self, manifest: Files, repo: str, revision: str, into: str | None):
+        super().__init__(manifest, into)
         self.repo = _repo(repo, "Hugging Face model repository")
         if not isinstance(revision, str) or not COMMIT.fullmatch(revision):
             raise ValueError(f"{revision!r} is not a full commit id (40 lowercase hex digits)")
@@ -361,8 +444,12 @@ class _HuggingFace:
             raise StepFailed(f"{name} from {self.repo} at {self.revision[:12]}: {error}") from None
 
 
-def hf_models(manifest: str, repo: str, revision: str):
-    """The packages `manifest` (a path in the checkout, e.g. `models/manifest`) pins, beside it,
-    from the commit `revision` (its full id) of the public Hugging Face model repository `repo`
-    (`owner/name`)."""
-    return _HuggingFaceModels(manifest, repo, revision)
+def hf_models(manifest: Files, repo: str, revision: str, *, into: str | None = None):
+    """The model files from the commit `revision` (its full id) of the public Hugging Face model
+    repository `repo` (`owner/name`), each at its path in the repository: those `manifest` pins
+    (a path in the checkout, e.g. `models/manifest`), beside it or in the checkout's folder
+    `into`; or those a function of the context gives (`manifest(ctx)`, a list of `ModelFile`s
+    whose paths may hold folders: the demo reads a manifest of its own format), in `into`, which
+    it then needs. A path that leads out of the folder (through a symlink) fails the step before
+    anything is downloaded."""
+    return _HuggingFaceModels(manifest, repo, revision, into)

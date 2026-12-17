@@ -32,6 +32,8 @@ from sima_demo.safety import (
     choose_delete_root,
     folders_below,
     guarded_delete,
+    host_partial,
+    remove_host_partial,
     swap_command,
 )
 
@@ -1900,3 +1902,47 @@ def test_remove_files_removes_a_symlink_to_a_folder(
         tmp_path, command, str(home), tmp_path, deletes=0, shell=SHELLS[shell]
     )
     assert (status, calls, stderr) == (0, [f"PATH rm -f -- {folder}/f.partial"], "")
+
+
+# --- the partial file of a host write to a file the user named ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path", ["", None, "/", "//", ".", "..", "a/", "a/.", "a/..", "/x/..", "a\0b"]
+)
+def test_a_path_that_names_no_file_has_no_partial_and_nothing_is_removed(path):
+    unlink = Recorder()
+    with pytest.raises(UnsafeDelete, match="names no file"):
+        host_partial(path)
+    with pytest.raises(UnsafeDelete, match="names no file"):
+        remove_host_partial(path, unlink=unlink)
+    assert unlink.calls == []
+
+
+def test_the_partial_lies_beside_the_file():
+    assert host_partial("/data/web.tar.gz") == "/data/web.tar.gz.partial"
+    assert host_partial("web.tar.gz") == "web.tar.gz.partial"
+
+
+def test_only_the_partial_regular_file_is_removed(tmp_path):
+    target = tmp_path / "web.tar.gz"
+    target.write_text("the file")
+    (tmp_path / "web.tar.gz.partial").write_text("half")
+    (tmp_path / "other.partial").write_text("keep")
+    remove_host_partial(str(target))
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["other.partial", "web.tar.gz"]
+    remove_host_partial(str(target))  # nothing there: nothing happens
+    remove_host_partial(str(tmp_path / "missing" / "web.tar.gz"))
+
+
+def test_a_partial_that_is_a_symlink_or_a_folder_is_left(tmp_path):
+    kept = tmp_path / "kept"
+    kept.write_text("keep")
+    (tmp_path / "a.partial").symlink_to(kept)
+    (tmp_path / "b.partial").mkdir()
+    (tmp_path / "b.partial" / "inside").write_text("keep")
+    unlink = Recorder()
+    remove_host_partial(str(tmp_path / "a"), unlink=unlink)
+    remove_host_partial(str(tmp_path / "b"), unlink=unlink)
+    assert unlink.calls == []
+    assert kept.read_text() == "keep" and (tmp_path / "b.partial" / "inside").exists()
