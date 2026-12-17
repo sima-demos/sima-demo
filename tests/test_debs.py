@@ -935,13 +935,11 @@ def board_root(top: Path) -> Path:
     return root
 
 
-def laid_out(tmp_path: Path, **options) -> tuple[Path, str, Path, Path]:
-    """A sysroot unpacked with `options` next to a fake board root, in a folder of its own in
-    `tmp_path`: its tree, final folder, board root and the folder outside both."""
-    new, final, outside = tree_in(tmp_path)
-    root = board_root(new.parent)
-    package = deb(
-        tmp_path / "debs",
+def dev_package(folder: Path) -> str:
+    """A -dev package in `folder` with every kind of link, CMake and pkg-config file the layout
+    options handle."""
+    return deb(
+        folder,
         "libfake-dev.deb",
         {
             "usr": None,
@@ -969,6 +967,14 @@ def laid_out(tmp_path: Path, **options) -> tuple[Path, str, Path, Path]:
             "usr/bin/tool.so": "../lib/aarch64-linux-gnu/libboard.so.1",
         },
     )
+
+
+def laid_out(tmp_path: Path, **options) -> tuple[Path, str, Path, Path]:
+    """A sysroot unpacked with `options` next to a fake board root, in a folder of its own in
+    `tmp_path`: its tree, final folder, board root and the folder outside both."""
+    new, final, outside = tree_in(tmp_path)
+    root = board_root(new.parent)
+    package = dev_package(tmp_path / "debs")
     sysroot.unpack(str(new), final, [package], **options, root=str(root))
     return new, final, root, outside
 
@@ -1043,6 +1049,49 @@ def test_board_libs_links_the_boards_files_the_sysroot_lacks(tmp_path: Path, dpk
     assert untouched(outside)
     missing, _, _, _ = laid_out(tmp_path / "missing", board_libs="/usr/lib/nothing")
     assert not (missing / "usr/lib/nothing").exists()  # a folder the board lacks: nothing
+
+
+def board_side(root: Path, tree: Path) -> dict[str, tuple]:
+    """Every entry under the board root but the tree and what is in it, by its path: its kind,
+    mode, change time and its link target or contents."""
+    seen: dict[str, tuple] = {}
+    for folder, folders, files in os.walk(root):
+        folders[:] = [name for name in folders if Path(folder, name) != tree]
+        for name in folders + files:
+            path = Path(folder, name)
+            info = os.lstat(path)
+            if path.is_symlink():
+                what = os.readlink(path)
+            elif path.is_file():
+                what = path.read_bytes()
+            else:
+                what = None
+            seen[str(path.relative_to(root))] = (info.st_mode, info.st_mtime_ns, what)
+    return seen
+
+
+def test_the_board_side_stays_as_it_was_with_the_tree_in_the_board_root(tmp_path: Path, dpkg_deb):
+    """The production layout: the tree lies in the board's root, as `<into>.new` does under the
+    board's `/`. All three options leave everything there but the tree as it was."""
+    top = Path(os.path.realpath(tmp_path)) / "board"
+    root = board_root(top)
+    (top / "outside").mkdir()
+    (top / "outside" / "secret").write_bytes(b"secret")
+    trees = root / "home" / "sima" / "sima-demo" / "d" / "trees"
+    new = trees / "sysroot.new"
+    new.mkdir(parents=True)
+    package = dev_package(tmp_path / "debs")
+    before = board_side(root, new)
+    options = {"board_links": True, "cmake_paths": True, "board_libs": f"/{ARCH}"}
+    sysroot.unpack(str(new), str(trees / "sysroot"), [package], **options, root=str(root))
+    assert board_side(root, new) == before
+    assert untouched(top / "outside")
+    libs, board = new / ARCH, root / ARCH
+    assert os.readlink(libs / "libboard.so") == str(board / "libboard.so.1")  # it did its work
+    assert os.readlink(libs / "qt5/plugins/x/libplug.so") == str(board / "qt5/plugins/x/libplug.so")
+    for path in links_in(new):
+        real = os.path.realpath(new / path)
+        assert real.startswith(f"{root}/"), (path, real)
 
 
 @pytest.mark.parametrize(
@@ -1122,6 +1171,68 @@ def test_the_script_makes_and_replaces_entries_only_in_its_own_folders(tmp_path:
     assert not sysroot._replaceable(str(tree), path.format(tree=tree))
     assert sysroot._replaceable(str(tree), f"{tree}/usr/x")
     assert sysroot._replaceable(str(tree), f"{tree}/x")
+
+
+BAD_TREES = [
+    "/",
+    "",
+    ".",
+    "..",
+    "relative",
+    "{real}/linked",
+    "{real}/missing",
+    "{real}/./tree",
+    "{real}/tree/",
+    "{real}/tree/usr/..",
+]
+
+
+@pytest.mark.parametrize("tree", BAD_TREES)
+def test_the_script_writes_in_no_tree_that_is_not_a_real_folder(tmp_path: Path, tree):
+    """The check of the tree itself, on plain paths: `/`, empty, relative, a symlink, a missing
+    folder or one spelt with `.`, `..` or a trailing slash is no tree, so no path in it may be
+    written either."""
+    real = Path(os.path.realpath(tmp_path))
+    (real / "tree" / "usr").mkdir(parents=True)
+    (real / "linked").symlink_to(real / "tree")
+    tree = tree.format(real=real)
+    assert not sysroot._real_tree(tree)
+    with pytest.raises(sysroot.Refused, match="is not a real folder"):
+        sysroot.check_tree(tree)
+    for path in ("/etc/x", "/x", f"{real}/tree/usr/x", f"{tree}/usr/x", f"{tree}/x"):
+        assert not sysroot._replaceable(tree, path)
+    assert sysroot._real_tree(f"{real}/tree")
+
+
+@pytest.mark.parametrize("tree", BAD_TREES)
+def test_every_writer_refuses_a_tree_that_is_not_a_real_folder(tmp_path: Path, monkeypatch, tree):
+    """Each function that writes checks the tree itself, whoever calls it. Every call that could
+    write or start writing is stubbed to fail the test, so a missing check writes nothing."""
+    real = Path(os.path.realpath(tmp_path))
+    (real / "tree").mkdir()
+    (real / "linked").symlink_to(real / "tree")
+    tree = tree.format(real=real)
+
+    def reached(*arguments, **keywords):
+        raise AssertionError(f"a write was reached with the tree {tree!r}")
+
+    for name in ("walk", "open", "replace", "symlink", "makedirs", "mkdir", "readlink"):
+        monkeypatch.setattr(sysroot.os, name, reached)
+    monkeypatch.setattr(sysroot.subprocess, "Popen", reached)
+    monkeypatch.setattr(sysroot.tarfile, "open", reached)
+    root = str(real)
+    writers = [
+        lambda: sysroot._extract(tree, "/nothing.deb"),
+        lambda: sysroot.rewrite_pkgconfig(tree, "/final"),
+        lambda: sysroot.rewrite_cmake(tree, "/final"),
+        lambda: sysroot.link_to_board(tree, root),
+        lambda: sysroot.link_board_libs(tree, root, "/usr/lib"),
+        lambda: sysroot._link(tree, "/etc/x", "/y"),
+        lambda: sysroot._relink(tree, "/etc/x", "/y"),
+    ]
+    for writer in writers:
+        with pytest.raises(sysroot.Refused):
+            writer()
 
 
 def test_the_script_replaces_nothing_but_a_symlink(tmp_path: Path):

@@ -72,13 +72,27 @@ def _inside(tree: str, path: str) -> bool:
     return path == tree or path.startswith(tree.rstrip("/") + "/")
 
 
+def _real_tree(tree: str) -> bool:
+    """Whether `tree` is a folder the script may write in: absolute, not `/`, a folder that
+    resolves to exactly itself (no symlink in it or at it, no `.` or `..`). The one check of
+    the tree that everything writing in it makes (through `check_tree` or `_replaceable`)."""
+    return (
+        tree.startswith("/")
+        and tree != "/"
+        and os.path.isdir(tree)
+        and not os.path.islink(tree)
+        and os.path.realpath(tree) == tree
+    )
+
+
 def _replaceable(tree: str, path: str) -> bool:
-    """Whether the script may make or replace the entry `path`: absolute, strictly below the
-    tree, its own name (not `.` or `..`) in a folder of the tree that resolves to exactly
-    itself (no symlink on the way, no `..`)."""
+    """Whether the script may make or replace the entry `path`: the tree a real folder
+    (`_real_tree`), the path absolute, strictly below it, its own name (not `.` or `..`) in a
+    folder of the tree that resolves to exactly itself (no symlink on the way, no `..`)."""
     folder, name = os.path.split(path)
     return (
-        path.startswith("/")
+        _real_tree(tree)
+        and path.startswith("/")
         and name not in ("", ".", "..")
         and _inside(tree, folder)
         and os.path.realpath(folder) == folder
@@ -245,14 +259,9 @@ def unpack(
 
 
 def check_tree(tree: str) -> None:
-    """Refused unless `tree` is a real folder: absolute, not `/`, no symlink in it."""
-    if not (
-        tree.startswith("/")
-        and tree != "/"
-        and os.path.isdir(tree)
-        and not os.path.islink(tree)
-        and os.path.realpath(tree) == tree
-    ):
+    """Refused unless `tree` is a real folder (`_real_tree`): absolute, not `/`, no symlink in
+    it. Each function that writes in the tree calls it first."""
+    if not _real_tree(tree):
         raise Refused(f"{tree} is not a real folder (absolute, not /, no symlink in it)")
 
 
@@ -264,6 +273,7 @@ def check_root(root: str) -> None:
 
 def _extract(tree: str, deb: str) -> None:
     """Stream the package's files from `dpkg-deb --fsys-tarfile` into the tree."""
+    check_tree(tree)
     listing = subprocess.Popen(["dpkg-deb", "--fsys-tarfile", deb], stdout=subprocess.PIPE)
     try:
         with tarfile.open(fileobj=listing.stdout, mode="r|") as archive:
@@ -284,6 +294,7 @@ def _rewrite_files(tree: str, suffix: str, rewrite: Callable[[bytes], bytes]) ->
     """Give each regular file in `tree` whose name ends in `suffix` the text `rewrite` makes of
     its text, where that differs, by renaming a new file with its mode over it. Returns how
     many files it rewrote."""
+    check_tree(tree)
     count = 0
     for folder, _, files in os.walk(tree):  # follows no symlink
         for name in files:
@@ -347,6 +358,7 @@ def link_to_board(tree: str, root: str) -> int:
     """Point each symlink in `tree` whose target the tree lacks (not even as a link) at that
     path under the board's root `root`, where the board has it (it resolves under `root`).
     Returns how many links it pointed there."""
+    check_tree(tree)
     count = 0
     for link in _links(tree):
         target = os.readlink(link)
@@ -368,6 +380,7 @@ def link_board_libs(tree: str, root: str, folder: str) -> int:
     its `cmake/`) that resolves under `root` into the tree at the same path, where the tree has
     nothing and that path's folder resolves in the tree. Returns how many it linked; Refused
     when that folder and the tree meet (it would walk what it links into)."""
+    check_tree(tree)
     board = _resolved(root, folder)
     if board is None or not os.path.isdir(board):
         return 0  # the board has no such folder
