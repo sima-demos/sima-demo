@@ -43,7 +43,8 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
            Nothing up is no error.
   status   One line per part (OK, STARTING, FAILING or DOWN, and its restarts) and per node it
            watches, the lines of the demo's status parts (one may print several), and the page's
-           address. Exit 0 when the first word of every line is OK.
+           address. Exit 0 when every part (or node) passes: its state,
+           the first word of its status line, is OK.
   logs     The last lines of a part's log (default the first part; DEMO_LOG_LINES=200 for more),
            or setup's.
   selftest Runs up, then measures for --duration seconds (default 60): the demo's own checks,

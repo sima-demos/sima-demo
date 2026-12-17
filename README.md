@@ -46,6 +46,38 @@ On the board, the library's own commands need:
 Nothing is installed on the board for the library: the board-side base needs only the board's
 Python.
 
+## What changed in 0.4
+
+A `demo.py` written for 0.3.1 keeps working; every name keeps its meaning except where the first
+line says otherwise.
+
+- **`setup` stops at the first failed fix or gate step** and lists the steps after it as `NOT RUN`
+  (0.3.1 went on; a step built on a failed one did harm). `setup --check` still reports every step.
+- **Upgrading re-unpacks** every existing `debs_unpacked` folder once (its script changed). Parts
+  whose readiness or page port is a function get a new fingerprint, so the first `up` restarts
+  them; the `tarballs_unpacked` stamp leaves out the unpacking script, so a script change does not
+  unpack again.
+- Long board scripts travel on ssh's stdin, and pinned file names may hold `~`.
+- `debs_installed` also installs named packages from the board's archive.
+- `debs_unpacked` can lay a sysroot out for building on the board (`board_links`, `cmake_paths`,
+  `board_libs`).
+- Pinned source tarballs are unpacked on the board (`tarballs_unpacked`); `colcon_build` takes
+  CMake arguments.
+- `baseline` checks several folders' free space and the board's addresses; `neat` takes a list of
+  versions.
+- `board_files` keeps files the demo renders on the board.
+- `setup --stop` stops the demo's running long commands on their boards.
+- A part reads only its own settings; ports, timeouts and node lists may come from the settings.
+- A part's log starts anew at each start and is read incrementally; several nodes may share a
+  process.
+- A demo can check its settings together, a status part can print several lines, and a selftest
+  check can have more grace.
+- Host: model files may live in folders, the image step's hash is public and can leave build args
+  out, and long host commands show progress; `save_image` streams `docker save` into a partial
+  file it alone removes.
+- A status part that raises or returns no lines is one `DOWN` line; a part whose name starts with
+  `-` starts again; `--board-libs` refusals say what to do.
+
 ## What changed in 0.3
 
 A `demo.py` written for sima-demo 0.2 keeps working: `Demo(name, app, ...)` is a demo of one part,
@@ -106,7 +138,7 @@ A patch release; everything 0.3.0 exports keeps its name and meaning.
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.3.1"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.0"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
@@ -172,7 +204,7 @@ step that needed it.
 | `./demo.py setup --stop` | Stops the demo's long board commands (`ctx.run_long`, a build that runs on without setup) on each board of the setup (or `--board`): it finds them by their mark `DEMO_LONG=<demo>:` and stops each one's process group with INT, then TERM after 10 s, then KILL after 5 s, saying `stopped the long command <name> on <board>` or `no long command of <demo> runs on <board>`; exit 0. Their files are left as a stopped run's: the next `setup` starts them again; a run that ended by itself just before keeps its result. It runs no step, takes no `--check` or `--only`, and does not run the demo's `check_settings` (settings it refuses do not keep a stop from running); it takes the checkout's lock as `setup` does: a `setup` that is following the command in this checkout must be left with Ctrl-C first (the command runs on). Each long command and board is stopped on its own: one whose processes survive KILL (stuck in the kernel, say) is named with them, a board that does not answer is named, and the others are still stopped; `setup --stop` then exits 1 (4 when a board did not answer). |
 | `./demo.py up` | Runs setup, starts the demo's parts in order (the app, for `Demo(name, app)`), each once the one before is ready, and prints the page's address. Up again while the demo runs changes nothing; a part that is gone, or whose settings, copied checkout or configuration changed since, is stopped and started again in its place, and the other parts keep running (see [Parts](#parts)). When a part does not come up, `up` stops the parts it started, the last first, and exits 5 (4 when a board stopped answering). |
 | `./demo.py down` | Stops what `up` started, the last part first. Nothing up is no error. When a board does not answer, `down` stops the other parts, keeps that board's parts in its record, says the demo may still run there and exits 4. |
-| `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`, and its restarts) and per node it watches, the lines of the demo's status parts (one may print several), and the page's address; exit 0 when the first word of every line is exactly `OK` (see [Writing a step](#writing-a-step)). |
+| `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`, and its restarts) and per node it watches, the lines of the demo's status parts (one may print several), and the page's address; exit 0 when every part (and node) passes, that is when its state, the first word of its status line, is exactly `OK` (see [Writing a step](#writing-a-step)). |
 | `./demo.py logs [PART\|setup]` | The last lines of a part's log since its last start (default the first part; `DEMO_LOG_LINES=200` for more; the log before that start is `<part>.log.1` beside it), or setup's. A container part's log comes from `docker logs`: without a usable Docker, `logs` exits 6. |
 | `./demo.py selftest [--duration S]` | Runs `up`, then measures for `S` seconds (default 60): the demo's own checks and that every part stayed up. Prints a table of results and `selftest: PASS` or `FAIL`, writes `.demo/selftest.json` and leaves the demo running; exit 0 on pass, 1 on fail, and `up`'s own exit code when `up` failed (see [Selftest](#selftest)). |
 
@@ -639,7 +671,7 @@ A step with a line of its own in `./demo.py status` needs a class: one with a `n
 no status.
 
 `status` may also return several lines (a list of text, shown in order, each with the part's
-name). A line passes when its first word is exactly `OK` (case-sensitive): `OK detections: 10.1 Hz`
+name). A part passes when its state, the first word of its status line, is exactly `OK` (case-sensitive): `OK detections: 10.1 Hz`
 passes; `SLOW detections: 3 Hz`, `OKAY`, `OK:`, `OK,`, `ok` and an empty line fail. `status` exits
 0 only when every line of every part passes. An empty list fails too (`DOWN (no status line)`): it
 is no evidence that the part works. A `status` that raises, or returns anything but a text or a
