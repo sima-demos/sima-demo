@@ -211,7 +211,11 @@ def test_pinned_install_has_lock_timeout(tmp_path: Path, monkeypatch):
 
 
 UPDATE = "sudo -n apt-get update"
-ARCHIVE = "apt-get install -y --no-install-recommends -o DPkg::Lock::Timeout=300"
+ARCHIVE = (
+    "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
+    "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "
+    "-o DPkg::Lock::Timeout=300"
+)
 
 
 def archive_step(**changes):

@@ -41,13 +41,9 @@ if TYPE_CHECKING:
     from sima_demo.context import Context
 
 Debs = Pins
-INSTALL = (
-    "DEBIAN_FRONTEND=noninteractive",  # sudo sets it for apt-get: no questions
-    "apt-get",
-    "install",
-    "-y",
-    "--allow-downgrades",
-    "--allow-change-held-packages",
+NONINTERACTIVE = "DEBIAN_FRONTEND=noninteractive"  # sudo sets it for apt-get: no questions
+# What every apt-get install of the steps runs with: no prompt (stdin is /dev/null) and a wait.
+APT_OPTIONS = (
     "-o",
     "Dpkg::Options::=--force-confdef",  # changed config files: the default, else the old one
     "-o",
@@ -55,14 +51,23 @@ INSTALL = (
     "-o",
     "DPkg::Lock::Timeout=300",  # wait for a lock another apt (an update service) holds
 )
+INSTALL = (
+    NONINTERACTIVE,
+    "apt-get",
+    "install",
+    "-y",
+    "--allow-downgrades",
+    "--allow-change-held-packages",
+    *APT_OPTIONS,
+)
 ARCHIVE_UPDATE = ("apt-get", "update")
 ARCHIVE_INSTALL = (
+    NONINTERACTIVE,
     "apt-get",
     "install",
     "-y",
     "--no-install-recommends",
-    "-o",
-    "DPkg::Lock::Timeout=300",
+    *APT_OPTIONS,
 )
 INSTALL_PROGRESS = "^(Unpacking|Setting up) "  # apt's lines setup prints
 UNPACK_PROGRESS = "^unpacking "  # _sysroot.py's lines setup prints (for tarballs too)
@@ -214,20 +219,21 @@ def debs_installed(
     named `name` (a-z, 0-9, `_`, `-`, not one of the demo's parts), `sudo -n
     DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades
     --allow-change-held-packages -o Dpkg::Options::=--force-confdef -o
-    Dpkg::Options::=--force-confold <the files>` and `sudo -n apt-mark hold <hold>`; apt takes
-    what the files depend on from the board's package sources, and may change other held
-    packages too. The apt install of the files waits up to 300 s for a dpkg lock (`-o
-    DPkg::Lock::Timeout=300`).
+    Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 <the files>` and `sudo -n
+    apt-mark hold <hold>`; apt takes what the files depend on from the board's package sources,
+    and may change other held packages too. apt asks nothing (a changed config file keeps the
+    default, else the board's version) and waits up to 300 s for a dpkg lock.
 
     `archive` names packages (Debian package names, not in `packages`) installed from the board's
     configured Debian archive in any version: each must be installed (`dpkg-query` status `ii` or
     `hi`), else the check says it is missing. The fix, for those missing only, adds `sudo -n
-    apt-get update` and `sudo -n apt-get install -y --no-install-recommends -o
-    DPkg::Lock::Timeout=300 <the names>` after the files. An offline board (`offline = true`)
-    with archive packages missing fails with the names to install by hand.
+    apt-get update` and `sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y
+    --no-install-recommends <the same three -o options> <the names>` after the files. An offline
+    board (`offline = true`) with archive packages missing fails with the names to install by
+    hand.
 
-    When the board user cannot use
-    sudo without a password, it fails with the commands to run on the board by hand instead.
+    When the board user cannot use sudo without a password, it fails with the commands to run on
+    the board by hand instead.
     `up` only checks it unless `in_up="fix"` (it needs sudo and may take long). Its problems
     point to the README section `readme`; `role` is the role whose board it installs on
     (default: the first)."""
