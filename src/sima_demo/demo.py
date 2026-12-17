@@ -74,6 +74,7 @@ from sima_demo.lifecycle import (
     wait_ready,
     with_restarts,
 )
+from sima_demo.long_commands import stop_long_commands
 from sima_demo.names import NAME
 from sima_demo.parts import (
     HOST_ADDRESS_ENV,
@@ -674,10 +675,35 @@ class _Session:
         with checkout_lock(self.state):
             ctx = self._context(resolved, self._settings_over(load_up(self.up_file)))
             self._check_board_folders(ctx)
+            if self.args.stop:
+                self._stop_long_commands(ctx)
+                return 0
             if self._run_setup(ctx, fix=True):
                 raise self._incomplete("fix what is listed above, then run it again")
         self.host.say("setup done: ./demo.py up starts the demo")
         return 0
+
+    def _stop_long_commands(self, ctx: Context) -> None:
+        """`setup --stop`: the demo's long commands on each board of its roles, once a board
+        (`stop_long_commands`). A board that does not answer does not keep the others from
+        being stopped; it is named at the end (exit 4)."""
+        done: list[Board] = []
+        silent: list[Board] = []
+        for role in ctx.boards:
+            role_ctx = ctx.for_role(role)
+            if any(same_board(role_ctx.board, board) for board in done):
+                continue
+            done.append(role_ctx.board)
+            try:
+                stop_long_commands(role_ctx)
+            except BoardUnreachable:
+                silent.append(role_ctx.board)
+        if silent:
+            named = ", ".join(describe(board) for board in silent)
+            raise Unreachable(
+                f"the board does not answer at {named}: the demo's long commands may still run "
+                "there; run ./demo.py setup --stop again once it answers"
+            )
 
     def _check_only_names(self) -> None:
         """`setup --only` names steps the demo has."""

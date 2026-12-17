@@ -72,6 +72,7 @@ __all__ = [
     "rendered_shell",
     "start_command",
     "stop_part",
+    "stop_processes",
 ]
 
 # What Docker takes as a network, an ipc mode, a user and an image, narrower than Docker's own:
@@ -768,21 +769,44 @@ def stop_part(
     its wait for them to end, then KILL. Returns the processes left (none when it stopped).
     `escalating(signal, waited_s)` is told before each signal after the first, while processes
     are left."""
-    pids = part_pids(shell, instance, part.name)
+    return stop_processes(
+        part.stop,
+        lambda: part_pids(shell, instance, part.name),
+        lambda signal, pids: _signal(shell, signal, pids),
+        clock=clock,
+        sleep=sleep,
+        escalating=escalating,
+    )
+
+
+def stop_processes[T](
+    stop: Stop,
+    left: Callable[[], list[T]],
+    send: Callable[[str, list[T]], None],
+    *,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    escalating: Callable[[str, float], None] | None = None,
+) -> list[T]:
+    """Stop what `left()` finds (it is gone when that is empty): `send(signal, found)` each
+    signal of `stop`, then up to its wait for it to end, looking every `POLL_S`, then KILL.
+    Returns what is left (empty when it stopped). `escalating(signal, waited_s)` is told before
+    each signal after the first, while something is left."""
+    found = left()
     waited = 0.0
-    for index, (signal, wait) in enumerate([*part.stop.signals, ("KILL", KILL_WAIT_S)]):
-        if not pids:
+    for index, (signal, wait) in enumerate([*stop.signals, ("KILL", KILL_WAIT_S)]):
+        if not found:
             return []
         if index and escalating is not None:
             escalating(signal, waited)
         waited += wait
-        _signal(shell, signal, pids)
+        send(signal, found)
         deadline = clock() + wait
         while True:
             sleep(min(POLL_S, max(0.0, deadline - clock())))
-            pids = part_pids(shell, instance, part.name)
-            if not pids:
+            found = left()
+            if not found:
                 return []
             if clock() >= deadline:
                 break
-    return pids
+    return found

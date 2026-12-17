@@ -14,6 +14,7 @@ from sima_demo.names import NAME
 USAGE = """\
 Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [ROLE=]BOARD]...
                        [--set KEY=VALUE]...
+       ./demo.py setup --stop [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
        ./demo.py up    [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
        ./demo.py down
        ./demo.py status
@@ -25,7 +26,9 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
            the video source, the model, the page). Running it again does only what is missing.
            --check changes nothing: it lists what is missing or wrong, with the README section
            that says more, and exits 0 when all is ready. Optional steps run only with --only
-           (--check lists them as SKIPPED).
+           (--check lists them as SKIPPED). --stop stops the demo's long commands running on
+           its boards (a build setup started there, which runs on without setup): INT, then
+           TERM after 10 s, then KILL after 5 s; the next setup starts them again.
   up       Runs setup when something is missing, starts the demo's parts in order on the host
            and the boards, each once the one before is ready, and prints the page's address. Up
            again changes nothing while the demo runs as it was started (settings given with --set
@@ -90,6 +93,7 @@ class Args:
     settings: tuple[tuple[str, str], ...] = ()
     only: tuple[str, ...] = ()  # setup --only: exactly these steps; empty: all but the optional
     duration: float | None = None  # selftest --duration; None: its default
+    stop: bool = False  # setup --stop: stop the demo's long commands on its boards
 
 
 def _option(arg: str, rest: list[str], name: str) -> str:
@@ -133,6 +137,7 @@ def parse(argv: list[str]) -> Args | None:
     if verb not in VERBS:
         raise UsageError(f"unknown command: {verb}")
     check, setup, boards, part, settings, only, duration = False, None, [], None, [], [], None
+    stop = False
     while rest:
         arg = rest.pop(0)
         if arg == "--board" or arg.startswith("--board="):
@@ -165,10 +170,16 @@ def parse(argv: list[str]) -> Args | None:
             if verb != "setup":
                 raise UsageError("only setup takes --check")
             check = True
+        elif arg == "--stop":
+            if verb != "setup":
+                raise UsageError("only setup takes --stop")
+            stop = True
         elif verb == "logs" and part is None and not arg.startswith("-"):
             part = arg  # the demo knows its parts: it checks the name
         else:
             raise UsageError(f"unknown argument: {arg}")
+    if stop and (check or only):
+        raise UsageError("setup --stop takes no --check or --only: it runs no step")
     return Args(
         verb,
         check=check,
@@ -178,6 +189,7 @@ def parse(argv: list[str]) -> Args | None:
         settings=tuple(settings),
         only=tuple(only),
         duration=duration,
+        stop=stop,
     )
 
 

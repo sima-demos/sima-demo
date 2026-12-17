@@ -14,6 +14,7 @@ import re
 import signal
 import subprocess
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,13 +23,14 @@ import pytest
 from test_safety import SHELLS, run_board_command
 
 from sima_demo import Command, Demo, Part
+from sima_demo.boards import describe
 from sima_demo.context import Context, Layout
-from sima_demo.long_commands import _Long, _start
+from sima_demo.long_commands import _Long, _signal_command, _start, _Wrapper, stop_long_commands
 from sima_demo.readiness import SECTION
 from sima_demo.remote import Completed
 from sima_demo.safety import folder_made
 from sima_demo.steps import StepFailed
-from sima_demo.testing import Call, FakeBoard, make_context
+from sima_demo.testing import BOARD_ADDRESS, Call, FakeBoard, make_context
 
 FOLDER = "/home/sima/sima-demo/cats"  # the demo's board folder (copy mode)
 LOGS = f"{FOLDER}/state/logs"
@@ -556,6 +558,204 @@ def test_a_start_without_the_demo_folder_says_which_step_must_come_first(tmp_pat
     assert os.listdir(top / "home") == []
 
 
+# --- setup --stop, on a fake board's process table -----------------------------------------------
+
+STATE = sha256(f"{FOLDER}/state")[:12]  # the hash in the marks of the demo's state folder
+OWN = 900  # the process (and group) of the ssh session's shell on the fake board
+BOARD = f"sima@{BOARD_ADDRESS}:22"  # the board as messages name it
+STOP = ["setup", "--stop", "--board", f"sima@{BOARD_ADDRESS}"]
+
+
+@dataclass
+class Proc:
+    """A process of the fake board: its process group, the value of its DEMO_LONG (None: no
+    mark), its start time and the signals it survives (never KILL)."""
+
+    group: int
+    mark: str | None = None
+    start: int = 100
+    survives: tuple[str, ...] = ()
+
+
+@dataclass
+class ProcessBoard:
+    """FakeBoard rules that play a board's process table and the pid files in LOGS for `setup
+    --stop` (in copy mode). The table it answers lists every process with a mark, whatever the
+    demo and state folder (stricter than the board's search), so the library's own checks
+    decide. A signal command's `kill` is recorded in `kills` (nothing is sent) and ends the
+    processes of that group that do not survive it; `takes` counts the takes of a result."""
+
+    fake: FakeBoard
+    processes: dict[int, Proc]
+    pid_files: dict[str, int]
+    kills: list[str] = field(default_factory=list)
+    signal_commands: list[str] = field(default_factory=list)
+    takes: int = 0
+
+    def __post_init__(self) -> None:
+        self.fake.on("test -f", returncode=1)  # the board does not see the checkout: copy mode
+        self.fake.on(f"{LOGS}/*.pid", respond=self.table)
+        self.fake.on("stat_of() {", respond=self.signal)
+        self.fake.on(TAKE, respond=self.take)
+
+    @staticmethod
+    def stat(proc: Proc) -> str:
+        """/proc/<pid>/stat after the name: state, parent, group, session, ..., start time."""
+        return f"S 1 {proc.group} {proc.group} 0 -1 0 {'0 ' * 12}{proc.start} 0 0"
+
+    def table(self, call: Call) -> Completed:
+        found = "".join(
+            f"/proc/{pid}/environ:DEMO_LONG={proc.mark}\n"
+            for pid, proc in self.processes.items()
+            if proc.mark is not None
+        )
+        everyone = {OWN: Proc(OWN), **self.processes}
+        stats = "".join(f"{pid} {self.stat(proc)}\n" for pid, proc in everyone.items())
+        files = "".join(f"{name}.pid {pid}\n" for name, pid in self.pid_files.items())
+        sections = [f"{OWN}\n", found, stats, files]
+        return Completed(0, f"\n{SECTION}\n".join(sections), "")
+
+    def signal(self, call: Call) -> Completed:
+        self.signal_commands.append(call.remote)
+        [(name, group)] = re.findall(r"kill -([A-Z]+) -(\d+)", call.remote)
+        self.kills.append(f"-{name} -{group}")
+        for pid, proc in list(self.processes.items()):
+            if proc.group == int(group) and (name == "KILL" or name not in proc.survives):
+                del self.processes[pid]
+        return Completed(0, "", "")
+
+    def take(self, call: Call) -> Completed:
+        self.takes += 1
+        return Completed(0, "", "")
+
+
+def stop_context(tmp_path: Path) -> tuple[Context, FakeBoard]:
+    fake = FakeBoard()
+    return make_context(demo(), tmp_path / "checkout", fake=fake), fake
+
+
+def test_setup_stop_signals_group(tmp_path):
+    ctx, fake = stop_context(tmp_path)
+    mark = f"cats:build:{STATE}"
+    board = ProcessBoard(
+        fake,
+        {
+            4242: Proc(4242, mark),  # the wrapper, which leads its process group
+            4250: Proc(4242, mark, survives=("INT",)),  # the build, which ignores INT
+            5000: Proc(5000, mark),  # a daemon a run left behind: never counts
+        },
+        {"build": 4242},
+    )
+
+    assert ctx.demo.run(STOP, host=ctx.host) == 0
+
+    assert board.kills == ["-INT -4242", "-TERM -4242"]
+    assert printed(ctx) == [
+        f"the long command build on {BOARD} did not stop in 10 s: sending TERM",
+        f"stopped the long command build on {BOARD}",
+    ]
+    assert list(board.processes) == [5000]
+    # each signal is checked again on the board: not the session's group, the wrapper's start
+    for command in board.signal_commands:
+        assert '[ "$group" != 4242 ]' in command and '[ "$start" = 100 ]' in command
+        assert f"grep -lzx -e DEMO_LONG={mark} " in command
+    assert ctx.host.clock.slept == 10 + 1  # INT's wait, then one poll after TERM
+    assert board.takes == 1  # whatever the wrapper wrote, the next setup starts it again
+    assert "build: stopped by ./demo.py setup --stop" in setup_log(ctx)
+
+
+def test_setup_stop_nothing_running(tmp_path):
+    ctx, fake = stop_context(tmp_path)
+    board = ProcessBoard(
+        fake,
+        {5000: Proc(5000, f"cats:build:{STATE}")},  # left behind by a run that ended
+        {"build": 4242},  # the pid file of that run, whose wrapper is gone
+    )
+
+    assert ctx.demo.run(STOP, host=ctx.host) == 0
+
+    assert printed(ctx) == [f"no long command of cats runs on {BOARD}"]
+    assert (board.kills, board.takes) == ([], 0)
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        Proc(4242, f"catsx:build:{STATE}"),  # a demo whose name starts with this one's
+        Proc(4242, f"cat:build:{STATE}"),  # a demo whose name this one's starts with
+        Proc(4242, f"cats:build:{'0' * 12}"),  # this demo, another state folder
+        Proc(4242, f"cats:msgs:{STATE}"),  # another long command of this demo
+        Proc(4242),  # no mark
+        Proc(4000, f"cats:build:{STATE}"),  # not leading its own group
+    ],
+    ids=["longer name", "shorter name", "other state folder", "other command", "unmarked", "group"],
+)
+def test_setup_stop_other_demo_untouched(tmp_path, wrapper):
+    """The pid file's process is the wrapper only with exactly its mark, leading its group:
+    a stale pid file whose id another demo's process (or any other) got is never signalled."""
+    ctx, fake = stop_context(tmp_path)
+    board = ProcessBoard(fake, {4242: wrapper}, {"build": 4242})
+
+    assert ctx.demo.run(STOP, host=ctx.host) == 0
+
+    assert printed(ctx) == [f"no long command of cats runs on {BOARD}"]
+    assert (board.kills, list(board.processes)) == ([], [4242])
+
+
+def test_setup_stop_never_signals_the_sessions_own_group(tmp_path):
+    ctx, fake = stop_context(tmp_path)
+    mark = f"cats:build:{STATE}"
+    board = ProcessBoard(fake, {OWN: Proc(OWN, mark)}, {"build": OWN})
+
+    assert ctx.demo.run(STOP, host=ctx.host) == 0
+
+    assert board.kills == []
+
+
+def test_setup_stop_says_what_is_left_after_kill(tmp_path):
+    ctx, fake = stop_context(tmp_path)
+    mark = f"cats:build:{STATE}"
+    board = ProcessBoard(fake, {4242: Proc(4242, mark)}, {"build": 4242})
+    fake.on("stat_of() {")  # a process in D state: no signal ends it
+
+    assert ctx.demo.run(STOP, host=ctx.host) == 1
+
+    assert printed(ctx) == [
+        f"the long command build on {BOARD} did not stop in 10 s: sending TERM",
+        f"the long command build on {BOARD} did not stop in 15 s: killing it",
+    ]
+    assert ctx.host.stderr.getvalue() == (
+        f"demo.py: the long command build on {BOARD} did not stop: its processes 4242 are left; "
+        "run ./demo.py setup --stop again\n"
+    )
+    assert board.takes == 0
+
+
+def test_setup_stop_on_a_silent_board_exits_4(tmp_path):
+    ctx, fake = stop_context(tmp_path)
+    fake.unreachable = True
+
+    assert ctx.demo.run(STOP, host=ctx.host) == 4
+
+    assert "run ./demo.py setup --stop again once it answers" in ctx.host.stderr.getvalue()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["setup", "--stop", "--check"], ["setup", "--stop", "--only", "x"], ["up", "--stop"]],
+)
+def test_stop_is_setups_alone(tmp_path, argv):
+    ctx, _ = stop_context(tmp_path)
+    assert ctx.demo.run(argv, host=ctx.host) == 2
+
+
+@pytest.mark.parametrize("group", [-1, 0, 1])
+def test_a_signal_command_refuses_group_zero_and_one(group):
+    long = _Long("build", f"cats:build:{STATE}", LOGS, FOLDER, "/home/sima")
+    with pytest.raises(ValueError, match="not signalling"):
+        _signal_command(_Wrapper(long, group, 100), "INT")
+
+
 # --- the real commands, on this machine's shell -----------------------------------------------
 
 
@@ -729,3 +929,113 @@ def test_processes_a_run_left_behind_do_not_count_as_running_on_a_real_shell(roo
         for pid in leftovers.read_text().split() if leftovers.exists() else ():
             if int(pid) > 1:
                 os.kill(int(pid), signal.SIGTERM)
+
+
+# --- setup --stop on this machine's shell: `kill` is a function that records its arguments and
+# passes on only a signal to a process group the test started
+
+
+def run_with_kill(
+    record: Path, groups: list[int], shell: str = "sh"
+) -> Callable[[Call], Completed]:
+    """`run_here` (in `shell`), with `kill` a shell function that appends its arguments to
+    `record` and sends only `kill -SIG -<group>` for one of `groups`, process groups the test
+    started."""
+    allowed = " ".join(f"-{group}" for group in groups)
+    stub = (
+        f"kill() {{ printf '%s\\n' \"$*\" >> {record}; for g in {allowed}; do "
+        '[ "$#" = 2 ] && [ "$2" = "$g" ] && command kill "$1" "$2"; done; return 0; }\n'
+    )
+
+    def run(call: Call) -> Completed:
+        assert call.remote is not None, call.argv
+        done = subprocess.run(
+            [shell, "-c", stub + call.argv[-1]], input=call.input, capture_output=True, timeout=60
+        )
+        return Completed(done.returncode, done.stdout.decode(), done.stderr.decode())
+
+    return run
+
+
+def start_detached(ctx: Context, name: str, script: str) -> int:
+    """Start the long command `name` and leave it running, as a Ctrl-C of setup does; its
+    wrapper's process id."""
+    sleep, ctx.host.sleep = ctx.host.sleep, interrupted
+    with pytest.raises(KeyboardInterrupt):
+        ctx.run_long(name, script, poll_s=0.05)
+    ctx.host.sleep = sleep
+    return int((Path(ctx.state_dir) / "logs" / f"{name}.pid").read_text())
+
+
+def end_started(groups: dict[int, str]) -> None:
+    """KILL the process groups the test started, each `{wrapper pid: its DEMO_LONG}`, while
+    their leader still carries that mark."""
+    for pid, value in groups.items():
+        try:
+            environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if pid > 1 and f"DEMO_LONG={value}".encode() in environ:
+            os.killpg(pid, signal.SIGKILL)
+
+
+def test_setup_stop_stops_its_own_group_alone_on_a_real_shell(root):
+    name = own_name()
+    other = f"{name}x"  # a demo whose name starts with this one's, in the same board folder
+    ctx, other_ctx = real_context(root, name), real_context(root, other, "other")
+    state = str(root / "board" / "state")
+    runs, go, record = root / "runs", root / "go", root / "kills"
+    script = f"echo run >> {runs}; [ -e {go} ] || sleep 60; echo '[1/1] done'"
+    started: dict[int, str] = {}
+    try:
+        ours = start_detached(ctx, "build", script)
+        started[ours] = mark(name, state)
+        theirs = start_detached(other_ctx, "msgs", "sleep 60")
+        started[theirs] = f"{other}:msgs:{sha256(state)[:12]}"
+        ctx.host.runner.fake.on("", respond=run_with_kill(record, [ours]))
+
+        stop_long_commands(ctx)
+
+        assert record.read_text() == f"-INT -{ours}\n"
+        assert printed(ctx)[-1] == f"stopped the long command build on {describe(ctx.board)}"
+        environ = Path(f"/proc/{theirs}/environ").read_bytes()
+        assert f"DEMO_LONG={started[theirs]}".encode() in environ  # the other demo's runs on
+
+        go.touch()
+        ctx.run_long("build", script, progress=r"^\[", poll_s=0.05)  # started again
+        assert runs.read_text() == "run\nrun\n"
+        assert printed(ctx)[-1] == "build: [1/1] done"
+    finally:
+        end_started(started)
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+@pytest.mark.parametrize(
+    "case", ["wrapper", "reused id", "longer name", "shorter name", "part of the mark"]
+)
+def test_a_signal_is_checked_again_on_the_board_on_a_real_shell(root, case, shell):
+    name = own_name()
+    ctx = real_context(root, name)
+    state = sha256(str(root / "board" / "state"))[:12]
+    record = root / "kills"
+    started: dict[int, str] = {}
+    try:
+        pid = start_detached(ctx, "build", "sleep 60")
+        started[pid] = f"{name}:build:{state}"
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        start = int(stat.rpartition(") ")[2].split()[19])
+        demos = {"longer name": f"{name}x", "shorter name": name[:-1]}  # the demo it stops
+        value = f"{demos.get(case, name)}:build:{state}"
+        if case == "part of the mark":
+            value = value[:-1]  # the whole entry must match, not its start
+        long = _Long("build", value, str(root / "board" / "state" / "logs"), "", "")
+        wrapper = _Wrapper(long, pid, start + 1 if case == "reused id" else start)
+        board = run_with_kill(record, [], shell)  # records, sends nothing
+
+        board(Call(["ssh", "--", "board", _signal_command(wrapper, "INT")], None))
+
+        assert (record.read_text() if record.exists() else "") == (
+            f"-INT -{pid}\n" if case == "wrapper" else ""
+        )
+    finally:
+        end_started(started)

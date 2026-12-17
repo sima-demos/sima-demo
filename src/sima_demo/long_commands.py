@@ -35,12 +35,17 @@ import shlex
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from sima_demo.boards import describe
+from sima_demo.errors import Failed
 from sima_demo.names import PART_NAME
 from sima_demo.parts import (
     LONG_MARK,
+    SIGNAL,
+    Stop,
     detached_command,
     environ_search_command,
     parse_environ_search,
+    stop_processes,
 )
 from sima_demo.readiness import SECTION
 from sima_demo.remote import BoardUnreachable
@@ -59,7 +64,7 @@ from sima_demo.steps.stamp import board_path
 if TYPE_CHECKING:
     from sima_demo.context import Context
 
-__all__ = ["run_long"]
+__all__ = ["run_long", "stop_long_commands"]
 
 EXIT = ".exit"  # beside the log: the command's exit status, once it ended
 TAKEN = ".taken"  # the exit file, once a setup has taken the result
@@ -74,6 +79,7 @@ COLLECT_BYTES = 64 * 1024  # how much of its log's end setup reads from a run th
 LOCK_WAIT_S = 30  # how long a start waits for another setup's check and start
 START_TRIES, START_PAUSE_S = 100, 0.1  # how a start waits for the wrapper's process id
 LAST_LINES = 20  # of the log, when the wrapper did not start
+STOP = Stop((("INT", 10), ("TERM", 5)))  # how `setup --stop` stops a wrapper's process group
 
 
 @dataclass(frozen=True)
@@ -284,22 +290,27 @@ def _start(ctx: Context, long: _Long, script: str, sha256: str) -> int | None:
     return int(size)
 
 
-def _ended(ctx: Context, long: _Long, status: int | None, last: str | None) -> None:
-    """This script's run ended with `status`: setup.log says so and the result is taken (the
-    exit file renamed, so the next `run_long` starts afresh, while a setup that follows the same
-    run still reads it); a status other than 0 raises StepFailed with `last`, the log's last
-    line. None: it ended without a status (killed), StepFailed too."""
+def _take(ctx: Context, long: _Long) -> None:
+    """Take the result of `long`'s run: its exit file renamed, so the next `run_long` starts
+    afresh, while a setup that follows the same run still reads it. Another setup that followed
+    the same run may have taken it already; the logs folder must resolve to exactly itself, as
+    for every write there."""
     q = shlex.quote
+    take = f"mv -f -T -- {q(long.path(EXIT))} {q(long.path(TAKEN))}"
+    ctx.remote.run(f"{real_folder(long.logs)} && {{ {take} 2>/dev/null || true; }}")
+
+
+def _ended(ctx: Context, long: _Long, status: int | None, last: str | None) -> None:
+    """This script's run ended with `status`: setup.log says so and the result is taken
+    (`_take`); a status other than 0 raises StepFailed with `last`, the log's last line. None:
+    it ended without a status (killed), StepFailed too."""
     if status is None:
         raise StepFailed(
             f"{long.name} ended on the board without an exit status (killed, or the board "
             "restarted): run ./demo.py setup again to start it again"
         )
     ctx.log_setup(f"{long.name}: exit status {status}")
-    # another setup that followed the same run may have taken it already; the logs folder must
-    # resolve to exactly itself, as for every write there
-    take = f"mv -f -T -- {q(long.path(EXIT))} {q(long.path(TAKEN))}"
-    ctx.remote.run(f"{real_folder(long.logs)} && {{ {take} 2>/dev/null || true; }}")
+    _take(ctx, long)
     if status == 0:
         return
     if last is None:
@@ -399,6 +410,18 @@ def _follow_lines(
         host.sleep(poll_s)
 
 
+def _logs(ctx: Context) -> tuple[str, str, str]:
+    """The folder of `ctx`'s long commands on the board (checked), the board root it lies in and
+    the hash of their state folder in their marks."""
+    logs, root = board_path(ctx, f"{ctx.state_dir}/logs")
+    return logs, root, hashlib.sha256(posixpath.dirname(logs).encode()).hexdigest()[:MARK_HASH]
+
+
+def _long(ctx: Context, name: str, logs: str, root: str, state: str) -> _Long:
+    """`ctx`'s long command `name`, its files in `logs` (from `_logs`, as `root` and `state`)."""
+    return _Long(name, f"{ctx.demo.name}:{name}:{state}", logs, root, ctx.remote.home())
+
+
 def run_long(
     ctx: Context,
     name: str,
@@ -430,9 +453,7 @@ def run_long(
             raise ValueError(f"the long command {name}'s {what} is a number above 0: {value!r}")
 
     sha256 = hashlib.sha256(script.encode()).hexdigest()
-    logs, root = board_path(ctx, f"{ctx.state_dir}/logs")
-    state = hashlib.sha256(posixpath.dirname(logs).encode()).hexdigest()[:MARK_HASH]
-    long = _Long(name, f"{ctx.demo.name}:{name}:{state}", logs, root, ctx.remote.home())
+    long = _long(ctx, name, *_logs(ctx))
     following = (pattern, poll_s, unreachable_s)
     while True:
         look = _look(ctx, long, None)
@@ -467,3 +488,202 @@ def run_long(
         ctx.log_setup(f"{name}: started on the board, its log is {long.log}")
         _ended(ctx, long, *_follow(ctx, long, offset, *following))
         return
+
+
+# --- setup --stop ---------------------------------------------------------------------------------
+
+# Shell text: `stat_of PID` sets `group` and `start` to the process's group and start time (clock
+# ticks after boot) from /proc/<pid>/stat, read after its name, which may hold spaces; fails when
+# the process is gone.
+STAT_OF = (
+    'stat_of() { s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; s="${s##*) }"; '
+    "set -- $s; group=$3; start=${20}; }"
+)
+_PID_FILE = re.compile(r"([a-z0-9_-]+)\.pid (\d+)")
+
+
+@dataclass(frozen=True)
+class _Process:
+    """A process with a long command's mark: its process group, its start time (clock ticks
+    after boot) and the mark's value."""
+
+    group: int
+    start: int
+    mark: str
+
+
+@dataclass(frozen=True)
+class _Table:
+    """What `_table` read on the board: the process group of the shell that read it (the ssh
+    session's), the processes that carry one of the demo's marks of the state folder, by pid,
+    and the pid in each long command's pid file, by name."""
+
+    own_group: int
+    marked: dict[int, _Process]
+    pid_files: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _Wrapper:
+    """A long command's running wrapper: its process id, which is its process group's (setsid
+    made it lead one), and its start time, which tells it from a later process of that id."""
+
+    long: _Long
+    group: int
+    start: int
+
+
+def _table(ctx: Context, logs: str, state: str) -> _Table:
+    """One ssh call: the processes whose environment has the mark of one of `ctx`'s demo's long
+    commands of the state folder hashed `state` (the whole entry, so another demo's whose name
+    starts the same never matches), their process groups and start times, and the pid files in
+    `logs`."""
+    q = shlex.quote
+    entry = f"{LONG_MARK}={_bre_literal(ctx.demo.name)}:[a-z0-9_-][a-z0-9_-]*:{state}"
+    section = f"printf '\\n%s\\n' {q(SECTION)}"
+    marked = "$(printf '%s\\n' \"$found\" | sed -n 's|^/proc/\\([0-9]*\\)/environ:.*|\\1|p')"
+    command = [
+        f"found=$({environ_search_command(entry)})",
+        "printf '%s\\n' \"$$\"",
+        section,
+        "printf '%s\\n' \"$found\"",
+        section,
+        f"for pid in $$ {marked}; do stat=$(cat /proc/$pid/stat 2>/dev/null) && "
+        'printf \'%s %s\\n\' "$pid" "${stat##*) }"; done',
+        section,
+        f'for f in {q(logs)}/*.pid; do case "${{f##*/}}" in *[!a-z0-9_.-]*) continue;; esac; '
+        '[ -f "$f" ] && printf \'%s %s\\n\' "${f##*/}" "$(head -c 32 -- "$f" | tr -d \'\\n\')"; '
+        "done",
+    ]
+    out = ctx.remote.run("; ".join(command)).stdout
+    sections = [section.strip() for section in out.split(f"\n{SECTION}\n")]
+    garbled = Failed(
+        f"the search for {ctx.demo.name}'s long commands on {describe(ctx.board)} answered with "
+        f"something else: {out.strip()[:200]!r}"
+    )
+    if len(sections) != 4 or not sections[0].isdigit():
+        raise garbled
+    own, found, stats, pid_files = sections
+    groups: dict[int, tuple[int, int]] = {}
+    for line in stats.splitlines():
+        pid, _, rest = line.partition(" ")
+        fields = rest.split()
+        if not (
+            pid.isdigit() and len(fields) >= 20 and fields[2].isdigit() and fields[19].isdigit()
+        ):
+            raise garbled
+        groups[int(pid)] = (int(fields[2]), int(fields[19]))
+    if int(own) not in groups:
+        raise garbled
+    try:
+        entries = parse_environ_search(found, (LONG_MARK,), "the search for long commands")
+    except StateError as error:
+        raise Failed(str(error)) from None
+    files = {}
+    for line in pid_files.splitlines():
+        if (match := _PID_FILE.fullmatch(line)) and PART_NAME.fullmatch(match[1]):
+            files[match[1]] = int(match[2])
+    return _Table(
+        own_group=groups[int(own)][0],
+        marked={pid: _Process(*groups[pid], mark) for pid, _, mark in entries if pid in groups},
+        pid_files=files,
+    )
+
+
+def _wrappers(ctx: Context, table: _Table, logs: str, root: str, state: str) -> list[_Wrapper]:
+    """The running wrappers of `ctx`'s long commands in `table`: each pid file's process, when it
+    carries exactly that long command's mark and leads its own process group, as its start
+    made it (a pid file's process that does not is another process that got the id)."""
+    wrappers = []
+    for name, pid in sorted(table.pid_files.items()):
+        long = _long(ctx, name, logs, root, state)
+        process = table.marked.get(pid)
+        if pid <= 1 or pid == table.own_group or process is None:
+            continue
+        if process.mark == long.mark and process.group == pid:
+            wrappers.append(_Wrapper(long, pid, process.start))
+    return wrappers
+
+
+def _members(table: _Table, wrapper: _Wrapper) -> list[int]:
+    """The processes of `wrapper`'s process group in `table` that carry its mark: none once the
+    group is gone, and none when the group's id names a process other than the wrapper (it
+    started at another time)."""
+    leader = table.marked.get(wrapper.group)
+    if leader is not None and leader.start != wrapper.start:
+        return []
+    mark, group = wrapper.long.mark, wrapper.group
+    return sorted(
+        pid
+        for pid, process in table.marked.items()
+        if (process.mark, process.group) == (mark, group)
+    )
+
+
+def _signal_command(wrapper: _Wrapper, signal: str) -> str:
+    """The board command that sends `signal` to `wrapper`'s process group, checked again right
+    before: not the group of the shell that sends it (the ssh session's), its leader's id not
+    taken by a process that started at another time, and a process of the group still carrying
+    the wrapper's mark. `kill -SIG -<group>`, not `kill -SIG -- -<group>`: dash's kill refuses
+    `--`."""
+    group = wrapper.group
+    if group <= 1 or not SIGNAL.fullmatch(signal):
+        raise ValueError(f"not signalling the process group {group!r} with {signal!r}")
+    entry = shlex.quote(f"{LONG_MARK}={_bre_literal(wrapper.long.mark)}")
+    return "\n".join(
+        [
+            STAT_OF,
+            "stat_of $$ || exit 1",
+            # not the ssh session's group; its leader, while it runs, the wrapper by its start
+            f'if [ "$group" != {group} ] && '
+            f'{{ ! stat_of {group} || [ "$start" = {wrapper.start} ]; }}; then',
+            f"for f in $(grep -lzx -e {entry} /proc/[0-9]*/environ 2>/dev/null); do",
+            "p=${f#/proc/}; p=${p%/environ}",
+            f'if stat_of "$p" && [ "$group" = {group} ]; then kill -{signal} -{group}; break; fi',
+            "done",
+            "fi",
+        ]
+    )
+
+
+def stop_long_commands(ctx: Context) -> None:
+    """`setup --stop` on `ctx`'s board: stop each running long command of the demo there (of the
+    state folder of `ctx`), its wrapper's process group as `STOP` says, and take its result, so
+    the next setup starts it again. Says what it stopped, or that none runs. Raises Failed when
+    processes of one are left after KILL, BoardUnreachable when the board does not answer."""
+    logs, root, state = _logs(ctx)
+    board = describe(ctx.board)
+    wrappers = _wrappers(ctx, _table(ctx, logs, state), logs, root, state)
+    if not wrappers:
+        ctx.say(f"no long command of {ctx.demo.name} runs on {board}")
+        return
+    for wrapper in wrappers:
+        name = wrapper.long.name
+        if left := _stop(ctx, wrapper, logs, state, board):
+            raise Failed(
+                f"the long command {name} on {board} did not stop: its processes "
+                f"{', '.join(map(str, left))} are left; run ./demo.py setup --stop again"
+            )
+        _take(ctx, wrapper.long)
+        ctx.log_setup(f"{name}: stopped by ./demo.py setup --stop")
+        ctx.say(f"stopped the long command {name} on {board}")
+
+
+def _stop(ctx: Context, wrapper: _Wrapper, logs: str, state: str, board: str) -> list[int]:
+    """Stop `wrapper`'s process group as `STOP` says (`stop_processes`); the processes of it
+    that are left."""
+
+    def left() -> list[int]:
+        return _members(_table(ctx, logs, state), wrapper)
+
+    def send(signal: str, _: list[int]) -> None:
+        ctx.remote.run(_signal_command(wrapper, signal), check=False)
+
+    def escalating(signal: str, waited: float) -> None:
+        then = "killing it" if signal == "KILL" else f"sending {signal}"
+        name = wrapper.long.name
+        ctx.say(f"the long command {name} on {board} did not stop in {waited:g} s: {then}")
+
+    return stop_processes(
+        STOP, left, send, clock=ctx.host.clock, sleep=ctx.host.sleep, escalating=escalating
+    )
