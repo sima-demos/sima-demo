@@ -143,6 +143,7 @@ from sima_demo.steps import (
     StepBuilder,
     StepFailed,
 )
+from sima_demo.steps.files import check_board_files
 from sima_demo.steps.trees import check_board_trees, check_build_dependencies
 
 DEFAULT_PYTHON = "~/pyneat/bin/python"
@@ -345,6 +346,7 @@ class Demo:
         for step in steps:
             self._add(step)
         check_board_trees(self.steps, self.roles[0])
+        check_board_files(self.steps, self.roles[0])
         check_build_dependencies(self.steps, self.roles[0])
         self._check_long_commands()
         self.setting_specs = {
