@@ -168,7 +168,7 @@ step that needed it.
 | Command | What it does |
 |---|---|
 | `./demo.py setup [--check] [--only STEP[,STEP]]` | Runs every step's check and fixes what is missing, except optional steps (below), and stops at the first step whose fix failed (or did not make it ready) or whose report-only problem belongs to a gate: it prints `setup stopped at STEP: the steps after it did not run`, lists each later step as `NOT RUN STEP` (on screen and in setup.log) and exits 1, so no step runs on one that is not ready. The library's `baseline` and `pairing` are gates; every other report step (`insight`, `source`, a demo's own) is reported and setup goes on, so a machine can be prepared without a camera streaming. A step whose check found the board not answering is not fixed and does not stop setup: the steps after it that need the board say `not checked`; `--only` runs exactly the steps named, optional ones included, and an unknown name is a usage error. `--check` changes nothing and takes no lock (so it also runs beside another command): it checks every step and lists what is missing, with the README section that explains it, and exits 0 when all is ready. Both exit 4 when a board does not answer (the pairing step found it, or another step), and `up` too when its setup stops there; `up`'s setup stops at a failed step the same way, before any part starts; its `in_up="check"` steps are only checked and reported together as one error (`X is not ready ...: run ./demo.py setup`), also before any part starts. |
-| `./demo.py setup --stop` | Stops the demo's long board commands (`ctx.run_long`, a build that runs on without setup) on each board of the setup (or `--board`): it finds them by their mark `DEMO_LONG=<demo>:` and stops each one's process group with INT, then TERM after 10 s, then KILL after 5 s, saying `stopped the long command <name> on <board>` or `no long command of <demo> runs on <board>`; exit 0. Their files are left as a stopped run's: the next `setup` starts them again. It runs no step, takes no `--check` or `--only`, and takes the checkout's lock as `setup` does; a board that does not answer is named and the others are still stopped (exit 4), processes left after KILL fail it (exit 1). |
+| `./demo.py setup --stop` | Stops the demo's long board commands (`ctx.run_long`, a build that runs on without setup) on each board of the setup (or `--board`): it finds them by their mark `DEMO_LONG=<demo>:` and stops each one's process group with INT, then TERM after 10 s, then KILL after 5 s, saying `stopped the long command <name> on <board>` or `no long command of <demo> runs on <board>`; exit 0. Their files are left as a stopped run's: the next `setup` starts them again; a run that ended by itself just before keeps its result. It runs no step, takes no `--check` or `--only`, and takes the checkout's lock as `setup` does: a `setup` that is following the command in this checkout must be left with Ctrl-C first (the command runs on). Each long command and board is stopped on its own: one whose processes survive KILL (stuck in the kernel, say) is named with them, a board that does not answer is named, and the others are still stopped; `setup --stop` then exits 1 (4 when a board did not answer). |
 | `./demo.py up` | Runs setup, starts the demo's parts in order (the app, for `Demo(name, app)`), each once the one before is ready, and prints the page's address. Up again while the demo runs changes nothing; a part that is gone, or whose settings, copied checkout or configuration changed since, is stopped and started again, and so is every part after it. When a part does not come up, `up` stops the parts it started, the last first, and exits 5 (4 when a board stopped answering). |
 | `./demo.py down` | Stops what `up` started, the last part first. Nothing up is no error. When a board does not answer, `down` stops the other parts, keeps that board's parts in its record, says the demo may still run there and exits 4. |
 | `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`, and its restarts) and per node it watches, and the page's address; exit 0 when all are `OK`. |
@@ -652,11 +652,13 @@ step that creates the demo's board folder (board.checkout()) runs before <name>,
 setup". A log, lock, pid, script or exit file that is a symlink is refused, never written
 through.
 
-`./demo.py setup --stop` stops a running long command (see [The verbs](#the-verbs)): the process
-of its pid file, when it carries exactly its mark and leads its own process group, and that group,
-each signal checked again on the board right before it is sent. Processes a run left behind in
-groups of their own are left alone, and so are another demo's long commands, also one whose name
-starts the same, and those of another state folder of this demo (another checkout seen over nfs).
+`./demo.py setup --stop` stops a running long command (see [The verbs](#the-verbs)); a `setup`
+following it in the same checkout is left with Ctrl-C first, as `setup --stop` takes the same
+lock. It stops the process of its pid file, when it carries exactly its mark and leads its own
+process group, and that group, each signal checked again on the board right before it is sent.
+Processes a run left behind in groups of their own are left alone, and so are another demo's
+long commands, also one whose name starts the same, and those of another state folder of this
+demo (another checkout seen over nfs).
 
 Ready-made steps, in `sima_demo.steps`:
 

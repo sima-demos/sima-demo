@@ -569,7 +569,7 @@ STOP = ["setup", "--stop", "--board", f"sima@{BOARD_ADDRESS}"]
 @dataclass
 class Proc:
     """A process of the fake board: its process group, the value of its DEMO_LONG (None: no
-    mark), its start time and the signals it survives (never KILL)."""
+    mark), its start time and the signals it survives (KILL too: stuck in the kernel)."""
 
     group: int
     mark: str | None = None
@@ -583,20 +583,23 @@ class ProcessBoard:
     --stop` (in copy mode). The table it answers lists every process with a mark, whatever the
     demo and state folder (stricter than the board's search), so the library's own checks
     decide. A signal command's `kill` is recorded in `kills` (nothing is sent) and ends the
-    processes of that group that do not survive it; `takes` counts the takes of a result."""
+    processes of that group that do not survive it; `takes` names the long commands whose
+    result was taken. With `ends_by_itself`, every process ends right after the first look, as
+    a run that finishes just then."""
 
     fake: FakeBoard
     processes: dict[int, Proc]
     pid_files: dict[str, int]
     kills: list[str] = field(default_factory=list)
     signal_commands: list[str] = field(default_factory=list)
-    takes: int = 0
+    takes: list[str] = field(default_factory=list)
+    ends_by_itself: bool = False
 
     def __post_init__(self) -> None:
         self.fake.on("test -f", returncode=1)  # the board does not see the checkout: copy mode
         self.fake.on(f"{LOGS}/*.pid", respond=self.table)
         self.fake.on("stat_of() {", respond=self.signal)
-        self.fake.on(TAKE, respond=self.take)
+        self.fake.on("mv -f -T --", respond=self.take)
 
     @staticmethod
     def stat(proc: Proc) -> str:
@@ -613,6 +616,8 @@ class ProcessBoard:
         stats = "".join(f"{pid} {self.stat(proc)}\n" for pid, proc in everyone.items())
         files = "".join(f"{name}.pid {pid}\n" for name, pid in self.pid_files.items())
         sections = [f"{OWN}\n", found, stats, files]
+        if self.ends_by_itself:
+            self.processes.clear()
         return Completed(0, f"\n{SECTION}\n".join(sections), "")
 
     def signal(self, call: Call) -> Completed:
@@ -620,12 +625,12 @@ class ProcessBoard:
         [(name, group)] = re.findall(r"kill -([A-Z]+) -(\d+)", call.remote)
         self.kills.append(f"-{name} -{group}")
         for pid, proc in list(self.processes.items()):
-            if proc.group == int(group) and (name == "KILL" or name not in proc.survives):
+            if proc.group == int(group) and name not in proc.survives:
                 del self.processes[pid]
         return Completed(0, "", "")
 
     def take(self, call: Call) -> Completed:
-        self.takes += 1
+        self.takes += re.findall(rf"mv -f -T -- {LOGS}/([a-z0-9_-]+)\.exit ", call.remote)
         return Completed(0, "", "")
 
 
@@ -660,7 +665,7 @@ def test_setup_stop_signals_group(tmp_path):
         assert '[ "$group" != 4242 ]' in command and '[ "$start" = 100 ]' in command
         assert f"grep -lzx -e DEMO_LONG={mark} " in command
     assert ctx.host.clock.slept == 10 + 1  # INT's wait, then one poll after TERM
-    assert board.takes == 1  # whatever the wrapper wrote, the next setup starts it again
+    assert board.takes == ["build"]  # whatever the wrapper wrote, the next setup starts it again
     assert "build: stopped by ./demo.py setup --stop" in setup_log(ctx)
 
 
@@ -675,7 +680,7 @@ def test_setup_stop_nothing_running(tmp_path):
     assert ctx.demo.run(STOP, host=ctx.host) == 0
 
     assert printed(ctx) == [f"no long command of cats runs on {BOARD}"]
-    assert (board.kills, board.takes) == ([], 0)
+    assert (board.kills, board.takes) == ([], [])
 
 
 @pytest.mark.parametrize(
@@ -712,23 +717,72 @@ def test_setup_stop_never_signals_the_sessions_own_group(tmp_path):
     assert board.kills == []
 
 
-def test_setup_stop_says_what_is_left_after_kill(tmp_path):
+def test_setup_stop_names_what_survives_kill_and_stops_the_next(tmp_path):
     ctx, fake = stop_context(tmp_path)
-    mark = f"cats:build:{STATE}"
-    board = ProcessBoard(fake, {4242: Proc(4242, mark)}, {"build": 4242})
-    fake.on("stat_of() {")  # a process in D state: no signal ends it
+    stuck = ("INT", "TERM", "KILL")  # in the kernel: no signal ends it
+    board = ProcessBoard(
+        fake,
+        {
+            4242: Proc(4242, f"cats:build:{STATE}", survives=stuck),
+            4300: Proc(4300, f"cats:msgs:{STATE}"),
+        },
+        {"build": 4242, "msgs": 4300},
+    )
 
     assert ctx.demo.run(STOP, host=ctx.host) == 1
 
+    assert board.kills == ["-INT -4242", "-TERM -4242", "-KILL -4242", "-INT -4300"]
     assert printed(ctx) == [
         f"the long command build on {BOARD} did not stop in 10 s: sending TERM",
         f"the long command build on {BOARD} did not stop in 15 s: killing it",
+        f"the long command build on {BOARD} did not stop: its process 4242 survived KILL, "
+        "maybe stuck in the kernel: check it on the board",
+        f"stopped the long command msgs on {BOARD}",
     ]
     assert ctx.host.stderr.getvalue() == (
-        f"demo.py: the long command build on {BOARD} did not stop: its processes 4242 are left; "
-        "run ./demo.py setup --stop again\n"
+        "demo.py: not every long command stopped (see above): check them on the board, then run "
+        "./demo.py setup --stop again\n"
     )
-    assert board.takes == 0
+    assert board.takes == ["msgs"]
+
+
+def test_setup_stop_goes_on_to_the_next_board_after_a_garbled_answer(tmp_path):
+    two = Demo("cats", parts=[Part("web", "a", Command("serve"))], steps=[], roles=("a", "b"))
+    fake = FakeBoard()
+    ctx = make_context(two, tmp_path / "checkout", fake=fake)
+    board = ProcessBoard(fake, {4242: Proc(4242, f"cats:build:{STATE}")}, {"build": 4242})
+    first = "192.0.2.11"
+
+    def table(call: Call) -> Completed:
+        if any(first in argument for argument in call.argv):
+            return Completed(0, "Segmentation fault\n", "")
+        return board.table(call)
+
+    fake.on(f"{LOGS}/*.pid", respond=table)
+    boards = ["--board", f"a=sima@{first}", "--board", f"b=sima@{BOARD_ADDRESS}"]
+
+    assert ctx.demo.run(["setup", "--stop", *boards], host=ctx.host) == 1
+
+    assert printed(ctx) == [
+        f"the search for cats's long commands on sima@{first}:22 answered with something else: "
+        "'Segmentation fault'; run ./demo.py setup --stop again",
+        f"stopped the long command build on {BOARD}",
+    ]
+    assert board.kills == ["-INT -4242"]
+    assert "not every long command stopped (see above)" in ctx.host.stderr.getvalue()
+
+
+def test_setup_stop_leaves_the_result_of_a_run_that_just_ended(tmp_path):
+    ctx, fake = stop_context(tmp_path)
+    board = ProcessBoard(
+        fake, {4242: Proc(4242, f"cats:build:{STATE}")}, {"build": 4242}, ends_by_itself=True
+    )
+
+    assert ctx.demo.run(STOP, host=ctx.host) == 0
+
+    assert printed(ctx) == [f"no long command of cats runs on {BOARD}"]
+    assert (board.kills, board.takes) == ([], [])  # its exit file stays for setup to collect
+    assert "build: had ended by itself when ./demo.py setup --stop came" in setup_log(ctx)
 
 
 def test_setup_stop_on_a_silent_board_exits_4(tmp_path):

@@ -28,7 +28,8 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
            that says more, and exits 0 when all is ready. Optional steps run only with --only
            (--check lists them as SKIPPED). --stop stops the demo's long commands running on
            its boards (a build setup started there, which runs on without setup): INT, then
-           TERM after 10 s, then KILL after 5 s; the next setup starts them again.
+           TERM after 10 s, then KILL after 5 s; the next setup starts them again. A setup
+           following one in this checkout is left with Ctrl-C first (the command runs on).
   up       Runs setup when something is missing, starts the demo's parts in order on the host
            and the boards, each once the one before is ready, and prints the page's address. Up
            again changes nothing while the demo runs as it was started (settings given with --set

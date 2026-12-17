@@ -685,25 +685,38 @@ class _Session:
 
     def _stop_long_commands(self, ctx: Context) -> None:
         """`setup --stop`: the demo's long commands on each board of its roles, once a board
-        (`stop_long_commands`). A board that does not answer does not keep the others from
-        being stopped; it is named at the end (exit 4)."""
+        (`stop_long_commands`). What did not stop, and a board that does not answer or fails,
+        do not keep the others from being stopped; they fail it at the end (exit 4 when a
+        board did not answer, else 1)."""
         done: list[Board] = []
         silent: list[Board] = []
+        failed = False
         for role in ctx.boards:
             role_ctx = ctx.for_role(role)
             if any(same_board(role_ctx.board, board) for board in done):
                 continue
             done.append(role_ctx.board)
             try:
-                stop_long_commands(role_ctx)
+                failed |= not stop_long_commands(role_ctx)
             except BoardUnreachable:
                 silent.append(role_ctx.board)
+            except FAILED_ERRORS as error:
+                self.host.say(f"setup --stop on {describe(role_ctx.board)} failed: {error}")
+                failed = True
+        problems = []
+        if failed:
+            problems.append(
+                "not every long command stopped (see above): check them on the board, then run "
+                "./demo.py setup --stop again"
+            )
         if silent:
             named = ", ".join(describe(board) for board in silent)
-            raise Unreachable(
+            problems.append(
                 f"the board does not answer at {named}: the demo's long commands may still run "
                 "there; run ./demo.py setup --stop again once it answers"
             )
+        if problems:
+            raise (Unreachable if silent else Failed)("; ".join(problems))
 
     def _check_only_names(self) -> None:
         """`setup --only` names steps the demo has."""

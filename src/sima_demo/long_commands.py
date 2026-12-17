@@ -48,7 +48,7 @@ from sima_demo.parts import (
     stop_processes,
 )
 from sima_demo.readiness import SECTION
-from sima_demo.remote import BoardUnreachable
+from sima_demo.remote import BoardUnreachable, CommandFailed
 from sima_demo.safety import (
     PARTIAL,
     board_folder_command,
@@ -552,14 +552,14 @@ def _table(ctx: Context, logs: str, state: str) -> _Table:
         'printf \'%s %s\\n\' "$pid" "${stat##*) }"; done',
         section,
         f'for f in {q(logs)}/*.pid; do case "${{f##*/}}" in *[!a-z0-9_.-]*) continue;; esac; '
-        '[ -f "$f" ] && printf \'%s %s\\n\' "${f##*/}" "$(head -c 32 -- "$f" | tr -d \'\\n\')"; '
-        "done",
+        'if [ -f "$f" ]; then printf \'%s %s\\n\' "${f##*/}" '
+        '"$(head -c 32 -- "$f" | tr -d \'\\n\')"; fi; done',  # a status of 0
     ]
     out = ctx.remote.run("; ".join(command)).stdout
     sections = [section.strip() for section in out.split(f"\n{SECTION}\n")]
     garbled = Failed(
         f"the search for {ctx.demo.name}'s long commands on {describe(ctx.board)} answered with "
-        f"something else: {out.strip()[:200]!r}"
+        f"something else: {out.strip()[:200]!r}; run ./demo.py setup --stop again"
     )
     if len(sections) != 4 or not sections[0].isdigit():
         raise garbled
@@ -646,37 +646,61 @@ def _signal_command(wrapper: _Wrapper, signal: str) -> str:
     )
 
 
-def stop_long_commands(ctx: Context) -> None:
+def stop_long_commands(ctx: Context) -> bool:
     """`setup --stop` on `ctx`'s board: stop each running long command of the demo there (of the
     state folder of `ctx`), its wrapper's process group as `STOP` says, and take its result, so
-    the next setup starts it again. Says what it stopped, or that none runs. Raises Failed when
-    processes of one are left after KILL, BoardUnreachable when the board does not answer."""
+    the next setup starts it again. Each is stopped on its own: one that does not stop is said
+    and the others are still stopped. A run that ended by itself before its first signal keeps
+    its result. Says what it stopped, or that none runs; False when one did not stop or the
+    board's answer could not be read. Raises BoardUnreachable when the board does not answer."""
     logs, root, state = _logs(ctx)
     board = describe(ctx.board)
-    wrappers = _wrappers(ctx, _table(ctx, logs, state), logs, root, state)
-    if not wrappers:
-        ctx.say(f"no long command of {ctx.demo.name} runs on {board}")
-        return
+    try:
+        wrappers = _wrappers(ctx, _table(ctx, logs, state), logs, root, state)
+    except (Failed, CommandFailed) as error:
+        ctx.say(str(error))
+        return False
+    stopped, failed = False, False
     for wrapper in wrappers:
         name = wrapper.long.name
-        if left := _stop(ctx, wrapper, logs, state, board):
-            raise Failed(
-                f"the long command {name} on {board} did not stop: its processes "
-                f"{', '.join(map(str, left))} are left; run ./demo.py setup --stop again"
+        try:
+            signalled, left = _stop(ctx, wrapper, logs, state, board)
+        except (Failed, CommandFailed) as error:
+            ctx.say(f"the long command {name} on {board} was not stopped: {error}")
+            failed = True
+            continue
+        if left:
+            what, it = ("process", "it") if len(left) == 1 else ("processes", "them")
+            ctx.say(
+                f"the long command {name} on {board} did not stop: its {what} "
+                f"{', '.join(map(str, left))} survived KILL, maybe stuck in the kernel: check "
+                f"{it} on the board"
             )
-        _take(ctx, wrapper.long)
-        ctx.log_setup(f"{name}: stopped by ./demo.py setup --stop")
-        ctx.say(f"stopped the long command {name} on {board}")
+            failed = True
+        elif signalled:
+            _take(ctx, wrapper.long)
+            ctx.log_setup(f"{name}: stopped by ./demo.py setup --stop")
+            ctx.say(f"stopped the long command {name} on {board}")
+            stopped = True
+        else:  # it ended by itself a moment ago: its result stands for the next setup
+            ctx.log_setup(f"{name}: had ended by itself when ./demo.py setup --stop came")
+    if not (stopped or failed):
+        ctx.say(f"no long command of {ctx.demo.name} runs on {board}")
+    return not failed
 
 
-def _stop(ctx: Context, wrapper: _Wrapper, logs: str, state: str, board: str) -> list[int]:
-    """Stop `wrapper`'s process group as `STOP` says (`stop_processes`); the processes of it
-    that are left."""
+def _stop(
+    ctx: Context, wrapper: _Wrapper, logs: str, state: str, board: str
+) -> tuple[bool, list[int]]:
+    """Stop `wrapper`'s process group as `STOP` says (`stop_processes`): whether a signal was
+    sent (none when the group was gone already) and the processes of it that are left."""
+    sent: list[str] = []
 
     def left() -> list[int]:
         return _members(_table(ctx, logs, state), wrapper)
 
     def send(signal: str, _: list[int]) -> None:
+        sent.append(signal)
         ctx.remote.run(_signal_command(wrapper, signal), check=False)
 
     def escalating(signal: str, waited: float) -> None:
@@ -684,6 +708,7 @@ def _stop(ctx: Context, wrapper: _Wrapper, logs: str, state: str, board: str) ->
         name = wrapper.long.name
         ctx.say(f"the long command {name} on {board} did not stop in {waited:g} s: {then}")
 
-    return stop_processes(
+    left_over = stop_processes(
         STOP, left, send, clock=ctx.host.clock, sleep=ctx.host.sleep, escalating=escalating
     )
+    return bool(sent), left_over
