@@ -595,10 +595,10 @@ class _Session:
         `down`, `status` and `logs` (they act on the record) work with a broken file."""
         return load_local(self.host.checkout)
 
-    def _settings_over(self, record: UpRecord | None) -> dict[str, str]:
+    def _settings_over(self, record: UpRecord | None, *, together: bool = True) -> dict[str, str]:
         """The settings `setup` and `up` run with: the demo's defaults, `demo.local.toml`, the
-        recorded ones (they stay until `down`), then `SIMA_DEMO_<KEY>` and `--set`; then the
-        demo's `check_settings` has its say on them together."""
+        recorded ones (they stay until `down`), then `SIMA_DEMO_<KEY>` and `--set`; then, unless
+        not `together`, the demo's `check_settings` has its say on them together."""
         settings = resolve_settings(
             self.demo.setting_specs,
             self.demo.removed,
@@ -607,7 +607,8 @@ class _Session:
             environ=self.host.environ,
             given=self.args.settings,
         )
-        self._check_together(settings)
+        if together:
+            self._check_together(settings)
         return settings
 
     def _check_together(self, settings: Mapping[str, str]) -> None:
@@ -713,11 +714,12 @@ class _Session:
             return 0
         refuse_a_given_demo_folder(self.host)
         with checkout_lock(self.state):
+            if self.args.stop:  # no check_settings, no board folders' check: neither blocks it
+                settings = self._settings_over(load_up(self.up_file), together=False)
+                self._stop_long_commands(self._context(resolved, settings))
+                return 0
             ctx = self._context(resolved, self._settings_over(load_up(self.up_file)))
             self._check_board_folders(ctx)
-            if self.args.stop:
-                self._stop_long_commands(ctx)
-                return 0
             if self._run_setup(ctx, fix=True):
                 raise self._incomplete("fix what is listed above, then run it again")
         self.host.say("setup done: ./demo.py up starts the demo")
@@ -725,9 +727,11 @@ class _Session:
 
     def _stop_long_commands(self, ctx: Context) -> None:
         """`setup --stop`: the demo's long commands on each board of its roles, once a board
-        (`stop_long_commands`). What did not stop, and a board that does not answer or fails,
-        do not keep the others from being stopped; they fail it at the end (exit 4 when a
-        board did not answer, else 1)."""
+        (`stop_long_commands`). What did not stop, and a board that does not answer or fails
+        (a mistake in the demo's `board_folders` for that board too), do not keep the others
+        from being stopped; they fail it at the end (exit 4 when a board did not answer, else
+        1). The demo's `check_settings` and the board folders' check of setup are left out: a
+        mistake there must not keep a long command running."""
         done: list[Board] = []
         silent: list[Board] = []
         failed = False
@@ -740,7 +744,7 @@ class _Session:
                 failed |= not stop_long_commands(role_ctx)
             except BoardUnreachable:
                 silent.append(role_ctx.board)
-            except FAILED_ERRORS as error:
+            except (*FAILED_ERRORS, StepFailed) as error:
                 self.host.say(f"setup --stop on {describe(role_ctx.board)} failed: {error}")
                 failed = True
         problems = []

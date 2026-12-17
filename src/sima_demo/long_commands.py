@@ -493,6 +493,7 @@ STAT_OF = (
     "set -- $s; group=$3; start=${20}; }"
 )
 _PID_FILE = re.compile(r"([a-z0-9_-]+)\.pid (\d+)")
+SIGNALLED = "signalled"  # what `_signal_command` prints once the board's kill sent the signal
 
 
 @dataclass(frozen=True)
@@ -617,8 +618,9 @@ def _signal_command(wrapper: _Wrapper, signal: str) -> str:
     """The board command that sends `signal` to `wrapper`'s process group, checked again right
     before: not the group of the shell that sends it (the ssh session's), its leader's id not
     taken by a process that started at another time, and a process of the group still carrying
-    the wrapper's mark. `kill -SIG -<group>`, not `kill -SIG -- -<group>`: dash's kill refuses
-    `--`."""
+    the wrapper's mark. It prints `SIGNALLED` when the board's `kill` sent the signal, and
+    nothing when a check found the group gone or `kill` did not reach it. `kill -SIG -<group>`,
+    not `kill -SIG -- -<group>`: dash's kill refuses `--`."""
     group = wrapper.group
     if group <= 1 or not SIGNAL.fullmatch(signal):
         raise ValueError(f"not signalling the process group {group!r} with {signal!r}")
@@ -632,7 +634,9 @@ def _signal_command(wrapper: _Wrapper, signal: str) -> str:
             f'{{ ! stat_of {group} || [ "$start" = {wrapper.start} ]; }}; then',
             f"for f in $(grep -lzx -e {entry} /proc/[0-9]*/environ 2>/dev/null); do",
             "p=${f#/proc/}; p=${p%/environ}",
-            f'if stat_of "$p" && [ "$group" = {group} ]; then kill -{signal} -{group}; break; fi',
+            f'if stat_of "$p" && [ "$group" = {group} ]; then',
+            f"if kill -{signal} -{group}; then printf '%s\\n' {SIGNALLED}; fi; break",
+            "fi",
             "done",
             "fi",
         ]
@@ -643,9 +647,10 @@ def stop_long_commands(ctx: Context) -> bool:
     """`setup --stop` on `ctx`'s board: stop each running long command of the demo there (of the
     state folder of `ctx`), its wrapper's process group as `STOP` says, and take its result, so
     the next setup starts it again. Each is stopped on its own: one that does not stop is said
-    and the others are still stopped. A run that ended by itself before its first signal keeps
-    its result. Says what it stopped, or that none runs; False when one did not stop or the
-    board's answer could not be read. Raises BoardUnreachable when the board does not answer."""
+    and the others are still stopped. A run that ended by itself before the board sent it a
+    signal keeps its result. Says what it stopped, or that none runs; False when one did not
+    stop or the board's answer could not be read. Raises BoardUnreachable when the board does not
+    answer."""
     logs, root, state = _logs(ctx)
     board = describe(ctx.board)
     try:
@@ -685,16 +690,18 @@ def stop_long_commands(ctx: Context) -> bool:
 def _stop(
     ctx: Context, wrapper: _Wrapper, logs: str, state: str, board: str
 ) -> tuple[bool, list[int]]:
-    """Stop `wrapper`'s process group as `STOP` says (`stop_processes`): whether a signal was
-    sent (none when the group was gone already) and the processes of it that are left."""
+    """Stop `wrapper`'s process group as `STOP` says (`stop_processes`): whether the board sent
+    a signal (none when the group was gone already, also when it ended between the last look and
+    the board's own checks) and the processes of it that are left."""
     sent: list[str] = []
 
     def left() -> list[int]:
         return _members(_table(ctx, logs, state), wrapper)
 
     def send(signal: str, _: list[int]) -> None:
-        sent.append(signal)
-        ctx.remote.run(_signal_command(wrapper, signal), check=False)
+        done = ctx.remote.run(_signal_command(wrapper, signal), check=False)
+        if SIGNALLED in done.stdout.splitlines():
+            sent.append(signal)
 
     def escalating(signal: str, waited: float) -> None:
         then = "killing it" if signal == "KILL" else f"sending {signal}"
