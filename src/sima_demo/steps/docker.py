@@ -30,7 +30,13 @@ from typing import TYPE_CHECKING
 from sima_demo.context import demo_code
 from sima_demo.host_parts import docker_available, image_label
 from sima_demo.parts import DOCKER_IMAGE
-from sima_demo.safety import UnsafeDelete, create_host_partial, host_partial, remove_host_partial
+from sima_demo.safety import (
+    UnsafeDelete,
+    create_host_partial,
+    holds_host_partial,
+    host_partial,
+    remove_host_partial,
+)
 from sima_demo.state import HOST
 from sima_demo.steps import Problem, StepFailed, in_up_value
 from sima_demo.steps.stamp import inputs_hash, tree_hash
@@ -283,20 +289,26 @@ def _current(ctx: Context, step: _DockerImage) -> tuple[str, str, str | None]:
 
 
 def _save_target(ctx: Context, path: Path) -> None:
-    """StepFailed unless `path` names a file save_image may write: not a folder, and not in the
-    checkout's `.demo`, whose folders the library makes and deletes (also through a symlink)."""
+    """StepFailed unless `path` names a file save_image may write: not a folder, and in none of
+    the folders the library deletes in (`ctx.host_roots`: the checkout's `.demo` and the demo's
+    `host_folders`), also not through a symlink."""
     try:
         host_partial(str(path))
     except UnsafeDelete:
         raise StepFailed(
             f"{str(path)!r} names no file: name the file to save the image to"
         ) from None
-    own = Path(os.path.realpath(ctx.host_state))
-    for where in (Path(os.path.realpath(path.parent)) / path.name, Path(os.path.realpath(path))):
-        if where == own or where.is_relative_to(own):
+    try:
+        roots = ctx.host_roots
+    except UnsafeDelete as error:  # a declared host folder that a symlink leads elsewhere
+        raise StepFailed(str(error)) from None
+    places = (Path(os.path.realpath(path.parent)) / path.name, Path(os.path.realpath(path)))
+    for root in roots:
+        own = Path(os.path.realpath(root))
+        if any(where == own or where.is_relative_to(own) for where in places):
             raise StepFailed(
-                f"{path} lies in the checkout's {ctx.host_state.name}, which holds sima-demo's "
-                "own files: save the image elsewhere"
+                f"{path} lies in the checkout's {root.relative_to(ctx.checkout)}, where sima-demo "
+                "deletes: save the image elsewhere"
             )
     if path.is_dir():
         raise StepFailed(f"{path} is a folder: name the file to save the image to")
@@ -308,8 +320,10 @@ def save_image(ctx: Context, step: _DockerImage, path: Path) -> None:
     this checkout builds it, else StepFailed with the setup command that builds it. Docker's
     output is compressed as it comes into `<path>.partial`, a new file (one that is there
     already is refused: an earlier save's, to remove by hand), moved over `path` only once whole:
-    a failed save leaves `path` as it was and removes the partial file it made. A `path` in the
-    checkout's `.demo` is refused."""
+    a failed save leaves `path` as it was and removes the partial file it made (checked to be
+    that file, with its descriptor still open). When the partial's name no longer holds that file
+    at the end (another program replaced it), it fails instead of moving it over `path`. A `path`
+    in the checkout's `.demo` or a folder of the demo's `host_folders` is refused."""
     path = Path(path)
     _save_target(ctx, path)
     tag, wanted, found = _current(ctx, step)
@@ -329,17 +343,26 @@ def save_image(ctx: Context, step: _DockerImage, path: Path) -> None:
         ) from None
     except OSError as error:
         raise StepFailed(f"saving the image {tag} to {path} failed: {error}") from None
+    # The descriptor stays open until the partial is moved or removed, so its inode stays ours.
     try:
         with (
-            open(fd, "wb") as out,
+            open(fd, "wb", closefd=False) as out,
             gzip.GzipFile(fileobj=out, mode="wb", compresslevel=6, mtime=0) as compressed,
         ):
             ctx.run_logged(["docker", "save", tag], stdout=compressed)
+        if not holds_host_partial(str(path), made):
+            raise StepFailed(
+                f"{partial} is no longer the file this save wrote (did another program replace "
+                "it?): make sure nothing else saves to it, remove it, then save again"
+            )
         os.replace(partial, path)
     except OSError as error:
         raise StepFailed(f"saving the image {tag} to {path} failed: {error}") from None
     finally:
-        remove_host_partial(str(path), made)
+        try:
+            remove_host_partial(str(path), made)  # after the move: nothing there that is ours
+        finally:
+            os.close(fd)
     ctx.say(f"  saved image {tag} to {path} ({path.stat().st_size // 1_000_000} MB)")
 
 

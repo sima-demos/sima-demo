@@ -298,14 +298,21 @@ def remove_host_partial(
     """Remove the partial file of a write to `path` that did not finish (`host_partial(path)`),
     only when the name still holds the regular file `create_host_partial` made (`made`): never a
     file this write did not create, never a folder, never what a symlink points to, nothing at
-    any other name. `unlink` is the remover (tests stub it)."""
-    partial = host_partial(path)
+    any other name. Call it while the file's descriptor is still open (`holds_host_partial`).
+    `unlink` is the remover (tests stub it)."""
+    if holds_host_partial(path, made):
+        unlink(host_partial(path))
+
+
+def holds_host_partial(path: str, made: FileId) -> bool:
+    """The partial file's name (`host_partial(path)`) still holds the regular file
+    `create_host_partial` made (`made`). A writer keeps the file's descriptor open until it has
+    moved or removed it, so its inode is never freed and given to another file meanwhile."""
     try:
-        found = os.lstat(partial)
+        found = os.lstat(host_partial(path))
     except FileNotFoundError:
-        return
-    if stat.S_ISREG(found.st_mode) and (found.st_dev, found.st_ino) == made:
-        unlink(partial)
+        return False
+    return stat.S_ISREG(found.st_mode) and (found.st_dev, found.st_ino) == made
 
 
 def real_folder_test(folder: str) -> str:

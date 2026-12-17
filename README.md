@@ -733,7 +733,9 @@ file `path` as a gzip-compressed `docker save`, when the host's image is as this
 compressed as it comes into `<path>.partial`, a new file, which replaces `path` only once whole;
 a failed save removes the partial file it made and leaves `path` as it was. A `<path>.partial`
 that is there already (an earlier save's) is refused, never written or removed: remove it by
-hand. A `path` in the checkout's `.demo` is refused. `docker.load_image(ctx, step, path)` on the other machine, in a
+hand; one another program replaced during the save is neither moved over `path` nor removed. A
+`path` in the checkout's `.demo` or in one of the demo's `host_folders` (where the library
+deletes) is refused. `docker.load_image(ctx, step, path)` on the other machine, in a
 checkout of the same commit, reads the label of the image in the file before it loads it, so an
 image built from other inputs never replaces the tag (it fails with "check out the commit it was
 saved from, or build it"); it then runs `docker load`, checks the loaded image's label again and

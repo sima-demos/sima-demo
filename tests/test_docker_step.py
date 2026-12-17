@@ -11,6 +11,7 @@ import pytest
 from sima_demo import Demo, StepFailed
 from sima_demo.host_parts import image_label
 from sima_demo.remote import Completed
+from sima_demo.safety import remove_host_partial
 from sima_demo.steps import Problem
 from sima_demo.steps.docker import docker_image, load_image, save_image
 from sima_demo.testing import BOARD_ADDRESS, FakeDocker, make_context
@@ -491,7 +492,7 @@ def test_a_partial_file_that_is_there_is_refused_and_kept(tmp_path, kind):
 def test_save_refuses_a_path_in_the_checkouts_demo_folder(tmp_path, where):
     step, ctx, docker = make(tmp_path)
     step.fix(ctx)
-    with pytest.raises(StepFailed, match="holds sima-demo's own files"):
+    with pytest.raises(StepFailed, match="where sima-demo deletes"):
         save_image(ctx, step, ctx.checkout / where)
     assert not any(call[0] == "save" for call in docker.calls)
 
@@ -501,12 +502,92 @@ def test_save_refuses_a_path_through_a_symlink_into_the_demo_folder(tmp_path):
     step.fix(ctx)
     (ctx.checkout / ".demo").mkdir(exist_ok=True)
     (tmp_path / "carry").symlink_to(ctx.checkout / ".demo")
-    with pytest.raises(StepFailed, match="holds sima-demo's own files"):
+    with pytest.raises(StepFailed, match="where sima-demo deletes"):
         save_image(ctx, step, tmp_path / "carry" / "web.tar.gz")
     (tmp_path / "file-link.tar.gz").symlink_to(ctx.checkout / ".demo" / "x.tar.gz")
-    with pytest.raises(StepFailed, match="holds sima-demo's own files"):
+    with pytest.raises(StepFailed, match="where sima-demo deletes"):
         save_image(ctx, step, tmp_path / "file-link.tar.gz")
     assert not any(call[0] == "save" for call in docker.calls)
+
+
+def test_save_refuses_a_path_in_one_of_the_demos_host_folders(tmp_path):
+    step = _made({})
+    demo = Demo("d", "d_app", steps=[step], host_folders=("data",))
+    ctx = make_context(demo, tmp_path / "checkout")
+    for path in ("data/web.tar.gz", "data/deeper/web.tar.gz", "data"):
+        with pytest.raises(
+            StepFailed, match="lies in the checkout's data, where sima-demo deletes"
+        ):
+            save_image(ctx, step, ctx.checkout / path)
+    assert ctx.host.runner.docker.calls == []
+    (tmp_path / "elsewhere").mkdir()
+    (ctx.checkout / "data").symlink_to(tmp_path / "elsewhere")  # a host folder led elsewhere
+    with pytest.raises(StepFailed, match="refusing to delete under the demo's host folder"):
+        save_image(ctx, step, tmp_path / "web.tar.gz")
+    assert ctx.host.runner.docker.calls == []
+
+
+class _Swapping(FakeDocker):
+    """Plays another program that, while `docker save` runs, moves the save's partial file away
+    and writes a file of its own at that name; with `fail`, the save then fails."""
+
+    def __init__(self, partial: Path, fail: bool = False):
+        super().__init__()
+        self.partial, self.fail = partial, fail
+
+    def __call__(self, argv, **options):
+        result = super().__call__(argv, **options)
+        if argv[1:2] == ["save"]:
+            self.partial.rename(self.partial.with_name("moved"))
+            self.partial.write_text("someone else's")
+            if self.fail:
+                return Completed(1, "", "Error response from daemon: write failed\n")
+        return result
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_partial_file_another_program_replaced_is_never_moved_or_removed(tmp_path, fail):
+    saved = tmp_path / "web.tar.gz"
+    partial = tmp_path / "web.tar.gz.partial"
+    step, ctx, docker = make(tmp_path, _Swapping(partial, fail=fail))
+    step.fix(ctx)
+    expected = "write failed" if fail else "no longer the file this save wrote"
+    with pytest.raises(StepFailed, match=expected):
+        save_image(ctx, step, saved)
+    assert not saved.exists()
+    assert partial.read_text() == "someone else's"
+    assert (tmp_path / "moved").exists()  # the save's own file, moved away by the other program
+
+
+def test_a_failed_saves_partial_is_removed_while_its_descriptor_is_open(tmp_path, monkeypatch):
+    """The descriptor keeps the partial's inode from being freed and given to another file
+    before it is checked and removed; it is closed afterwards."""
+    step, ctx, docker = make(tmp_path)
+    step.fix(ctx)
+    saved = tmp_path / "web.tar.gz"
+    partial = f"{saved}.partial"
+    docker.save_error = "Error response from daemon: write failed"
+    open_at_removal = []
+
+    def links() -> list[str]:
+        found = []
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                found.append(os.readlink(f"/proc/self/fd/{fd}"))
+            except OSError:
+                pass
+        return found
+
+    def remove(path, made, **options):
+        open_at_removal.append(partial in links())
+        remove_host_partial(path, made, **options)
+
+    monkeypatch.setattr("sima_demo.steps.docker.remove_host_partial", remove)
+    with pytest.raises(StepFailed, match="write failed"):
+        save_image(ctx, step, saved)
+    assert open_at_removal == [True]
+    assert not os.path.lexists(partial)
+    assert not any(link.startswith(partial) for link in links())
 
 
 # --- the build's progress -------------------------------------------------------------------------
