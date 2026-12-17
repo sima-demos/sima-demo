@@ -24,23 +24,26 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
 
   setup    The one-time work and the checks of what the demo needs (the board, its Neat, Insight,
            the video source, the model, the page). Running it again does only what is missing.
-           --check changes nothing: it lists what is missing or wrong, with the README section
-           that says more, and exits 0 when all is ready. Optional steps run only with --only
-           (--check lists them as SKIPPED). --stop stops the demo's long commands running on
-           its boards (a build setup started there, which runs on without setup): INT, then
-           TERM after 10 s, then KILL after 5 s; the next setup starts them again. A setup
-           following one in this checkout is left with Ctrl-C first (the command runs on).
+           It stops at the first step whose fix failed, or whose problem is a gate's (baseline,
+           pairing), and lists the steps after it as NOT RUN (exit 1). --check changes nothing:
+           it lists what is missing or wrong, with the README section that says more, and exits
+           0 when all is ready. Optional steps run only with --only (--check lists them as
+           SKIPPED). --stop stops the demo's long commands running on its boards (a build
+           setup started there, which runs on without setup): INT, then TERM after 10 s, then
+           KILL after 5 s; the next setup starts them again. A setup following one in this
+           checkout is left with Ctrl-C first (the command runs on).
   up       Runs setup when something is missing, starts the demo's parts in order on the host
            and the boards, each once the one before is ready, and prints the page's address. Up
            again changes nothing while the demo runs as it was started (settings given with --set
            stay until down); a part that died, or whose copied checkout, settings or
-           configuration changed, is started again, and so is every part after it. When a part
-           does not come up, up stops the parts it started. Up on another board or setup than
-           the running one is refused: down first.
+           configuration changed, is stopped and started again in its place, and the other parts
+           keep running. When a part does not come up, up stops the parts it started. Up on
+           another board or setup than the running one is refused: down first.
   down     Stops what up started, the last part first, also after a crash or a Ctrl-C of up.
            Nothing up is no error.
   status   One line per part (OK, STARTING, FAILING or DOWN, and its restarts) and per node it
-           watches, and the page's address. Exit 0 when all OK.
+           watches, the lines of the demo's status parts (one may print several), and the page's
+           address. Exit 0 when the first word of every line is OK.
   logs     The last lines of a part's log (default the first part; DEMO_LOG_LINES=200 for more),
            or setup's.
   selftest Runs up, then measures for --duration seconds (default 60): the demo's own checks,
