@@ -640,9 +640,11 @@ no status.
 
 `status` may also return several lines (a list of text, shown in order, each with the part's
 name). A line passes when its first word is exactly `OK` (case-sensitive): `OK detections: 10.1 Hz`
-passes; `SLOW detections: 3 Hz`, `OKAY`, `ok` and an empty line fail. `status` exits 0 only when
-every line of every part passes. An empty list fails too (`DOWN (no status line)`): it is no
-evidence that the part works.
+passes; `SLOW detections: 3 Hz`, `OKAY`, `OK:`, `OK,`, `ok` and an empty line fail. `status` exits
+0 only when every line of every part passes. An empty list fails too (`DOWN (no status line)`): it
+is no evidence that the part works. A `status` that raises, or returns anything but a text or a
+list of texts (None, say), is one failing line saying so (`DOWN (the demo's status of camera:
+KeyError: 'rate')`), and the other parts are still shown.
 
 The `ctx` a step gets has:
 

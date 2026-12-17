@@ -1453,11 +1453,16 @@ class _Session:
         self.host.say(f"{part:<10} {state}")
 
     def _part_status(self, ctx: Context, part: StatusPart) -> list[str]:
-        """The lines of `part`'s status: at least one."""
+        """The lines of `part`'s status: at least one. A mistake in it (it raised, or returned
+        anything but its lines) is one `DOWN` line saying what it was."""
         try:
-            return status_lines(part.status(ctx))
+            with demo_code(f"status of {part.name}"):
+                status = part.status(ctx)
+            return status_lines(status, part.name)
         except BoardUnreachable:
             return [DOWN_UNREACHABLE]
+        except StepFailed as error:
+            return [f"DOWN ({error})"]
 
     # --- logs --------------------------------------------------------------------------------
 

@@ -105,12 +105,17 @@ class StatusPart(Protocol):
         ...
 
 
-def status_lines(status: str | Sequence[str]) -> list[str]:
-    """What a `StatusPart.status` returned as a list of lines: a text is one line, an empty
-    sequence gives one `DOWN` line (it is no evidence that the part works)."""
+def status_lines(status: object, name: str) -> list[str]:
+    """What the `StatusPart.status` of the part `name` returned as a list of lines: a text is
+    one line, an empty sequence gives one `DOWN` line (it is no evidence that the part works).
+    Anything but a text or a sequence of texts raises StepFailed saying what it gave."""
     if isinstance(status, str):
         return [status]
-    return list(status) or ["DOWN (no status line)"]
+    if isinstance(status, Sequence) and all(isinstance(line, str) for line in status):
+        return list(status) or ["DOWN (no status line)"]
+    raise StepFailed(
+        f"the status of {name} returned {status!r:.80}, not a line of text or a list of lines"
+    )
 
 
 def status_ok(line: str) -> bool:

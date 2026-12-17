@@ -1460,6 +1460,41 @@ def test_status_line_first_word_ok(world: World, lines, code: int):
     assert [line for line in status.lines if line.startswith("probe")] != []
 
 
+@pytest.mark.parametrize(
+    ("returns", "says"),
+    [
+        (None, "the status of probe returned None, not a line of text or a list of lines"),
+        (3, "the status of probe returned 3, not a line of text or a list of lines"),
+        (b"OK", "the status of probe returned b'OK', not a line of text or a list of lines"),
+        (
+            ["OK", None],
+            "the status of probe returned ['OK', None], not a line of text or a list of lines",
+        ),
+        (KeyError("rate"), "the demo's status of probe: KeyError: 'rate'"),
+    ],
+    ids=["None", "number", "bytes", "list with None", "raises"],
+)
+def test_a_status_part_mistake_is_one_down_line(world: World, returns, says: str):
+    """A status that raises or returns anything but its lines is one DOWN line saying so, not
+    a traceback; the other parts are still shown and status exits 1."""
+
+    class Probe:
+        name = "probe"
+
+        def status(self, ctx: Context):
+            if isinstance(returns, Exception):
+                raise returns
+            return returns
+
+    demo, _ = make_demo(world, status_parts=[Probe()])
+    ready(world, demo)
+    world.run(demo, "up")
+    status = world.run(demo, "status")
+    assert status.code == 1, status.out + status.err
+    assert f"probe      DOWN ({says})" in status.lines
+    assert "app        OK" in status.lines and status.err == ""
+
+
 def test_status_part_without_lines_says_so(world: World):
     class Probe:
         name = "probe"
