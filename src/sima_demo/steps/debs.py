@@ -16,14 +16,16 @@ without sudo. Its long command owns `<into>.new` and the stamp: it removes the s
 what an earlier run left in `.new` (the guarded board delete), makes it, and runs `_sysroot.py`
 with the board's `python3`, which unpacks the files into it (through tarfile and a filter that
 writes nothing out of it), makes absolute symlinks relative and rewrites the absolute variables
-of its pkg-config files to `<into>`; then it swaps `.new` in (`board_swap_command`) and writes
-the stamp last: one hash of the files' sorted sha256s and of the script. So a run the next setup
-collects or follows (`ctx.run_long`) is finished whole.
+of its pkg-config files to `<into>` (and, with its options, points links and CMake files at the
+board's own files); then it swaps `.new` in (`board_swap_command`) and writes the stamp last:
+one hash of the files' sorted sha256s, of the script and of its options. So a run the next
+setup collects or follows (`ctx.run_long`) is finished whole.
 """
 
 from __future__ import annotations
 
 import hashlib
+import posixpath
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from importlib import resources
@@ -250,18 +252,50 @@ def debs_installed(
     return _DebsInstalled(name, debs, packages, hold, archive, readme, role, in_up)
 
 
+def _board_libs(folder: object) -> str | None:
+    """`board_libs` checked: None, or an absolute, normalized board folder other than `/`."""
+    if folder is None:
+        return None
+    if not (
+        isinstance(folder, str)
+        and folder.startswith("/")
+        and folder != "/"
+        and posixpath.normpath(folder) == folder
+    ):
+        raise ValueError(
+            f"board_libs is an absolute folder on the board below / (such as "
+            f"/usr/lib/aarch64-linux-gnu), without . or .. parts, not {folder!r}"
+        )
+    return folder
+
+
 class _DebsUnpacked(BoardFolder):
     kind = "debs_unpacked"
 
-    def __init__(self, name: str, debs: Debs, into: str, readme: str, role: str | None, in_up: str):
+    def __init__(
+        self,
+        name: str,
+        debs: Debs,
+        into: str,
+        layout: tuple[bool, bool, str | None],
+        readme: str,
+        role: str | None,
+        in_up: str,
+    ):
         super().__init__(long_command_name(name, "Debian packages"), into, readme, role, in_up)
         self.long_command = self.name
         self.debs = debs if callable(debs) else _debs(debs)
+        board_links, cmake_paths, board_libs = layout
+        self.options: list[str] = []  # _sysroot.py's, in its order
+        self.options += ["--board-links"] if board_links else []
+        self.options += ["--cmake-paths"] if cmake_paths else []
+        self.options += ["--board-libs", board_libs] if board_libs is not None else []
 
-    @staticmethod
-    def _value(pins: Sequence[Pinned]) -> str:
-        """The stamp: the pins' sorted sha256s, and the script that unpacks them."""
-        return inputs_hash({"debs": _sums(pins), "_sysroot.py": SYSROOT_SHA256})
+    def _value(self, pins: Sequence[Pinned]) -> str:
+        """The stamp: the pins' sorted sha256s, the script that unpacks them and its options
+        (none without, so a folder unpacked before the options existed keeps its stamp)."""
+        inputs = {"debs": _sums(pins), "_sysroot.py": SYSROOT_SHA256}
+        return inputs_hash(inputs | ({"options": shlex.join(self.options)} if self.options else {}))
 
     def check(self, ctx: Context) -> Problem | None:
         self._refuse_nfs(ctx)
@@ -296,7 +330,7 @@ class _DebsUnpacked(BoardFolder):
             real_folder(new),
         ]
         finish = [self._writable(target), target.swap, self._stamp(ctx).write_command(value)]
-        arguments = shlex.join([new, target.out, *paths])
+        arguments = shlex.join([*self.options, new, target.out, *paths])
         return (
             f"# debs_unpacked {self.name} {value}\n"
             f"{' && '.join(fresh)} && python3 - {arguments} <<'{END}' || exit 1\n"
@@ -311,6 +345,9 @@ def debs_unpacked(
     into: str,
     *,
     readme: str,
+    board_links: bool = False,
+    cmake_paths: bool = False,
+    board_libs: str | None = None,
     role: str | None = None,
     in_up: str = "check",
 ):
@@ -329,6 +366,25 @@ def debs_unpacked(
     its pkg-config files (`libdir=/usr/lib`) rewritten to lie in `into`; then it swaps that in
     for the old folder (deleted with the guarded delete) and writes the stamp. A package that
     would write out of the folder (through a symlink, a hard link or its names) is refused.
+
+    Three options lay the folder out for building on the board itself, against the board's
+    installed packages and these; each works in `.new`, before the swap, and each one's value
+    is part of the stamp, so changing it unpacks the folder again:
+    - `board_links`: a symlink whose target the folder lacks (not even as a link) but the
+      board's `/` has is pointed at the board's file (a -dev package's `libfoo.so ->
+      libfoo.so.1`, whose runtime package the board has installed); else it stays;
+    - `cmake_paths`: in the folder's CMake files (`*.cmake`), an absolute `/usr` path the folder
+      has (`set(FOO_ROOT "/usr")`, an imported library) is rewritten to lie in `into`; a path
+      only the board has, or a relative one, stays;
+    - `board_libs`: a board folder (absolute, such as `/usr/lib/aarch64-linux-gnu`): each file
+      there (its subfolders too, its `cmake/` not) the folder lacks at the same path is linked
+      into it there (configs that look for their files next to themselves).
+    The links they make point at the board's files or into the folder, never elsewhere.
+
     `up` only checks it unless `in_up="fix"`. Its problems point to the README section
     `readme`; `role` is the role whose board it fills (default: the first)."""
-    return _DebsUnpacked(name, debs, into, readme, role, in_up)
+    for option, value in (("board_links", board_links), ("cmake_paths", cmake_paths)):
+        if not isinstance(value, bool):
+            raise ValueError(f"{option} is True or False, not {value!r}")
+    layout = (board_links, cmake_paths, _board_libs(board_libs))
+    return _DebsUnpacked(name, debs, into, layout, readme, role, in_up)

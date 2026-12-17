@@ -3,12 +3,24 @@ sends this script to the board and runs it there with the board's own Python, on
 `os.path.realpath` takes `strict=os.path.ALLOW_MISSING` (3.12.11, 3.13.4 or later), as tarfile's
 own filters need to be safe:
 
-    python3 - <tree> <final> <deb>...
+    python3 - [--board-links] [--cmake-paths] [--board-libs <folder>] <tree> <final> <deb>...
 
-It fills `<tree>` (a folder that resolves to exactly itself, `<final>.new` in practice) with the
-files of each `<deb>` in turn: `dpkg-deb --fsys-tarfile` streams them into Python's tarfile,
-whose every member passes `_Filter` first. Then it rewrites the absolute variables of the tree's
-pkg-config files to lie in `<final>`, the folder the tree is swapped to. Standard library only.
+It fills `<tree>` (a folder that resolves to exactly itself, not `/`; `<final>.new` in practice)
+with the files of each `<deb>` in turn: `dpkg-deb --fsys-tarfile` streams them into Python's
+tarfile, whose every member passes `_Filter` first. Then it rewrites the absolute variables of
+the tree's pkg-config files to lie in `<final>`, the folder the tree is swapped to. Standard
+library only.
+
+Three options lay the tree out for building on the board itself, next to the board's installed
+packages (the board's `/`, a `root` parameter of `unpack` for tests):
+- `--board-links`: a symlink whose target the tree lacks (not even as a link) but the board has
+  is pointed at the board's file (a -dev package's `libfoo.so -> libfoo.so.1`, whose runtime
+  package the board has installed);
+- `--cmake-paths`: in the tree's CMake files (`*.cmake`), an absolute `/usr` path the tree has
+  is rewritten to lie in `<final>` (a config's `/usr` prefix, its imported libraries);
+- `--board-libs <folder>` (absolute, `/usr/lib/aarch64-linux-gnu`): each file and symlink in the
+  board's `<folder>` (its subfolders too, its `cmake/` not) the tree lacks at the same path is
+  linked into the tree there (configs that look for their files next to themselves).
 
 It never writes outside the tree, nor through a symlink that leads out of it: each member is
 checked against the tree as it is at that moment (the members before it unpacked), every symlink
@@ -18,8 +30,11 @@ path that is a symlink already. An absolute symlink is made relative, to the sam
 tree; a relative one that leads out of the tree is made as it is, and nothing is ever written
 through it. A hard link must lead to a regular file in the tree. Device files and pipes are left
 out; setuid and setgid bits are dropped. Like tar, the extraction replaces an entry at a
-member's own path; nothing else is removed. A pkg-config file is rewritten only when it is a
-regular file in the tree, by renaming a new file over it.
+member's own path; nothing else is removed. A pkg-config or CMake file is rewritten only when
+it is a regular file in the tree, by renaming a new file over it. The options replace only
+symlinks, and make links and folders only where nothing is, each in a folder of the tree that
+resolves to exactly itself; they never write on the board's side, and every link they make
+resolves into the tree or the board's root.
 """
 
 from __future__ import annotations
@@ -31,10 +46,15 @@ import stat
 import subprocess
 import sys
 import tarfile
+from collections.abc import Callable
 
 # An absolute pkg-config variable: `prefix=/usr`, `libdir = /usr/lib/aarch64-linux-gnu`.
 ABSOLUTE_VARIABLE = re.compile(rb"^([ \t]*[A-Za-z_][A-Za-z0-9_.]*[ \t]*=[ \t]*)/", re.MULTILINE)
-PARTIAL = ".sima-demo-partial"  # in a pkg-config file's folder: its new text, until renamed
+# An absolute `/usr` path in a CMake file: not part of a longer path or a variable's value
+# (`${prefix}/usr`), and ending where CMake's quoting, lists or arguments end it.
+CMAKE_USR_PATH = re.compile(rb'(?<![\w/.$}-])/usr(?:/[^\s";)]*)?(?![^\s";)])')
+PARTIAL = ".sima-demo-partial"  # in a rewritten file's folder: its new file or link, until renamed
+BOARD = "/"  # the board's root, whose files the options link to
 CHUNK = 1 << 16
 
 
@@ -49,7 +69,69 @@ def _reason(error: OSError) -> str:
 
 
 def _inside(tree: str, path: str) -> bool:
-    return path == tree or path.startswith(tree + "/")
+    return path == tree or path.startswith(tree.rstrip("/") + "/")
+
+
+def _replaceable(tree: str, path: str) -> bool:
+    """Whether the script may make or replace the entry `path`: absolute, strictly below the
+    tree, its own name (not `.` or `..`) in a folder of the tree that resolves to exactly
+    itself (no symlink on the way, no `..`)."""
+    folder, name = os.path.split(path)
+    return (
+        path.startswith("/")
+        and name not in ("", ".", "..")
+        and _inside(tree, folder)
+        and os.path.realpath(folder) == folder
+    )
+
+
+def _link(tree: str, path: str, target: str) -> None:
+    """A symlink to `target` at `path`, where nothing is: never over an entry."""
+    if not _replaceable(tree, path):
+        raise Refused(f"refusing to make a link at {path}, out of the tree {tree}")
+    os.symlink(target, path)
+
+
+def _relink(tree: str, path: str, target: str) -> None:
+    """The symlink at `path` pointed at `target`: a new link renamed over it, which renaming
+    never follows. Only a symlink is replaced, never a file or a folder."""
+    if not (_replaceable(tree, path) and os.path.islink(path)):
+        raise Refused(f"refusing to replace {path}, no symlink in the tree {tree}")
+    temporary = os.path.join(os.path.dirname(path), PARTIAL)
+    os.symlink(target, temporary)  # fails where one is: never one that is there
+    os.replace(temporary, path)
+
+
+def _resolved(top: str, path: str) -> str | None:
+    """The absolute path `path` under the folder `top` (the tree, or the board's root) with
+    every symlink on it resolved, missing parts allowed; None when that lies out of `top` or
+    cannot be resolved (too long, a loop)."""
+    try:
+        real = os.path.realpath(top.rstrip("/") + path, strict=os.path.ALLOW_MISSING)
+    except OSError:
+        return None
+    return real if _inside(top, real) else None
+
+
+def _entry(top: str, path: str) -> str | None:
+    """Where the absolute path `path` lies under the folder `top`: its folder resolved
+    (`_resolved`), joined with its last part, which is not followed (a path ending in `.` or
+    `..` is resolved whole). None when its folder resolves out of `top` or cannot be resolved."""
+    path = path.rstrip("/") or "/"
+    folder, name = posixpath.split(path)
+    if name in ("", ".", ".."):
+        return _resolved(top, path)
+    real = _resolved(top, folder)
+    return None if real is None else os.path.join(real, name)
+
+
+def _resolves_in(top: str, path: str) -> bool:
+    """Whether `path` exists and resolves to a path under `top`."""
+    try:
+        real = os.path.realpath(path, strict=True)
+    except OSError:
+        return False
+    return _inside(top, real)
 
 
 class _Filter:
@@ -126,24 +208,58 @@ class _Filter:
         return member.replace(**changes, deep=False)
 
 
-def unpack(tree: str, final: str, debs: list[str]) -> None:
-    """Unpack `debs` into `tree`, in their order, and rewrite its pkg-config files for `final`."""
+def unpack(
+    tree: str,
+    final: str,
+    debs: list[str],
+    *,
+    board_links: bool = False,
+    cmake_paths: bool = False,
+    board_libs: str | None = None,
+    root: str = BOARD,
+) -> None:
+    """Unpack `debs` into `tree`, in their order, and rewrite its pkg-config files for `final`;
+    with the options, lay it out for building next to the board's root `root` (the module's
+    docstring says how)."""
     if not hasattr(os.path, "ALLOW_MISSING"):
         raise Refused(
             f"python3 {sys.version.split()[0]} has no os.path.ALLOW_MISSING, which a safe "
             "unpacking needs: use Python 3.12.11, 3.13.4 or later on the board"
         )
+    check_tree(tree)
+    if board_libs is not None and not (board_libs.startswith("/") and board_libs != "/"):
+        raise Refused(f"--board-libs {board_libs} is no absolute folder below /")
+    if board_links or board_libs is not None:
+        check_root(root)
+    for deb in debs:
+        print(f"unpacking {os.path.basename(deb)}", flush=True)
+        _extract(tree, deb)
+    if board_links:
+        print(f"pointed {link_to_board(tree, root)} links at the board's files", flush=True)
+    print(f"rewrote {rewrite_pkgconfig(tree, final)} pkg-config files", flush=True)
+    if cmake_paths:
+        print(f"rewrote {rewrite_cmake(tree, final)} CMake files", flush=True)
+    if board_libs is not None:
+        count = link_board_libs(tree, root, board_libs)
+        print(f"linked {count} of the board's files in {board_libs} into the tree", flush=True)
+
+
+def check_tree(tree: str) -> None:
+    """Refused unless `tree` is a real folder: absolute, not `/`, no symlink in it."""
     if not (
         tree.startswith("/")
+        and tree != "/"
         and os.path.isdir(tree)
         and not os.path.islink(tree)
         and os.path.realpath(tree) == tree
     ):
-        raise Refused(f"{tree} is not a real folder (absolute, no symlink in it)")
-    for deb in debs:
-        print(f"unpacking {os.path.basename(deb)}", flush=True)
-        _extract(tree, deb)
-    print(f"rewrote {rewrite_pkgconfig(tree, final)} pkg-config files", flush=True)
+        raise Refused(f"{tree} is not a real folder (absolute, not /, no symlink in it)")
+
+
+def check_root(root: str) -> None:
+    """Refused unless the board's root `root` is a real folder: absolute, no symlink in it."""
+    if not (root.startswith("/") and os.path.isdir(root) and os.path.realpath(root) == root):
+        raise Refused(f"the board's root {root} is not a real folder (absolute, no symlink in it)")
 
 
 def _extract(tree: str, deb: str) -> None:
@@ -164,14 +280,14 @@ def _extract(tree: str, deb: str) -> None:
         raise Refused(f"dpkg-deb could not read {deb} (its error is above)")
 
 
-def rewrite_pkgconfig(tree: str, final: str) -> int:
-    """Rewrite each absolute variable (`name=/...`) of the pkg-config files (`*.pc`) in `tree`
-    that are regular files to lie in `final`. Returns how many files it rewrote."""
+def _rewrite_files(tree: str, suffix: str, rewrite: Callable[[bytes], bytes]) -> int:
+    """Give each regular file in `tree` whose name ends in `suffix` the text `rewrite` makes of
+    its text, where that differs, by renaming a new file with its mode over it. Returns how
+    many files it rewrote."""
     count = 0
-    replacement = final.rstrip("/").encode() + b"/"
     for folder, _, files in os.walk(tree):  # follows no symlink
         for name in files:
-            if not name.endswith(".pc"):
+            if not name.endswith(suffix):
                 continue
             path = os.path.join(folder, name)
             info = os.lstat(path)
@@ -180,7 +296,7 @@ def rewrite_pkgconfig(tree: str, final: str) -> int:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             with os.fdopen(descriptor, "rb") as file:
                 text = file.read()
-            rewritten = ABSOLUTE_VARIABLE.sub(lambda match: match[1] + replacement, text)
+            rewritten = rewrite(text)
             if rewritten == text:
                 continue
             temporary = os.path.join(folder, PARTIAL)  # O_EXCL: never one that is there
@@ -194,12 +310,121 @@ def rewrite_pkgconfig(tree: str, final: str) -> int:
     return count
 
 
-def main(arguments: list[str]) -> int:
+def rewrite_pkgconfig(tree: str, final: str) -> int:
+    """Rewrite each absolute variable (`name=/...`) of the pkg-config files (`*.pc`) in `tree`
+    that are regular files to lie in `final`. Returns how many files it rewrote."""
+    replacement = final.rstrip("/").encode() + b"/"
+    return _rewrite_files(
+        tree, ".pc", lambda text: ABSOLUTE_VARIABLE.sub(lambda match: match[1] + replacement, text)
+    )
+
+
+def rewrite_cmake(tree: str, final: str) -> int:
+    """Rewrite each absolute `/usr` path in the CMake files (`*.cmake`) in `tree` that are
+    regular files to lie in `final`, where the tree has that path (its last part followed, a
+    link to the board's file too); a path only the board has stays. Returns how many files it
+    rewrote."""
+    prefix = final.rstrip("/").encode()
+
+    def in_tree(match: re.Match[bytes]) -> bytes:
+        entry = _entry(tree, os.fsdecode(match[0]))
+        return prefix + match[0] if entry is not None and os.path.exists(entry) else match[0]
+
+    return _rewrite_files(tree, ".cmake", lambda text: CMAKE_USR_PATH.sub(in_tree, text))
+
+
+def _links(tree: str) -> list[str]:
+    """The symlinks in `tree`, found without following any."""
+    return [
+        os.path.join(folder, name)
+        for folder, folders, files in os.walk(tree)  # follows no symlink
+        for name in folders + files
+        if os.path.islink(os.path.join(folder, name))
+    ]
+
+
+def link_to_board(tree: str, root: str) -> int:
+    """Point each symlink in `tree` whose target the tree lacks (not even as a link) at that
+    path under the board's root `root`, where the board has it (it resolves under `root`).
+    Returns how many links it pointed there."""
+    count = 0
+    for link in _links(tree):
+        target = os.readlink(link)
+        here = posixpath.normpath("/" + os.path.relpath(os.path.dirname(link), tree))
+        path = posixpath.join(here, target)  # as on the board: an absolute target as it is
+        entry = _entry(tree, path)
+        if entry is not None and os.path.lexists(entry):
+            continue  # the tree has it
+        board = _entry(root, path)
+        if board is None or not _resolves_in(root, board):
+            continue  # nor the board: left as it is
+        _relink(tree, link, board)
+        count += 1
+    return count
+
+
+def link_board_libs(tree: str, root: str, folder: str) -> int:
+    """Link each file and symlink in the board's `folder` (below `root`; its subfolders too, not
+    its `cmake/`) that resolves under `root` into the tree at the same path, where the tree has
+    nothing and that path's folder resolves in the tree. Returns how many it linked; Refused
+    when that folder and the tree meet (it would walk what it links into)."""
+    board = _resolved(root, folder)
+    if board is None or not os.path.isdir(board):
+        return 0  # the board has no such folder
+    if _inside(board, tree) or _inside(tree, board):
+        raise Refused(f"--board-libs {folder} is {board}, which meets the tree {tree}")
+    count = 0
+    for here, folders, files in os.walk(board):  # follows no symlink
+        below = os.path.relpath(here, board)
+        if below == ".":
+            folders[:] = [name for name in folders if name != "cmake"]
+        places = [name for name in folders if os.path.islink(os.path.join(here, name))]
+        places += files
+        if not places:
+            continue
+        inside = _resolved(tree, posixpath.normpath(posixpath.join(folder, below)))
+        if inside is None:
+            continue  # through a link out of the tree
+        made = False
+        for name in places:
+            source, path = os.path.join(here, name), os.path.join(inside, name)
+            if os.path.lexists(path) or not _resolves_in(root, source):
+                continue
+            if not made:
+                try:
+                    os.makedirs(inside, exist_ok=True)
+                except (FileExistsError, NotADirectoryError):
+                    break  # a file of the tree's where the folder would be
+                made = True
+            _link(tree, path, source)
+            count += 1
+    return count
+
+
+USAGE = (
+    "sima-demo: usage: python3 - [--board-links] [--cmake-paths] [--board-libs <folder>] "
+    "<tree> <final> <deb>..."
+)
+
+
+def main(arguments: list[str], root: str = BOARD) -> int:
+    """The script's command line; `root` is the board's root (a folder in tests)."""
+    options: dict = {}
+    arguments = list(arguments)
+    while arguments and arguments[0].startswith("--"):
+        option = arguments.pop(0)
+        if option in ("--board-links", "--cmake-paths"):
+            options[option[2:].replace("-", "_")] = True
+        elif option == "--board-libs" and arguments:
+            options["board_libs"] = arguments.pop(0)
+        else:
+            print(USAGE, file=sys.stderr)
+            return 2
     if len(arguments) < 3:
-        print("sima-demo: usage: python3 - <tree> <final> <deb>...", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
     try:
-        unpack(arguments[0], arguments[1], arguments[2:])
+        unpack(arguments[0], arguments[1], arguments[2:], **options, root=root)
     except (Refused, OSError, tarfile.TarError) as error:
         print(f"sima-demo: {error}", file=sys.stderr)
         return 1

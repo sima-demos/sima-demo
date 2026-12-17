@@ -895,18 +895,329 @@ def test_sysroot_script_refuses_a_tree_that_is_not_its_own_real_folder(tmp_path:
     assert os.listdir(new) == []
 
 
+# --- laid out for building on the board -----------------------------------------------------------
+
+ARCH = "usr/lib/aarch64-linux-gnu"
+CMAKE = (
+    'set(FAKE_ROOT "/usr")\n'
+    f'set(FAKE_LIBS "/{ARCH}/libfake.so.1;/{ARCH}/libboard.so.1")\n'
+    f"set(FAKE_DEV /{ARCH}/libfake.so)\n"
+    'set(FAKE_INCLUDE "/usr/include/")\n'
+    'set(FAKE_HINT "/usr/include/ni")\n'
+    f'set(FAKE_AWAY "/{ARCH}/plugins/secret")\n'
+    'get_filename_component(_P "${CMAKE_CURRENT_LIST_DIR}/../../usr" ABSOLUTE)\n'
+    'set(_I "${_IMPORT_PREFIX}/usr/include")\n'
+    'set(FAKE_FLAGS "-I/usr/include")\n'
+    'set(FAKE_OTHER "/usrfoo" "/opt/x")\n'
+)
+
+
+def board_root(top: Path) -> Path:
+    """A folder in `top` standing in for the board's `/`: the runtime libraries the board has
+    installed, a plugin in a subfolder, a link to a folder, a CMake config of its own, and a
+    link that leads out of it (to `top/outside/secret`)."""
+    root = top / "root"
+    libs = root / ARCH
+    (libs / "qt5" / "plugins" / "x").mkdir(parents=True)
+    (libs / "cmake" / "board").mkdir(parents=True)
+    (libs / "plugins").mkdir()
+    for name, data in {
+        "libboard.so.1": b"board",
+        "libfake.so.1": b"the board's",
+        "libchain.so.1.2": b"chain",
+        "qt5/plugins/x/libplug.so": b"plug",
+        "cmake/board/boardConfig.cmake": b"",
+        "plugins/p.so": b"p",
+    }.items():
+        (libs / name).write_bytes(data)
+    (libs / "libdir").symlink_to("qt5")
+    (libs / "libout.so.1").symlink_to("../../../../outside/secret")
+    return root
+
+
+def laid_out(tmp_path: Path, **options) -> tuple[Path, str, Path, Path]:
+    """A sysroot unpacked with `options` next to a fake board root, in a folder of its own in
+    `tmp_path`: its tree, final folder, board root and the folder outside both."""
+    new, final, outside = tree_in(tmp_path)
+    root = board_root(new.parent)
+    package = deb(
+        tmp_path / "debs",
+        "libfake-dev.deb",
+        {
+            "usr": None,
+            "usr/include": None,
+            "usr/include/fake.h": b"int fake(void);",
+            "usr/lib": None,
+            ARCH: None,
+            f"{ARCH}/libfake.so.1": b"ELF",
+            f"{ARCH}/libfake.so": f"/{ARCH}/libfake.so.1",
+            f"{ARCH}/libboard.so": "libboard.so.1",
+            f"{ARCH}/libabsolute.so": f"/{ARCH}/libboard.so.1",
+            f"{ARCH}/libnowhere.so": "libnowhere.so.1",
+            f"{ARCH}/libchain.so": "libchain.so.1",
+            f"{ARCH}/libchain.so.1": "libchain.so.1.2",
+            f"{ARCH}/libout.so": "libout.so.1",
+            f"{ARCH}/plugins": "../../../../outside",
+            f"{ARCH}/cmake": None,
+            f"{ARCH}/cmake/fake": None,
+            f"{ARCH}/cmake/fake/fakeConfig.cmake": File(CMAKE.encode(), 0o640),
+            f"{ARCH}/cmake/fake/link.cmake": "fakeConfig.cmake",
+            f"{ARCH}/cmake/fake/fakeConfig.cmake.in": b'set(FAKE_ROOT "/usr")\n',
+            f"{ARCH}/pkgconfig": None,
+            f"{ARCH}/pkgconfig/fake.pc": b"prefix=/usr\n",
+            "usr/bin": None,
+            "usr/bin/tool.so": "../lib/aarch64-linux-gnu/libboard.so.1",
+        },
+    )
+    sysroot.unpack(str(new), final, [package], **options, root=str(root))
+    return new, final, root, outside
+
+
+def links_in(tree: Path) -> dict[str, str]:
+    """Each symlink in `tree`, by its path in it, and its target text."""
+    return {
+        str(path.relative_to(tree)): os.readlink(path)
+        for path in tree.rglob("*")
+        if path.is_symlink()
+    }
+
+
+def test_board_links_point_at_the_board_what_only_the_board_has(tmp_path: Path, dpkg_deb):
+    new, _, root, outside = laid_out(tmp_path, board_links=True)
+    libs, board = new / ARCH, root / ARCH
+    assert os.readlink(libs / "libfake.so") == "libfake.so.1"  # the sysroot has it
+    assert os.readlink(libs / "libboard.so") == str(board / "libboard.so.1")  # only the board
+    assert os.readlink(libs / "libabsolute.so") == str(board / "libboard.so.1")
+    assert os.readlink(new / "usr/bin/tool.so") == str(board / "libboard.so.1")
+    assert os.readlink(libs / "libnowhere.so") == "libnowhere.so.1"  # neither has it
+    assert os.readlink(libs / "libchain.so") == "libchain.so.1"  # a link of the sysroot's
+    assert os.readlink(libs / "libchain.so.1") == str(board / "libchain.so.1.2")
+    assert os.readlink(libs / "libout.so") == "libout.so.1"  # the board's leads out of it
+    assert os.readlink(libs / "plugins") == "../../../../outside"  # out of both: as it is
+    assert (libs / "libfake.so.1").read_bytes() == b"ELF"
+    assert not (libs / sysroot.PARTIAL).exists()
+    assert untouched(outside)
+    plain, _, _, _ = laid_out(tmp_path / "plain")
+    assert os.readlink(plain / ARCH / "libboard.so") == "libboard.so.1"  # not without
+
+
+def test_cmake_paths_point_at_what_the_sysroot_has(tmp_path: Path, dpkg_deb):
+    new, final, _, outside = laid_out(tmp_path, cmake_paths=True)
+    config = new / ARCH / "cmake" / "fake"
+    assert (config / "fakeConfig.cmake").read_text() == (
+        f'set(FAKE_ROOT "{final}/usr")\n'
+        f'set(FAKE_LIBS "{final}/{ARCH}/libfake.so.1;/{ARCH}/libboard.so.1")\n'
+        f"set(FAKE_DEV {final}/{ARCH}/libfake.so)\n"
+        f'set(FAKE_INCLUDE "{final}/usr/include/")\n'
+        'set(FAKE_HINT "/usr/include/ni")\n'
+        f'set(FAKE_AWAY "/{ARCH}/plugins/secret")\n'
+        'get_filename_component(_P "${CMAKE_CURRENT_LIST_DIR}/../../usr" ABSOLUTE)\n'
+        'set(_I "${_IMPORT_PREFIX}/usr/include")\n'
+        'set(FAKE_FLAGS "-I/usr/include")\n'
+        'set(FAKE_OTHER "/usrfoo" "/opt/x")\n'
+    )
+    assert stat_mode(config / "fakeConfig.cmake") == 0o640
+    assert os.readlink(config / "link.cmake") == "fakeConfig.cmake"
+    assert (config / "fakeConfig.cmake.in").read_bytes() == b'set(FAKE_ROOT "/usr")\n'
+    assert (new / ARCH / "pkgconfig" / "fake.pc").read_text() == f"prefix={final}/usr\n"
+    assert sorted(os.listdir(config)) == ["fakeConfig.cmake", "fakeConfig.cmake.in", "link.cmake"]
+    assert untouched(outside)
+    plain, _, _, _ = laid_out(tmp_path / "plain")
+    assert (plain / ARCH / "cmake" / "fake" / "fakeConfig.cmake").read_text() == CMAKE
+
+
+def test_board_libs_links_the_boards_files_the_sysroot_lacks(tmp_path: Path, dpkg_deb):
+    new, _, root, outside = laid_out(tmp_path, board_libs=f"/{ARCH}")
+    libs, board = new / ARCH, root / ARCH
+    assert os.readlink(libs / "libboard.so.1") == str(board / "libboard.so.1")
+    assert os.readlink(libs / "libchain.so.1.2") == str(board / "libchain.so.1.2")
+    plug = "qt5/plugins/x/libplug.so"
+    assert os.readlink(libs / plug) == str(board / plug)  # in a subfolder, made for it
+    assert not (libs / "qt5").is_symlink() and not (libs / "qt5/plugins/x").is_symlink()
+    assert os.readlink(libs / "libdir") == str(board / "libdir")  # a link to a folder, linked
+    assert (libs / "libfake.so.1").read_bytes() == b"ELF"  # the sysroot's own stays
+    assert os.readlink(libs / "libboard.so") == "libboard.so.1"  # its links too
+    assert sorted(os.listdir(libs / "cmake")) == ["fake"]  # not the board's CMake configs
+    assert not (libs / "libout.so.1").is_symlink()  # the board's leads out of it
+    assert os.readlink(libs / "plugins") == "../../../../outside"  # not through a link out
+    assert untouched(outside)
+    missing, _, _, _ = laid_out(tmp_path / "missing", board_libs="/usr/lib/nothing")
+    assert not (missing / "usr/lib/nothing").exists()  # a folder the board lacks: nothing
+
+
+@pytest.mark.parametrize(
+    ("root_in", "folder"),
+    [("top", "/sysroot.new"), ("top", "/sysroot.new/usr"), ("tmp", "/board")],
+)
+def test_board_libs_that_meet_the_sysroot_are_refused(tmp_path: Path, dpkg_deb, root_in, folder):
+    """A board folder that holds the tree (or lies in it) would be walked while it is linked
+    into: refused before any link is made."""
+    new, final, outside = tree_in(tmp_path)
+    root = new.parent if root_in == "top" else new.parent.parent
+    package = deb(tmp_path / "debs", "a.deb", {"usr": None, "usr/lib": None})
+    with pytest.raises(sysroot.Refused, match=f"--board-libs {folder} is .* which meets the tree"):
+        sysroot.unpack(str(new), final, [package], board_libs=folder, root=str(root))
+    assert links_in(new) == {} and sorted(os.listdir(new)) == ["usr"]
+    assert untouched(outside)
+
+
+def test_the_links_made_point_into_the_sysroot_or_the_board_root(tmp_path: Path, dpkg_deb):
+    """Every link the options make or change resolves into the tree or into the board's root."""
+    options = {"board_links": True, "cmake_paths": True, "board_libs": f"/{ARCH}"}
+    new, _, root, outside = laid_out(tmp_path / "laid", **options)
+    plain, _, _, _ = laid_out(tmp_path / "plain")
+    before, after = links_in(plain), links_in(new)
+    made = {path for path, target in after.items() if before.get(path) != target}
+    assert len(made) > 5
+    for path in made:
+        real = os.path.realpath(new / path)
+        assert real.startswith((f"{new}/", f"{root}/")), (path, after[path], real)
+    assert untouched(outside)
+
+
+def test_the_script_reads_its_options(tmp_path: Path, dpkg_deb, capsys):
+    new, final, outside = tree_in(tmp_path)
+    root = board_root(new.parent)
+    package = deb(tmp_path / "debs", "a.deb", {"usr": None, "usr/lib": None, ARCH: None})
+    options = ["--board-links", "--cmake-paths", "--board-libs", f"/{ARCH}"]
+    assert sysroot.main([*options, str(new), final, package], root=str(root)) == 0
+    assert os.readlink(new / ARCH / "libboard.so.1") == str(root / ARCH / "libboard.so.1")
+    out = capsys.readouterr().out
+    assert "pointed 0 links at the board's files" in out and "rewrote 0 CMake files" in out
+    assert f"linked 6 of the board's files in /{ARCH} into the tree" in out
+    for wrong in (["--other"], ["--board-libs"], ["--board-links", str(new), final]):
+        assert sysroot.main(wrong, root=str(root)) == 2
+        assert "sima-demo: usage: python3 - [--board-links]" in capsys.readouterr().err
+    assert sysroot.main(["--board-libs", ARCH, str(new), final, package], root=str(root)) == 1
+    assert "--board-libs usr/lib/aarch64-linux-gnu is no absolute" in capsys.readouterr().err
+    assert untouched(outside)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        ".",
+        "..",
+        "",
+        "relative/x",
+        "{tree}",
+        "{tree}/",
+        "{tree}/..",
+        "{tree}/usr/..",
+        "{tree}/usr/.",
+        "{tree}/../x",
+        "{tree}/usr/../x",
+        "{tree}/link/x",
+        "{tree}x/y",
+        "{tree}/.",
+    ],
+)
+def test_the_script_makes_and_replaces_entries_only_in_its_own_folders(tmp_path: Path, path):
+    """The check before every link the options make or replace, on plain paths: never the tree
+    itself or anything out of it, nor through a symlink."""
+    tree = Path(os.path.realpath(tmp_path)) / "tree"
+    (tree / "usr").mkdir(parents=True)
+    (tree / "link").symlink_to("usr")
+    assert not sysroot._replaceable(str(tree), path.format(tree=tree))
+    assert sysroot._replaceable(str(tree), f"{tree}/usr/x")
+    assert sysroot._replaceable(str(tree), f"{tree}/x")
+
+
+def test_the_script_replaces_nothing_but_a_symlink(tmp_path: Path):
+    tree = Path(os.path.realpath(tmp_path)) / "tree"
+    (tree / "folder").mkdir(parents=True)
+    (tree / "file").write_bytes(b"file")
+    for name in ("file", "folder", "missing"):
+        with pytest.raises(sysroot.Refused, match="no symlink in the tree"):
+            sysroot._relink(str(tree), str(tree / name), "/elsewhere")
+    with pytest.raises(sysroot.Refused, match="out of the tree"):
+        sysroot._link(str(tree), str(tree / "folder" / ".."), "/elsewhere")
+    assert (tree / "file").read_bytes() == b"file" and os.listdir(tree / "folder") == []
+    assert sorted(os.listdir(tree)) == ["file", "folder"]
+
+
+def test_the_script_refuses_slash_as_its_tree_and_a_board_root_not_a_real_folder(tmp_path: Path):
+    """The checks alone, on plain paths: no unpacking reaches them here."""
+    with pytest.raises(sysroot.Refused, match="not a real folder"):
+        sysroot.check_tree("/")
+    real = Path(os.path.realpath(tmp_path)) / "root"
+    real.mkdir()
+    (real.parent / "linked").symlink_to(real)
+    for root in ("relative", str(real.parent / "linked"), str(real / "missing")):
+        with pytest.raises(sysroot.Refused, match="board's root .* is not a real folder"):
+            sysroot.check_root(root)
+    sysroot.check_root(str(real))
+
+
+def layout_script(tmp_path: Path, monkeypatch, **options) -> str:
+    """The long command of the step with `options`."""
+    step = unpacked_step(**options)
+    fake = FakeBoard()
+    fetched(fake, A, B)
+    ctx = context(tmp_path, step, fake)
+    runs = recording(monkeypatch, ctx)
+    step.fix(ctx)
+    return runs[0][1]
+
+
+def test_options_change_the_stamp(tmp_path: Path, monkeypatch):
+    variants = [
+        {},
+        {"board_links": True},
+        {"cmake_paths": True},
+        {"board_libs": f"/{ARCH}"},
+        {"board_libs": "/usr/lib/other"},
+        {"board_links": True, "cmake_paths": True, "board_libs": f"/{ARCH}"},
+    ]
+    scripts = [layout_script(tmp_path / str(i), monkeypatch, **v) for i, v in enumerate(variants)]
+    stamps = [script.splitlines()[0].split()[-1] for script in scripts]
+    assert len(set(stamps)) == len(variants)
+    assert stamps[0] == stamp_of(A, B)  # without options: the stamp it had before them
+    for script, stamp in zip(scripts, stamps, strict=True):
+        assert script.endswith(f" && {stamp_write(stamp)}")
+    every = f"python3 - --board-links --cmake-paths --board-libs /{ARCH} {NEW} {OUT} {PATHS} "
+    assert every in scripts[-1]
+    assert f"python3 - {NEW} {OUT} {PATHS} " in scripts[0]
+    step = unpacked_step(board_links=True)
+    fake = FakeBoard()
+    fake.on(f"cat -- {STAMP}", stdout=f"{stamps[0]}\n")
+    problem = step.check(context(tmp_path / "check", step, fake))
+    assert problem is not None and problem.state == "outdated"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"board_libs": "usr/lib"},
+        {"board_libs": ""},
+        {"board_libs": "/"},
+        {"board_libs": "/usr/lib/"},
+        {"board_libs": "/usr/../lib"},
+        {"board_libs": "/usr/./lib"},
+        {"board_libs": 5},
+        {"board_links": "yes"},
+        {"cmake_paths": 1},
+    ],
+)
+def test_the_layout_options_are_checked_when_the_step_is_made(options):
+    with pytest.raises(ValueError, match="board_libs is an absolute folder|is True or False"):
+        unpacked_step(**options)
+
+
 def board_run(
-    tmp_path: Path, *, stale: bytes | None = None, old: bytes | None = None
+    tmp_path: Path, *, stale: bytes | None = None, old: bytes | None = None, **options
 ) -> tuple[int, list[str], str, Path]:
     """The step's long command, run by bash in tmp_path through `run_board_command`: the board
     folder in tmp_path, the `rm` of its three guarded deletes (`.new`, and `.old` twice in the
     swap) recorded (nothing deleted), a stub dpkg-deb and this host's python3. With `stale`, a
     `.new` an earlier run left holds a file of it; with `old`, the folder is there already and
-    holds a file of it. Returns the status, the recorded deletes, stderr and the board's demo
-    folder."""
+    holds a file of it. `options` are the step's. Returns the status, the recorded deletes,
+    stderr and the board's demo folder."""
     home = Path(os.path.realpath(tmp_path)) / "board" / "home" / "sima"
     root = home / "sima-demo" / "d"
-    built = deb(tmp_path / "built", "ros-x_1.0_arm64.deb", {"usr": None, "usr/x": "/usr"})
+    entries = {"usr": None, "usr/x": "/usr", "usr/c.cmake": b'set(R "/usr")\n'}
+    built = deb(tmp_path / "built", "ros-x_1.0_arm64.deb", entries)
     data = Path(built).read_bytes()
     pin = Pinned(f"{ORIGIN}/ros-x_1.0_arm64.deb", hashlib.sha256(data).hexdigest())
     (root / "downloads" / pin.sha256).mkdir(parents=True)
@@ -918,7 +1229,7 @@ def board_run(
     if old is not None:  # the old folder's stamp, as the run that made it wrote it
         (root / ".stamps").mkdir()
         (root / ".stamps" / "sysroot.sha256").write_text("0" * 64 + "\n")
-    step = debs_unpacked("sysroot", [pin], "sysroot", readme="Sysroot")
+    step = debs_unpacked("sysroot", [pin], "sysroot", readme="Sysroot", **options)
     fake = FakeBoard(home=str(home))
     fetched(fake, pin)
     ctx = context(tmp_path, step, fake)
@@ -962,6 +1273,18 @@ def test_the_board_runs_the_whole_sequence_as_the_step_sends_it(tmp_path: Path):
     value = inputs_hash({"debs": pin_sum, "_sysroot.py": script})
     assert stamp_on(root) == f"{value}\n"
     assert sorted(os.listdir(root / ".stamps")) == ["sysroot.sha256"]  # no partial left
+
+
+def test_the_board_runs_the_script_with_the_steps_options(tmp_path: Path):
+    """The options reach the script through the long command (CMake files only: the others
+    would read this host's own `/` as the board's)."""
+    status, _, stderr, root = board_run(tmp_path, cmake_paths=True)
+    out = root / "trees" / "sysroot"
+    assert status == 0, stderr
+    assert (out / "usr" / "c.cmake").read_text() == f'set(R "{out}/usr")\n'
+    plain, _, stderr, root = board_run(tmp_path / "plain")
+    assert plain == 0, stderr
+    assert (root / "trees" / "sysroot" / "usr" / "c.cmake").read_text() == 'set(R "/usr")\n'
 
 
 def test_the_swap_replaces_the_old_folder_then_the_stamp_is_written(tmp_path: Path):
