@@ -649,8 +649,9 @@ def board_remove_files_command(
 
     `folder` gets the string checks of `check_board_path` against `root` (strictly inside it,
     with `home` the board user's home), and each name must be one file name: not empty, `.` or
-    `..`, without `/` or a NUL byte, not starting with `-`; at least one is given. Else
-    UnsafeDelete, before any text is made."""
+    `..`, without `/` or a NUL byte; at least one is given. Else UnsafeDelete, before any text is
+    made. A name may start with `-` (a part's name may): every path `rm` gets is absolute and
+    follows `--`, so none reads as an option."""
     checked = check_board_path(folder, root, home=home)
     if isinstance(names, str):
         raise UnsafeDelete(f"refusing to remove files in {checked!r}: no list of names ({names!r})")
@@ -658,13 +659,7 @@ def board_remove_files_command(
     if not names:
         raise UnsafeDelete(f"refusing to remove files in {checked!r}: no list of names ({names!r})")
     for name in names:
-        if (
-            not isinstance(name, str)
-            or name in ("", ".", "..")
-            or "/" in name
-            or "\0" in name
-            or name.startswith("-")
-        ):
+        if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\0" in name:
             raise UnsafeDelete(
                 f"refusing to remove files in {checked!r}: {name!r} is not one file name"
             )

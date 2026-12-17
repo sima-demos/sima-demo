@@ -372,24 +372,26 @@ def test_command_start_marks_the_part_and_runs_it_detached_in_the_state_folder(t
     assert text.endswith(f" >> {state}/logs/web.log 2>&1 < /dev/null")
 
 
-def test_log_rotated_at_start(tmp_path):
+@pytest.mark.parametrize("name", ["web", "-web"])
+def test_log_rotated_at_start(tmp_path, name: str):
     """Each start begins the part's log anew: the log before moves to `<log>.1`, replacing an
-    older one. Run in tmp_path, on the test's own files."""
-    ctx = copy_context(Demo("cats", parts=[web_part()], steps=[]), tmp_path)
-    part = Part("web", "board", Command("echo this run"))
+    older one, also for a part whose name starts with `-`. Run in tmp_path, on the test's own
+    files."""
+    part = Part(name, "board", Command("echo this run"))
+    ctx = copy_context(Demo("cats", parts=[part], steps=[]), tmp_path)
     logs = tmp_path / "board" / "state" / "logs"
     logs.mkdir(parents=True)
-    (logs / "web.log").write_text("1 the run before\n")
-    (logs / "web.log.1").write_text("1 the run before that\n")
+    (logs / f"{name}.log").write_text("1 the run before\n")
+    (logs / f"{name}.log.1").write_text("1 the run before that\n")
     instance = local_instance()
 
     run_detached(start_command(ctx, part, instance, {}, started=STARTED), tmp_path)
 
-    [line] = wait_for(logs / "web.log", 1)
-    wait_gone(instance, "web")
+    [line] = wait_for(logs / f"{name}.log", 1)
+    wait_gone(instance, name)
     assert line.endswith(" this run")
-    assert (logs / "web.log.1").read_text() == "1 the run before\n"
-    assert sorted(os.listdir(logs)) == ["web.log", "web.log.1"]
+    assert (logs / f"{name}.log.1").read_text() == "1 the run before\n"
+    assert sorted(os.listdir(logs)) == [f"{name}.log", f"{name}.log.1"]
 
 
 def test_the_apps_log_starts_anew_before_its_header(tmp_path):

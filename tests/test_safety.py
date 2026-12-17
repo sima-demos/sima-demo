@@ -1365,11 +1365,20 @@ def test_board_remove_files_command_refuses_a_folder_not_strictly_inside_the_roo
 
 @pytest.mark.parametrize(
     "names",
-    [[], "a.part", [""], ["."], [".."], ["a/b"], ["../a"], ["-rf"], ["a\0b"], ["a.part", 3]],
+    [[], "a.part", [""], ["."], [".."], ["a/b"], ["../a"], ["a\0b"], ["a.part", 3]],
 )
 def test_board_remove_files_command_refuses_anything_but_file_names(names):
     with pytest.raises(UnsafeDelete):
         board_remove_files_command(BOARD_FOLDER, names, BOARD_ROOT, home=BOARD_HOME)
+
+
+def test_board_remove_files_command_takes_a_name_starting_with_a_dash_as_a_file():
+    """`-rf` is a file name too: its path is absolute and follows `--`, so rm reads no option."""
+    command = board_remove_files_command(
+        BOARD_FOLDER, ["-rf", "-web.log.1"], BOARD_ROOT, home=BOARD_HOME
+    )
+    assert command.count("rm ") == 1
+    assert f"&& rm -f -- {BOARD_FOLDER}/-rf {BOARD_FOLDER}/-web.log.1; else " in command
 
 
 def test_board_remove_files_command_reads_names_once():
@@ -1423,7 +1432,6 @@ BOARD_LOGS = f"{BOARD_ROOT}/state/logs"
         f"{BOARD_ROOT}/state/../logs/web.log",
         f"{BOARD_ROOT}/state/logs/..",
         "state/logs/web.log",  # relative
-        f"{BOARD_LOGS}/-web.log",  # its `.1` would be no file name rm -f takes
         f"{BOARD_LOGS}/we\0b.log",
     ],
 )
@@ -1492,6 +1500,21 @@ def test_board_rotate_file_command_run_in_tmp_path(tmp_path: Path, shell: str, t
     status, calls, moved, stderr = run_rotation(tmp_path, command, home, shell)
     assert (status, calls, stderr) == (0, [f"PATH rm -f -- {log}.1"], "")
     assert moved == ([] if there == "none" else [f"mv -f -T -- {log} {log}.1"])
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_board_rotate_file_command_of_a_name_starting_with_a_dash(tmp_path: Path, shell: str):
+    """A part named `-web` (a part name may start with `-`): its older log is removed and its
+    log moved by absolute paths after `--` (both recorded, not run), so neither reads as an
+    option."""
+    top, home, root, logs = rotation_world(tmp_path)
+    log = logs / "-web.log"
+    log.write_text("1 the run before\n")
+    (logs / "-web.log.1").write_text("1 the run before that\n")
+    command = board_rotate_file_command(str(log), str(root), home=str(home))
+    status, calls, moved, stderr = run_rotation(tmp_path, command, home, shell)
+    assert (status, calls, stderr) == (0, [f"PATH rm -f -- {log}.1"], "")
+    assert moved == [f"mv -f -T -- {log} {log}.1"]
 
 
 @pytest.mark.parametrize("shell", SHELLS)
