@@ -20,7 +20,7 @@ from pathlib import Path
 from sima_demo.context import Context
 from sima_demo.errors import Failed
 from sima_demo.lifecycle import Placed, crash_loop_reason, liveness
-from sima_demo.parts import LogLines
+from sima_demo.parts import LogLines, rendered_ready
 from sima_demo.readiness import log_state
 from sima_demo.remote import BoardUnreachable, CommandFailed
 from sima_demo.state import StateError, save_own
@@ -248,7 +248,7 @@ class PartCheck:
         part = self.placed.part
         live = liveness(self.placed)
         restarts, crash, waiting = live.restarts, None, []
-        for index, spec in enumerate(part.ready):
+        for index, spec in enumerate(rendered_ready(self.placed.ctx, part)):
             if not isinstance(spec, LogLines):
                 continue
             lines, processes, now = live.reads[index]  # now: the part's machine's clock (R13)

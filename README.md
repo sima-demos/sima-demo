@@ -216,21 +216,26 @@ demo = Demo(
 )
 ```
 
-`Part(name, where, run, ready=(), timeout_s=120, stop=Stop(), max_restarts=0)`: a part runs on
-the host (`HOST`) or on a role's board (`where`), and `run` is a `PythonApp(module)` (a board app,
-as `Demo(name, app)` has it), a `Command` (any long-running bash text, on the host or a board; its
-log lines carry the epoch second they were written at) or a `Container` (a Docker container on the
-host, named `<demo>-<part>` and labelled with the demo, the up and its configuration; its image
-must be on the host, which the demo's setup sees to, with a `docker_image` step for instance).
+`Part(name, where, run, ready=(), timeout_s=120, stop=Stop(), max_restarts=0, settings=None)`: a
+part runs on the host (`HOST`) or on a role's board (`where`), and `run` is a `PythonApp(module)`
+(a board app, as `Demo(name, app)` has it), a `Command` (any long-running bash text, on the host
+or a board; its log lines carry the epoch second they were written at) or a `Container` (a Docker
+container on the host, named `<demo>-<part>` and labelled with the demo, the up and its
+configuration; its image must be on the host, which the demo's setup sees to, with a
+`docker_image` step for instance).
 `Command(shell, env=None)` and `Container(image, command, mounts=(), env=None, network="host",
 ipc=None, user=None)` take their texts, image, command and mounts as values or as functions of the
 context; a mount is `(host path, container path, read-only)` and `user="host"` runs the container
-as the host user's `uid:gid`. Every process of a part carries `up`'s mark and the part's name in
+as the host user's `uid:gid`. A container's `env` reaches `docker run` as names only (`-e NAME`,
+the value in the docker client's environment), except `HOME` and `PATH`, which are no secrets and
+go on its command line as `-e NAME=value` (the client keeps its own); it cannot set `DOCKER_*` or
+`LD_*`, which the client reads. Every process of a part carries `up`'s mark and the part's name in
 its environment, which is how `down` and `status` find it; no pid file is trusted.
 
 A part is ready when all of its `ready` checks are: `PageHealth()` (the page's `/api/health`, only
-on the page's part), `Http(port, path="/", ok=(200,))` (a GET on the board's address, or
-`localhost` for a host part), `LogLines(nodes, hold_s=3, deaths=2, window_s=60, started=,
+on the page's part), `Http(port, path="/", ok=(200,), host="localhost")` (a GET on `host`, where
+`localhost` is the part's own machine: this host for a host part, the board's address for a board
+part), `LogLines(nodes, hold_s=3, deaths=2, window_s=60, started=,
 died=)` (each `Node(name, process, ready)`'s ready line, a regex, after its last start in the
 part's log, staying so for `hold_s`; more than `deaths` process deaths in `window_s` is a crash
 loop, which fails `up` at once; `started` and `died` are the regexes of a start and a death,
@@ -239,10 +244,24 @@ waits up to the part's `timeout_s` and says every 15 s what it still waits for. 
 with the signals of its `stop` (`Stop(signals=(("TERM", 30),))`, each a signal and its wait),
 then `KILL`; a container with `docker stop -t` of the waits' sum, then it is removed.
 
+A part's `timeout_s`, an `Http`'s `port` and `host`, a `LogLines`' `nodes` and the `Page`'s `port`
+may be functions of the context instead of values, for what the settings decide
+(`Http(lambda ctx: int(ctx.settings["port"]))`, a node list that leaves out the nodes a setting
+turns off). Each is called once per context, its result checked as a value is; a mistake in it is
+one line naming it (`the demo's part gateway's Http port: KeyError: 'port'`), and `up` meets it
+before it starts or stops anything.
+
 `up` keeps a running part whose fingerprint is unchanged: what it runs (its command, image and the
-image's id, mounts), its env, every setting and the copied checkout. A changed part is started
-again, and so is every part after it. The record (`.demo/up.json`) has each part before it starts,
-so `down` finds whatever did.
+image's id, mounts), its env, its settings and the copied checkout. Its settings are every setting,
+or only those it names in `settings` (`settings=("rate",)`; each a setting of the demo, else
+`Demo` raises ValueError): a part that names its settings is not restarted when another one
+changes. Name every setting the part reads, its readiness and timeout included: what its command
+and env render is in the fingerprint anyway, its readiness is not. A part whose fingerprint did not change keeps running wherever it is in the order; only
+the changed ones are stopped (the last first) and started again in their place, each once the part
+before it is ready, and `up` waits for the kept ones to be ready in their place too. They share
+the up's mark. When a part fails to start or to get ready, or a kept one is not ready, `up` stops
+the parts it started in that run, the last first; the kept parts run on and stay recorded. The
+record (`.demo/up.json`) has each part before it starts, so `down` finds whatever did.
 
 The page of a host part is `http://localhost:<port>`; of a board part, the board's address. `status`
 prints, for example:

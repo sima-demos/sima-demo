@@ -284,8 +284,14 @@ class FakeDocker:
             if flag == "--label":
                 key, _, label = value.partition("=")
                 labels[key] = label
-        names = [value for flag, value in zip(rest, rest[1:], strict=False) if flag == "-e"]
-        forwarded = {key: env[key] for key in names if key in env}  # as the docker CLI does
+        forwarded = {}  # as the docker CLI does: NAME=value as given, NAME from its environment
+        for flag, value in zip(rest, rest[1:], strict=False):
+            if flag == "-e":
+                key, given, literal = value.partition("=")
+                if given:
+                    forwarded[key] = literal
+                elif key in env:
+                    forwarded[key] = env[key]
         image = self._image(rest)
         self.containers[name] = FakeContainer(
             name,

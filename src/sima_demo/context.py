@@ -307,6 +307,9 @@ class Context:
             self.layout = self._layouts[self.role]
         self._roles = {self.role: self}  # every role's context, shared with them
         self._asking_board_folders = False  # the demo's board_folders runs (board_roots)
+        # What `evaluated` got from each function of the demo: id -> (the function, its value).
+        # The function is kept so that its id names no other while this context lives.
+        self._evaluated: dict[int, tuple[object, object]] = {}
 
     def for_role(self, role: str) -> Context:
         """The context of `role`: the same host, settings, setup and recorded layouts, made on
@@ -383,6 +386,18 @@ class Context:
         except ValueError as error:
             raise StepFailed(f"the demo's python: {error}") from error
 
+    def evaluated[T](self, value: T | Callable[[Context], T], what: str) -> T:
+        """`value`, or, when it is a function of the context, what it gives for this context:
+        called once per context (a later call gives the same), under `demo_code(what)`, so a
+        mistake in it is one line naming `what` ("part web's Http port")."""
+        if not callable(value):
+            return value
+        key = id(value)
+        if key not in self._evaluated:
+            with demo_code(what):
+                self._evaluated[key] = (value, value(self))
+        return self._evaluated[key][1]
+
     @property
     def host_state(self) -> Path:
         """The checkout's `.demo` on the host."""
@@ -390,13 +405,16 @@ class Context:
 
     @property
     def _page_origin(self) -> str:
-        """The page's scheme, host and port: on the board of its part's role, or on this host
-        (`localhost`) for a host part; `https://` when the demo has a certificate of its own."""
+        """The page's scheme, host and port (`parts.page_port`): on the board of its part's role,
+        or on this host (`localhost`) for a host part; `https://` when the demo has a
+        certificate of its own."""
+        from sima_demo.parts import page_port  # parts needs this module
+
         page = self.demo.page
         scheme = "https" if page.cert is not None else "http"
         part = next(part for part in self.demo.parts if part.name == page.part)
         where = "localhost" if part.where == HOST else self.for_role(part.where).board.address
-        return f"{scheme}://{url_host(where)}:{page.port}"
+        return f"{scheme}://{url_host(where)}:{page_port(self)}"
 
     @property
     def page_url(self) -> str | None:

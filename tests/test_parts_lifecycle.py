@@ -6,6 +6,7 @@ host's Docker a FakeDocker (tests/stack_world.py); waits take no real time and n
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,7 +24,19 @@ from stack_world import (
     stack_demo,
 )
 
-from sima_demo import HOST, Command, Demo, Http, LogLines, Page, Part, Stop, lifecycle
+from sima_demo import (
+    HOST,
+    Command,
+    Container,
+    Demo,
+    Http,
+    LogLines,
+    Node,
+    Page,
+    Part,
+    Stop,
+    lifecycle,
+)
 from sima_demo.boards import Board
 from sima_demo.readiness import SECTION
 from sima_demo.safety import UnsafeDelete
@@ -128,9 +141,7 @@ def test_a_changed_board_part_restarts_it_and_keeps_the_host_part(world: World):
     world.events.clear()
     result = world.run(demo, "up")
     assert result.code == 0, result.out + result.err
-    assert "the part stack changed since up started it: stopping the parts from stack on" in (
-        result.lines
-    )
+    assert "the part stack changed since up started it: restarting it" in result.lines
     assert world.events == ["stop stack (-INT)", "start stack"]
     assert load_up(world.up_file).instance == instance  # the laptop keeps its mark
     assert "rviz:=false" in world.started[-1] and f"DEMO_INSTANCE={instance} " in world.started[-1]
@@ -150,6 +161,195 @@ def test_a_failed_restart_keeps_the_parts_that_ran_on_with_their_mark(world: Wor
     laptop = world.docker.containers[CONTAINER]
     assert laptop.running and laptop.labels["sima-demo.instance"] == instance
     assert world.processes == {}  # the stack it started is stopped again
+
+
+def subset_demo() -> Demo:
+    """The stack demo whose laptop reads the setting `scene` only and whose stack `rate` only."""
+    laptop, stack = stack_demo().parts
+    return Demo(
+        "stack-demo",
+        parts=[replace(laptop, settings=("scene",)), replace(stack, settings=("rate",))],
+        page=Page("laptop", 8090),
+        settings={"rate": "10", "scene": "a"},
+        steps=[],
+    )
+
+
+def test_unchanged_first_part_keeps_running_when_second_changes(world: World):
+    demo = subset_demo()
+    assert world.run(demo, "up").code == 0
+    instance, laptop = load_up(world.up_file).instance, world.docker.containers[CONTAINER].id
+    world.events.clear()
+    result = world.run(demo, "up", "--set", "rate=20")
+    assert result.code == 0, result.out + result.err
+    assert result.lines == [
+        "the settings of the part stack changed since up started it: restarting it",
+        "started the part stack on 192.0.2.68",
+        f"the demo is up: {PAGE}",
+    ]
+    assert world.events == ["stop stack (-INT)", "start stack"]
+    assert world.docker.containers[CONTAINER].id == laptop
+    record = load_up(world.up_file)
+    assert record.instance == instance and record.settings == {"rate": "20", "scene": "a"}
+    assert world.recorded() == BOTH
+
+
+def test_a_changed_first_part_restarts_alone_and_the_second_keeps_running(world: World):
+    demo = subset_demo()
+    assert world.run(demo, "up").code == 0
+    instance = load_up(world.up_file).instance
+    world.events.clear()
+    result = world.run(demo, "up", "--set", "scene=b")
+    assert result.code == 0, result.out + result.err
+    assert result.lines == [
+        "the settings of the part laptop changed since up started it: restarting it",
+        "started the part laptop on this host",
+        f"the demo is up: {PAGE}",
+    ]
+    assert world.events == ["docker stop", "docker run"]  # the stack runs on, untouched
+    assert len(world.started) == 1 and world.instance == instance
+    assert world.docker.containers[CONTAINER].labels["sima-demo.instance"] == instance
+    assert world.recorded() == BOTH  # in the demo's order
+    world.events.clear()
+    assert world.run(demo, "up").code == 0 and world.events == []  # both keep running
+
+
+def test_a_failed_restart_stops_only_what_this_up_started(world: World):
+    """The laptop restarts and never gets ready: the rollback stops it, and the stack, which
+    this up did not start, runs on and stays recorded."""
+    demo = subset_demo()
+    assert world.run(demo, "up").code == 0
+    instance = load_up(world.up_file).instance
+    world.events.clear()
+    host = world.host()
+    host.http_status = lambda url: None
+    result = world.run(demo, "up", "--set", "scene=b", host=host)
+    assert result.code == 5, result.out + result.err
+    assert "stopping what this up started: laptop" in result.err
+    assert world.events == ["docker stop", "docker run", "docker stop"]
+    assert world.processes and world.instance == instance
+    assert world.recorded() == [("stack", "board", None)]
+    assert load_up(world.up_file).instance == instance
+
+
+def test_a_kept_part_failing_after_a_restart_rolls_back_the_restarted_one(world: World):
+    """The stack keeps running but is in a crash loop when up waits for it after restarting
+    the laptop: up fails and stops the laptop it started, not the stack."""
+    demo = subset_demo()
+    assert world.run(demo, "up").code == 0
+    for _ in range(3):
+        world.say("[ERROR] [planner-1]: process has died [pid 5001, exit code -11]")
+    world.events.clear()
+    result = world.run(demo, "up", "--set", "scene=b")
+    assert result.code == 5, result.out + result.err
+    assert "the part stack is in a crash loop" in result.err
+    assert "stopping what this up started: laptop" in result.err
+    assert world.events == ["docker stop", "docker run", "docker stop"]
+    assert world.processes and world.recorded() == [("stack", "board", None)]
+
+
+def test_http_host_and_port_from_settings(world: World):
+    """An Http's port and host and the page's port from the settings, each function called once
+    in the context: the GET goes there, the page and DEMO_PORT follow."""
+    calls = []
+
+    def port(ctx) -> int:
+        calls.append(ctx.role)
+        return int(ctx.settings["port"])
+
+    laptop = Part(
+        "laptop",
+        HOST,
+        Container(IMAGE, ["gateway"]),
+        ready=(Http(port, host=lambda ctx: ctx.settings["bind"], ok=(200, 503)),),
+    )
+    demo = Demo(
+        "stack-demo",
+        parts=[laptop],
+        page=Page("laptop", port),
+        settings={"port": "8090", "bind": "127.0.0.1"},
+        steps=[],
+    )
+    host, asked = world.host(), []
+    host.http_status = lambda url: asked.append(url) or 503
+    result = world.run(demo, "up", "--set", "port=8091", "--set", "bind=127.0.0.2", host=host)
+    assert result.code == 0, result.out + result.err
+    assert result.lines[-1] == "the demo is up: http://localhost:8091"
+    assert asked == ["http://127.0.0.2:8091/"]
+    assert world.docker.containers[CONTAINER].env["DEMO_PORT"] == "8091"
+    assert calls == ["board"]  # once in up's context, for the check and the page
+
+
+def test_an_http_check_asks_its_host_and_localhost_is_the_parts_own_machine(tmp_path: Path):
+    check = Http(8091, "/health", host="fe80::7%eth1")
+    on_board = Demo("web", parts=[Part("web", "board", Command("serve"), ready=(check,))], steps=[])
+    placed = lifecycle.Placed(on_board.parts[0], make_context(on_board, tmp_path / "web"), "i")
+    assert placed.http_url(check) == "http://[fe80::7%25eth1]:8091/health"
+    assert placed.http_url(Http(8091)) == "http://192.0.2.10:8091/"  # localhost: its board
+
+
+def test_a_mistake_in_a_readiness_function_is_one_line_before_anything_starts(world: World):
+    laptop, stack = stack_demo().parts
+    broken = replace(laptop, ready=(Http(lambda ctx: ctx.settings["port"]),))
+    demo = Demo("stack-demo", parts=[broken, stack], page=Page("laptop", 8090), steps=[])
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert result.err == "demo.py: the demo's part laptop's Http port: KeyError: 'port'\n"
+    assert world.events == [] and not world.up_file.exists()
+    wrong = replace(laptop, ready=(Http(lambda ctx: "8090"),))
+    demo = Demo("stack-demo", parts=[wrong, stack], page=Page("laptop", 8090), steps=[])
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert result.err == (
+        "demo.py: the part laptop's readiness: Http's port is a port from 1 to 65535, not '8090'\n"
+    )
+
+
+def test_timeout_from_settings(world: World):
+    laptop, stack = stack_demo().parts
+    waits = replace(
+        stack,
+        ready=(LogLines((*NODES, Node("map", r"map_node", r"map ready"))),),
+        timeout_s=lambda ctx: float(ctx.settings["stack_wait_s"]),
+    )
+    demo = Demo(
+        "stack-demo",
+        parts=[laptop, waits],
+        page=Page("laptop", 8090),
+        settings={"stack_wait_s": "300"},
+        steps=[],
+    )
+    result = world.run(demo, "up", "--set", "stack_wait_s=42")
+    assert result.code == 5
+    assert (
+        "the part stack gave no result in 42 s (waiting for the nodes map): ./demo.py logs stack"
+    ) in result.err
+    assert 42 <= world.clock.slept < 300
+
+
+def test_lognodes_from_settings(world: World):
+    laptop, stack = stack_demo().parts
+    watched = replace(
+        stack,
+        ready=(
+            LogLines(
+                lambda ctx: [node for node in NODES if node.name in ctx.settings["nodes"].split()]
+            ),
+        ),
+    )
+    demo = Demo(
+        "stack-demo",
+        parts=[laptop, watched],
+        page=Page("laptop", 8090),
+        settings={"nodes": "planner"},
+        steps=[],
+    )
+    assert world.run(demo, "up").code == 0
+    status = world.run(demo, "status")
+    assert "  planner  OK" in status.lines and not any("control" in x for x in status.lines)
+    assert world.run(demo, "up", "--set", "nodes=planner control").code == 0
+    nodes = [line.split()[0] for line in world.run(demo, "status").lines if line.startswith("  ")]
+    assert nodes == ["planner", "control"]
 
 
 def test_board_part_crash_loop_stops_the_container_again_exit_5(world: World):

@@ -57,11 +57,13 @@ DEMO_LABEL = "sima-demo.demo"  # the demo that made a container: only its own ar
 INSTANCE_LABEL = "sima-demo.instance"
 FINGERPRINT_LABEL = "sima-demo.fingerprint"
 # What the docker client itself reads: a container's env cannot set these, which would change
-# the client (its daemon, its search path) instead of the container. The list is partial: the
+# the client (its daemon, its libraries) instead of the container. The list is partial: the
 # client reads more (a proxy, a config folder). It is a list, not a closed door, because the
 # alternative, `--env-file`, cannot carry a value with a newline.
-CLIENT_ENV = ("PATH", "HOME")
 CLIENT_ENV_PREFIXES = ("DOCKER_", "LD_")
+# What the client reads too but a container's env may set, since they are no secrets: their
+# values go on the command line (`-e NAME=value`) and the client keeps its own.
+LITERAL_ENV = ("HOME", "PATH")
 NO_SUCH_IMAGE = "No such image"
 NO_VALUE = "<no value>"  # what a Go template prints for a key the map does not have
 LABEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -185,14 +187,16 @@ def container_arguments(
     ctx: Context, part: Part, instance: str, fingerprint: str, env: Mapping[str, str]
 ) -> list[str]:
     """The arguments of `docker run` for the container part `part`: its image, command and
-    mounts as `rendered_container` has them. The environment gets names only (`-e NAME`)."""
+    mounts as `rendered_container` has them. The environment gets names only (`-e NAME`, the
+    value in the client's environment), but `HOME` and `PATH` with their values
+    (`-e NAME=value`)."""
     run = part.run
     image, command, mounts = rendered_container(ctx, part)
     name = container_name(ctx.demo.name, part.name)
     for key, value in env.items():  # no message below shows a value
         if not (isinstance(key, str) and ENV_NAME.fullmatch(key)):
             raise StepFailed(f"the part {part.name}'s env has {key!r}, which is no variable name")
-        if key in CLIENT_ENV or key.startswith(CLIENT_ENV_PREFIXES):
+        if key.startswith(CLIENT_ENV_PREFIXES):
             raise StepFailed(
                 f"the part {part.name}'s env sets {key}, which the docker client reads itself: "
                 "give the container this value under another name"
@@ -220,8 +224,8 @@ def container_arguments(
         arguments += ["--user", user]
     for source, target, read_only in mounts:
         arguments += ["-v", f"{source}:{target}{':ro' if read_only else ''}"]
-    for key in env:  # the name only: the value is in the docker client's environment
-        arguments += ["-e", key]
+    for key, value in env.items():  # the name only: the value is in the client's environment
+        arguments += ["-e", f"{key}={value}" if key in LITERAL_ENV else key]
     return [*arguments, image, *command]
 
 
@@ -237,10 +241,12 @@ def start_container(
     """Start `part`'s container, detached, named `<demo>-<part>` and labelled with the demo,
     `instance` and `fingerprint`. `env` is the demo's and the part's variables: the argv has
     their names (`-e NAME`), the docker client's environment their values, so no value shows in
-    `ps`. A container of that name must not exist (`stop_container` first); a failure of
-    `docker run` raises StepFailed with the last line Docker said."""
+    `ps`; only `HOME` and `PATH`, no secrets, are given with their values. A container of that
+    name must not exist (`stop_container` first); a failure of `docker run` raises StepFailed
+    with the last line Docker said."""
     arguments = container_arguments(ctx, part, instance, fingerprint, env)
-    result = _docker(ctx, *arguments, container_env=env)
+    forwarded = {key: value for key, value in env.items() if key not in LITERAL_ENV}
+    result = _docker(ctx, *arguments, container_env=forwarded)
     if result.returncode != 0:
         raise StepFailed(
             f"docker could not start the part {part.name}: {_last_line(result.stderr)}"

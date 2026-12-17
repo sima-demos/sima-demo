@@ -15,10 +15,10 @@ import math
 import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 
-from sima_demo.boards import BoardError, describe
+from sima_demo.boards import BoardError, check_address, describe
 from sima_demo.context import HOST_STATE, demo_code
 from sima_demo.names import PART_NAME
 from sima_demo.remote import Completed, shell_python
@@ -62,13 +62,16 @@ __all__ = [
     "kill_targets",
     "library_env",
     "marked_search_command",
+    "page_port",
     "parse_environ_search",
     "parse_part_pids",
     "part_fingerprint",
     "part_log",
     "part_pids",
     "part_state_dir",
+    "part_timeout",
     "part_variables",
+    "rendered_ready",
     "rendered_shell",
     "start_command",
     "stop_part",
@@ -267,17 +270,30 @@ class PageHealth:
     the page's part."""
 
 
+LOCALHOST = "localhost"  # Http's host: the part's own machine
+
+
 @dataclass(frozen=True)
 class Http:
-    """A GET of `path` on `port` answers with one of the `ok` statuses: on the board's address
-    for a board part, on localhost for a host part."""
+    """A GET of `path` on `host`:`port` answers with one of the `ok` statuses. `localhost`, the
+    default host, is the part's own machine: this host for a host part, its board's address for
+    a board part. `port` and `host` may be functions of the context (`rendered_ready`)."""
 
-    port: int
+    port: int | Callable[[Context], int]
     path: str = "/"
     ok: tuple[int, ...] = (200,)
+    host: str | Callable[[Context], str] = LOCALHOST
 
     def __post_init__(self) -> None:
-        _port(self.port, "Http's port")
+        if not callable(self.port):
+            _port(self.port, "Http's port")
+        if not callable(self.host):
+            try:
+                check_address(self.host, "Http's host")
+            except (BoardError, TypeError) as error:
+                raise ValueError(f"Http's host is a host name or address, not {self.host!r}") from (
+                    error
+                )
         _url_path(self.path, "Http's path")
         _tuple(self, "ok")
         if not self.ok or not all(isinstance(code, int) for code in self.ok):
@@ -309,9 +325,10 @@ class LogLines:
     """Ready when every node's ready line is in the part's log after its last start line, and all
     stay so with the same processes for `hold_s`; more than `deaths` process deaths within
     `window_s` is a crash loop. `started` (its group: the pid) and `died` match the supervisor's
-    lines (defaults: ROS 2 launch's)."""
+    lines (defaults: ROS 2 launch's). `nodes` may be a function of the context that gives them
+    (`rendered_ready`)."""
 
-    nodes: tuple[Node, ...]
+    nodes: tuple[Node, ...] | Callable[[Context], Sequence[Node]]
     hold_s: float = 3
     deaths: int = 2
     window_s: float = 60
@@ -321,9 +338,10 @@ class LogLines:
     died_re: re.Pattern[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        _tuple(self, "nodes")
-        if not self.nodes or not all(isinstance(node, Node) for node in self.nodes):
-            raise ValueError(f"LogLines watches one Node or more, not {self.nodes!r}")
+        if not callable(self.nodes):
+            _tuple(self, "nodes")
+            if not self.nodes or not all(isinstance(node, Node) for node in self.nodes):
+                raise ValueError(f"LogLines watches one Node or more, not {self.nodes!r}")
         _number(self.hold_s, "LogLines' hold_s")
         if isinstance(self.deaths, bool) or not isinstance(self.deaths, int) or self.deaths < 0:
             raise ValueError(f"LogLines' deaths is a whole number, not {self.deaths!r}")
@@ -378,15 +396,18 @@ class Stop:
 @dataclass(frozen=True)
 class Part:
     """One thing `up` starts, in the demo's order: its `name`, `where` it runs (`HOST` or a role),
-    what it `run`s, when it is `ready` (all of them, within `timeout_s`) and how it `stop`s."""
+    what it `run`s, when it is `ready` (all of them, within `timeout_s`, a number of seconds or a
+    function of the context giving it) and how it `stop`s. `settings` names the settings in its
+    fingerprint: None, every setting."""
 
     name: str
     where: str
     run: PythonApp | Command | Container
     ready: tuple[Ready, ...] = ()
-    timeout_s: float = 120
+    timeout_s: float | Callable[[Context], float] = 120
     stop: Stop = field(default_factory=Stop)
     max_restarts: int = 0
+    settings: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not (isinstance(self.name, str) and PART_NAME.fullmatch(self.name)) or (
@@ -408,7 +429,14 @@ class Part:
                     f"the part {self.name}'s readiness is PageHealth, Http, LogLines or "
                     f"ReadyCheck, not {check!r}"
                 )
-        _number(self.timeout_s, f"the part {self.name}'s timeout_s", positive=True)
+        if not callable(self.timeout_s):
+            _number(self.timeout_s, f"the part {self.name}'s timeout_s", positive=True)
+        if self.settings is not None:
+            _tuple(self, "settings")
+            if not all(isinstance(name, str) for name in self.settings):
+                raise ValueError(
+                    f"the part {self.name}'s settings are setting names, not {self.settings!r}"
+                )
         if not isinstance(self.stop, Stop):
             raise ValueError(f"the part {self.name}'s stop is a Stop, not {self.stop!r}")
         if (
@@ -421,19 +449,74 @@ class Part:
 
 @dataclass(frozen=True)
 class Page:
-    """The demo's page: served by the part `part` on `port`, at `path`; over HTTPS checked against
-    `cert` (a path in the checkout) when the demo has a certificate of its own."""
+    """The demo's page: served by the part `part` on `port` (a number, or a function of the
+    context giving it: `page_port`), at `path`; over HTTPS checked against `cert` (a path in the
+    checkout) when the demo has a certificate of its own."""
 
     part: str
-    port: int
+    port: int | Callable[[Context], int]
     cert: str | None = None
     path: str = "/"
 
     def __post_init__(self) -> None:
-        _port(self.port, "the page's port")
+        if not callable(self.port):
+            _port(self.port, "the page's port")
         _url_path(self.path, "the page's path")
         if self.cert is not None:
             object.__setattr__(self, "cert", checkout_file(self.cert, "page certificate"))
+
+
+# --- what a function of the context gives --------------------------------------------------------
+
+
+def part_timeout(ctx: Context, part: Part) -> float:
+    """How long `up` waits for `part` to be ready, in `ctx` (the part's role's context; a host
+    part's is the demo's first role's): its `timeout_s`, called with `ctx` when it is a function
+    (once per context, `Context.evaluated`). What it gives is checked as a value is: StepFailed."""
+    timeout = ctx.evaluated(part.timeout_s, f"part {part.name}'s timeout_s")
+    try:
+        _number(timeout, f"the part {part.name}'s timeout_s", positive=True)
+    except ValueError as error:
+        raise StepFailed(str(error)) from error
+    return timeout
+
+
+def rendered_ready(ctx: Context, part: Part) -> tuple[Ready, ...]:
+    """`part`'s readiness in `ctx` (as for `part_timeout`): an `Http`'s port and host and a
+    `LogLines`' nodes that are functions of the context are called with `ctx` (once per
+    context). What they give is checked as values are: StepFailed naming the part."""
+    rendered: list[Ready] = []
+    for check in part.ready:
+        if isinstance(check, Http):
+            values = {
+                "port": ctx.evaluated(check.port, f"part {part.name}'s Http port"),
+                "host": ctx.evaluated(check.host, f"part {part.name}'s Http host"),
+            }
+        elif isinstance(check, LogLines):
+            values = {"nodes": ctx.evaluated(check.nodes, f"part {part.name}'s LogLines nodes")}
+        else:
+            rendered.append(check)
+            continue
+        try:
+            rendered.append(replace(check, **values))
+        except ValueError as error:
+            raise StepFailed(f"the part {part.name}'s readiness: {error}") from error
+    return tuple(rendered)
+
+
+def page_port(ctx: Context) -> int:
+    """The port of the demo's page: its `port`, called when it is a function with the context
+    of the page's part (its role's; `ctx` itself for a host part), once per context. What it
+    gives is checked as a value is: StepFailed."""
+    page = ctx.demo.page
+    part = next(part for part in ctx.demo.parts if part.name == page.part)
+    where = ctx if part.where == HOST else ctx.for_role(part.where)
+    port = where.evaluated(page.port, "page's port")
+    try:
+        _port(port, "the page's port")
+    except ValueError as error:
+        raise StepFailed(str(error)) from error
+    return port
 
 
 # --- starting, finding and stopping a part's processes --------------------------------------------
@@ -513,7 +596,7 @@ def part_variables(
         "DEMO_INSTANCE": check_instance(instance),
         "DEMO_PART": part.name,
         **env,
-        **({"DEMO_PORT": str(ctx.demo.page.port)} if _serves_page(ctx, part) else {}),
+        **({"DEMO_PORT": str(page_port(ctx))} if _serves_page(ctx, part) else {}),
         "DEMO_STATE_DIR": part_state_dir(ctx, part),
     }
 
@@ -621,9 +704,9 @@ def _serves_page(ctx: Context, part: Part) -> bool:
 def part_fingerprint(ctx: Context, part: Part, env: Mapping[str, str], pushed: str | None) -> str:
     """What `up` compares to keep `part` running: a sha256 of where it runs, what it runs as
     rendered for `ctx` (the part's role's context; a host part's is the first role's), `env`
-    (the demo's, the part's own and `library_env`), the settings, `pushed` (the copied
-    checkout's fingerprint on its board, None when nothing was copied) and, for a container,
-    the id of the image it runs (a tag can move)."""
+    (the demo's, the part's own and `library_env`), the settings it names (every setting when
+    it names none), `pushed` (the copied checkout's fingerprint on its board, None when nothing
+    was copied) and, for a container, the id of the image it runs (a tag can move)."""
     run = part.run
     if isinstance(run, PythonApp):
         what = {"module": run.module, "python": ctx.for_role(part.where).python}
@@ -642,13 +725,14 @@ def part_fingerprint(ctx: Context, part: Part, env: Mapping[str, str], pushed: s
             "ipc": run.ipc,
             "user": run.user,
         }
+    names = ctx.settings if part.settings is None else part.settings
     text = json.dumps(
         {
             "kind": type(run).__name__,
             "where": part.where,
             **what,
             "env": dict(env),
-            "settings": dict(ctx.settings),
+            "settings": {name: ctx.settings[name] for name in names},
             "pushed": pushed,
         },
         sort_keys=True,

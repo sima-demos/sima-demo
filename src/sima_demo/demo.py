@@ -89,7 +89,10 @@ from sima_demo.parts import (
     Stop,
     check_env,
     library_env,
+    page_port,
     part_fingerprint,
+    part_timeout,
+    rendered_ready,
 )
 from sima_demo.remote import (
     COPY_EXCLUDES,
@@ -358,6 +361,13 @@ class Demo:
             if problem := spec.problem(spec.default):
                 raise ValueError(f"the default of the setting {key!r} is invalid: {problem}")
         self.settings = {key: spec.default for key, spec in self.setting_specs.items()}
+        for part in self.parts:
+            for key in part.settings or ():
+                if key not in self.setting_specs:
+                    raise ValueError(
+                        f"the part {part.name} reads the setting {key!r}, which the demo does not "
+                        "have"
+                    )
         self.removed = dict(removed or {})
         if both := sorted(set(self.removed) & set(self.setting_specs)):
             raise ValueError(f"{', '.join(both)} is both a setting and a removed setting")
@@ -927,9 +937,10 @@ class _Session:
 
     def _plan(self, ctx: Context, record: UpRecord | None) -> _Plan:
         """What this up does, decided before anything changes: each part's env and
-        fingerprint, which recorded parts run, and how many parts, from the first, keep running
-        (those whose recorded fingerprint is unchanged and that run, while every one before them
-        keeps running too)."""
+        fingerprint, which recorded parts run, and which parts keep running (those whose
+        recorded fingerprint is unchanged and that run, wherever they are in the order). Each
+        part's readiness, timeout and the page's port are rendered too, so a mistake in a
+        function of the demo's fails here."""
         apps = [part for part in self.demo.parts if isinstance(part.run, PythonApp)]
         for role in dict.fromkeys(part.where for part in apps):
             self._python(ctx.for_role(role))
@@ -962,6 +973,13 @@ class _Session:
                 fingerprints[part.name] = part_fingerprint(
                     where, part, envs[part.name], pushed.get(part.where)
                 )
+                rendered_ready(where, part)
+                part_timeout(where, part)
+            except StepFailed as error:
+                raise Failed(str(error)) from error
+        if self.demo.page is not None:
+            try:
+                page_port(ctx)
             except StepFailed as error:
                 raise Failed(str(error)) from error
         if unknown:
@@ -971,17 +989,14 @@ class _Session:
                 "setup (setups.toml) or as CONTAINER_HOST_IP in the pairing"
             )
         by_name = {part.name: part for part in recorded}
-        kept = 0
-        for part in self.demo.parts:
-            found = by_name.get(part.name)
-            if not (
-                found is not None
-                and found.where == part.where
-                and running[part.name]
-                and found.fingerprint == fingerprints[part.name]
-            ):
-                break
-            kept += 1
+        kept = frozenset(
+            part.name
+            for part in self.demo.parts
+            if (found := by_name.get(part.name)) is not None
+            and found.where == part.where
+            and running[part.name]
+            and found.fingerprint == fingerprints[part.name]
+        )
         return _Plan(record, dict(ctx.settings), envs, fingerprints, pushed, running, kept)
 
     def _runs(self, placed: Placed) -> bool:
@@ -1009,10 +1024,10 @@ class _Session:
             raise Failed(str(error)) from error
         return {**env, **library_env(ctx)}
 
-    def _why(self, plan: _Plan, index: int) -> str | None:
-        """Why the part `index` (the first that does not keep running) and those after it start
-        again, as up says it before it stops them; None for a part up never started."""
-        part = self.demo.parts[index]
+    def _why(self, plan: _Plan, part: Part) -> str | None:
+        """Why `part`, which does not keep running, starts again, as up says it before it stops
+        it; for the whole demo when no part keeps running (said of its first part). None for a
+        part up never started."""
         record = plan.record
         found = next((p for p in record.parts if p.name == part.name), None) if record else None
         if found is None:
@@ -1030,18 +1045,31 @@ class _Session:
             and board.mode == "copy"
             and board.pushed != plan.pushed.get(part.where)
         )
-        changed = record.settings != dict(plan.settings)
-        rest = "the demo" if index == 0 else f"the parts from {part.name} on"
+        if part.settings is None:
+            changed = record.settings != plan.settings
+        else:
+            changed = any(record.settings.get(key) != plan.settings[key] for key in part.settings)
+        if plan.kept:  # the others run on: this part alone restarts
+            if checkout and changed:
+                return (
+                    f"the checkout and the settings of {the} changed since up copied and "
+                    "started it: restarting it"
+                )
+            if checkout:
+                return f"the checkout changed since up copied it: restarting {the}"
+            if changed:
+                return f"the settings of {the} changed since up started it: restarting it"
+            return f"{the} changed since up started it: restarting it"
         if checkout and changed:
             return (
                 "the checkout and the settings changed since up copied and started the demo: "
                 "stopping it to copy it again"
             )
         if checkout:
-            return f"the checkout changed since up copied it: stopping {rest} to copy it"
+            return "the checkout changed since up copied it: stopping the demo to copy it"
         if changed:
             return "the settings changed since up started the demo: stopping it"
-        return f"{the} changed since up started it: stopping {rest}"
+        return f"{the} changed since up started it: stopping the demo"
 
     def _the(self, name: str) -> str:
         """How up's messages name the part `name`: a demo of one part is the demo."""
@@ -1052,11 +1080,12 @@ class _Session:
         record, unless each stopped."""
         if plan.record is None:
             return
-        if plan.kept < len(self.demo.parts) and (why := self._why(plan, plan.kept)):
-            self.host.say(why)
-        kept = {part.name for part in self.demo.parts[: plan.kept]}
+        restarting = [part for part in self.demo.parts if part.name not in plan.kept]
+        for part in restarting if plan.kept else restarting[:1]:
+            if why := self._why(plan, part):
+                self.host.say(why)
         for recorded in reversed(plan.record.parts):
-            if recorded.name in kept or not plan.running[recorded.name]:
+            if recorded.name in plan.kept or not plan.running[recorded.name]:
                 continue
             placed = self._placed(ctx, recorded, plan.record.instance)
             try:
@@ -1069,15 +1098,19 @@ class _Session:
                 raise Failed(not_stopped(placed, left))
 
     def _bring_up(self, ctx: Context, plan: _Plan) -> UpRecord:
-        """Keep the parts that keep running, start the others in order, each only once the one
-        before is ready. The record has each part before it starts; when one fails, the parts
-        this up started are stopped again, the last first. Returns the record."""
+        """Keep the parts that keep running, start the others, each in its place in the order
+        and only once the one before is ready. The record has each part, in the demo's order,
+        before it starts; when one fails, or a kept one is not ready, the parts this up started
+        are stopped again, the last first, and the kept ones run on. Returns the record."""
         record = plan.record
-        kept = self.demo.parts[: plan.kept]
-        if kept:
+        order = {part.name: index for index, part in enumerate(self.demo.parts)}
+
+        def in_order(parts: list[PartRecord]) -> list[PartRecord]:
+            return sorted(parts, key=lambda part: order[part.name])
+
+        if plan.kept:
             instance, started = record.instance, record.started
-            by_name = {part.name: part for part in record.parts}
-            kept_records = [by_name[part.name] for part in kept]
+            kept_records = in_order([part for part in record.parts if part.name in plan.kept])
         else:
             if record is not None:
                 self._forget()
@@ -1092,28 +1125,26 @@ class _Session:
             started=started,
             settings=dict(ctx.settings),
         )
-        if kept:
+        if plan.kept:
             save_up(self.up_file, current)  # the setup as resolved now, also when all run on
         begun: list[Placed] = []
         try:
             for part in self.demo.parts:
                 placed = self._placed(ctx, part, instance)
-                if part in kept:
-                    wait_ready(placed)
-                    continue
-                container = container_name(self.demo.name, part.name)
-                recorded = PartRecord(
-                    part.name,
-                    part.where,
-                    plan.fingerprints[part.name],
-                    container if placed.is_container else None,
-                )
                 try:
-                    adding = replace(current, parts=[*current.parts, recorded])
-                    save_up(self.up_file, adding)  # before it starts: down finds what did
-                    current = adding
-                    begun.append(placed)
-                    self._start(placed, plan, started)
+                    if part.name not in plan.kept:
+                        container = container_name(self.demo.name, part.name)
+                        recorded = PartRecord(
+                            part.name,
+                            part.where,
+                            plan.fingerprints[part.name],
+                            container if placed.is_container else None,
+                        )
+                        adding = replace(current, parts=in_order([*current.parts, recorded]))
+                        save_up(self.up_file, adding)  # before it starts: down finds what did
+                        current = adding
+                        begun.append(placed)
+                        self._start(placed, plan, started)
                     wait_ready(placed)
                 except UP_ERRORS as error:
                     self._roll_back(current, begun, error)
@@ -1134,8 +1165,8 @@ class _Session:
         running gets the checkout copied (copy mode), the app's folder given to its user (nfs,
         as root) and the base placed; one with a part that keeps running keeps its record; any
         other is recorded as it is."""
-        kept = {part.where for part in self.demo.parts[: plan.kept]}
-        starting = {part.where for part in self.demo.parts[plan.kept :]} - kept
+        kept = {part.where for part in self.demo.parts if part.name in plan.kept}
+        starting = {part.where for part in self.demo.parts if part.name not in plan.kept} - kept
         boards = {}
         for role in ctx.boards:
             if role in kept:
@@ -1504,4 +1535,4 @@ class _Plan:
     fingerprints: dict[str, str]  # by part
     pushed: dict[str, str | None]  # by role with a board part: the checkout's copy fingerprint
     running: dict[str, bool]  # by recorded part
-    kept: int  # how many parts, from the first, keep running
+    kept: frozenset[str]  # the parts that keep running, by name

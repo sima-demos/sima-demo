@@ -163,6 +163,32 @@ def test_container_run_argv_has_labels_mounts_env_and_no_shell(tmp_path):
     assert docker.containers["cats-web"].env == env  # and the container got them
 
 
+def test_container_home_and_path_literal(tmp_path):
+    """HOME and PATH are no secrets: they go on the command line as NAME=value, and the docker
+    client keeps its own. Every other variable, a secret too, is passed by its name only."""
+    ctx, part, docker = container_context(tmp_path, Container("img", ["x"]))
+    env = {"HOME": "/tmp", "PATH": "/opt/ros/bin:/usr/bin", "API_TOKEN": "s3cret-value"}
+
+    start_container(ctx, part, INSTANCE, "fp", env)
+
+    arguments = run_arguments(docker)
+    assert arguments[-8:] == [
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "PATH=/opt/ros/bin:/usr/bin",
+        "-e",
+        "API_TOKEN",
+        "img",
+        "x",
+    ]
+    assert not any("s3cret-value" in argument for argument in arguments)
+    client = docker.envs[docker.calls.index(arguments)]
+    assert client["API_TOKEN"] == "s3cret-value"
+    assert (client["HOME"], client["PATH"]) == (ctx.host.environ["HOME"], "/usr/bin:/bin")
+    assert docker.containers["cats-web"].env == env
+
+
 def test_container_user_host_means_the_hosts_ids(tmp_path):
     ctx, part, docker = container_context(tmp_path, Container("img", ["x"], user="host"))
     ctx.host.euid, ctx.host.egid = lambda: 1234, lambda: 4321
@@ -492,7 +518,6 @@ def test_a_function_that_raises_is_one_line(tmp_path):
         {"A": "x\x00"},
         {"A": 1},
         {"DOCKER_HOST": "tcp://x"},
-        {"PATH": "/tmp"},
         {"LD_PRELOAD": "/x.so"},
     ],
 )

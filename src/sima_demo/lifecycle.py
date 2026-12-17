@@ -29,6 +29,7 @@ from sima_demo.host_parts import (
 )
 from sima_demo.parts import (
     HOST,
+    LOCALHOST,
     Container,
     Http,
     LogLines,
@@ -38,7 +39,9 @@ from sima_demo.parts import (
     Shell,
     part_log,
     part_pids,
+    part_timeout,
     part_variables,
+    rendered_ready,
     start_command,
     stop_part,
 )
@@ -191,8 +194,11 @@ class Placed:
         return result.stdout
 
     def http_url(self, check: Http) -> str:
-        """Where `check` asks: the board's address for a board part, localhost for a host one."""
-        address = "localhost" if self.on_host else self.ctx.board.address
+        """Where `check` (as `rendered_ready` gives it) asks: its host, where `localhost` is the
+        part's own machine, the board's address for a board part."""
+        address = check.host
+        if address == LOCALHOST and not self.on_host:
+            address = self.ctx.board.address
         return f"http://{url_host(address)}:{check.port}{check.path}"
 
 
@@ -283,13 +289,16 @@ def with_restarts(restarts: int) -> str:
 
 class Watch:
     """Looks at a part's readiness, again and again while up waits: a `LogLines` check is ready
-    only once its nodes stayed ready for its hold time, which carries over from look to look."""
+    only once its nodes stayed ready for its hold time, which carries over from look to look.
+    Its readiness is rendered in the part's context (`rendered_ready`): a mistake in a function
+    of the demo's raises StepFailed here."""
 
     def __init__(self, placed: Placed):
         self.placed = placed
+        self.ready = rendered_ready(placed.ctx, placed.part)
         self._holds = {
             index: ReadyHold(check)
-            for index, check in enumerate(placed.part.ready)
+            for index, check in enumerate(self.ready)
             if isinstance(check, LogLines)
         }
 
@@ -302,7 +311,7 @@ class Watch:
         look = Look(live.alive, restarts=live.restarts)
         if not live.alive:
             return look
-        for index, check in enumerate(part.ready):
+        for index, check in enumerate(self.ready):
             if isinstance(check, PageHealth):
                 self._page(look)
             elif isinstance(check, Http):
@@ -360,12 +369,13 @@ def crash_loop_reason(state: LogState, check: LogLines) -> str:
 def wait_ready(placed: Placed) -> None:
     """Wait until every readiness of `placed` is met, saying every 15 s what it still waits for.
     Its end, a crash loop or another app on the page's port ends the wait at once, and so does
-    its `timeout_s`: NotUp. A look its board does not answer tells nothing: the wait goes on, and
-    a board still silent at the timeout is Unreachable."""
+    its `timeout_s` (`part_timeout`): NotUp. A look its board does not answer tells nothing: the
+    wait goes on, and a board still silent at the timeout is Unreachable."""
     host, part = placed.ctx.host, placed.part
     single = len(placed.ctx.demo.parts) == 1  # a demo of one part: the part is the demo
     whose = "" if single else f"{part.name}: "
     watch = Watch(placed)
+    timeout = part_timeout(placed.ctx, part)
     started, shown = host.clock(), 0
     while True:
         silent = False
@@ -390,15 +400,15 @@ def wait_ready(placed: Placed) -> None:
         if look.ready:
             return
         waited = int(host.clock() - started)
-        if waited >= part.timeout_s and silent:
+        if waited >= timeout and silent:
             raise Unreachable(
                 f"the board does not answer at {describe(placed.ctx.board)} while waiting for "
-                f"{called(part.name)} ({part.timeout_s:g} s)"
+                f"{called(part.name)} ({timeout:g} s)"
             )
-        if waited >= part.timeout_s:
+        if waited >= timeout:
             what = "the demo" if single else called(part.name)
             raise NotUp(
-                f"{what} gave no result in {part.timeout_s:g} s (waiting for "
+                f"{what} gave no result in {timeout:g} s (waiting for "
                 f"{'; '.join(look.pending)}): ./demo.py logs {part.name}"
             )
         mark = waited // PROGRESS_EVERY_S * PROGRESS_EVERY_S

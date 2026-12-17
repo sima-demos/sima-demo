@@ -34,6 +34,7 @@ from sima_demo.parts import (
     environ_search_command,
     kill_targets,
     parse_environ_search,
+    part_fingerprint,
     part_pids,
     start_command,
     stop_part,
@@ -239,11 +240,61 @@ def test_an_unknown_page_part_is_refused():
         (lambda: LogLines((Node("planning", "planner", "ready("),)), "regex"),
         (lambda: Http(8080, "health"), "path"),
         (lambda: Page("web", 8090, "/etc/cert.pem"), "certificate"),
+        (lambda: Page("web", "8090"), "port"),
+        (lambda: Http(8080, host="a b"), "host"),
+        (lambda: web_part(settings="rate"), "settings"),
+        (lambda: web_part(settings=("rate", 1)), "settings"),
     ],
 )
 def test_a_mistake_in_a_part_is_refused(make, message):
     with pytest.raises(ValueError, match=message):
         make()
+
+
+def test_part_settings_unknown_name_refused():
+    with pytest.raises(
+        ValueError, match="the part web reads the setting 'scene', which the demo does not have"
+    ):
+        Demo(
+            "cats", parts=[web_part(settings=("rate", "scene"))], settings={"rate": "10"}, steps=[]
+        )
+
+
+def test_callables_are_taken_where_values_are():
+    """A timeout, an Http's port and host, a page's port and LogLines' nodes may be functions of
+    the context: they are checked once rendered (tests/test_parts_lifecycle.py)."""
+    port = lambda ctx: 8090  # noqa: E731
+    part = web_part(
+        ready=(
+            Http(port, host=lambda ctx: "127.0.0.2"),
+            LogLines(lambda ctx: [Node("n", "n_node", "ready")]),
+        ),
+        timeout_s=lambda ctx: 30,
+    )
+    demo = Demo("cats", parts=[part], page=Page("web", port), steps=[])
+    assert demo.parts == (part,)
+
+
+def test_part_settings_subset_fingerprint(tmp_path):
+    """A part that names its settings is fingerprinted with those only; one that names none
+    (None) with every setting, as before."""
+    demo = Demo(
+        "cats",
+        parts=[web_part(settings=("rate",)), Part("all", "board", Command("serve"))],
+        settings={"rate": "10", "scene": "a"},
+        steps=[],
+    )
+
+    def fingerprints(**settings: str) -> list[str]:
+        ctx = make_context(demo, tmp_path / "checkout", settings=settings)
+        return [part_fingerprint(ctx, part, {}, None) for part in demo.parts]
+
+    first = fingerprints()
+    scene = fingerprints(scene="b")
+    rate = fingerprints(rate="20")
+    assert scene[0] == first[0] and scene[1] != first[1]
+    assert rate[0] != first[0] and rate[1] != first[1]
+    assert web_part(settings=["rate"]).settings == ("rate",)
 
 
 # --- starting -------------------------------------------------------------------------------------
