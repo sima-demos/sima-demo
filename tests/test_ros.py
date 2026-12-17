@@ -333,6 +333,23 @@ def test_colcon_cmake_args_in_command_and_stamp(tmp_path: Path, board: Board, mo
     assert nodes(workers=2).check(ctx).state == "outdated"
 
 
+def test_cmake_args_keep_their_order_and_repeats(tmp_path: Path, board: Board, monkeypatch):
+    """CMake's arguments are an argv: a repeated `-D` stays, in the command and in the stamp."""
+    cmake_args = ["-D", "A=1", "-D", "B=2"]
+    step = nodes(cmake_args=cmake_args)
+    assert step.cmake_args == ("-D", "A=1", "-D", "B=2")
+    board.stamp("files", FILES)
+    board.stamp("msgs", MSGS)
+    ctx = context(tmp_path, step, board.fake)
+    runs = recording(monkeypatch, ctx)
+    step.fix(ctx)
+    argv = ("--cmake-args", "-D", "A=1", "-D", "B=2")
+    assert f" && {build(board, *argv)} && " in runs[0][1]
+    value = stamp_of(board, argv=argv)
+    assert runs[0][1].splitlines()[0] == f"# colcon_build nodes {value}"
+    assert value != stamp_of(board, argv=("--cmake-args", "-D", "A=1", "B=2"))
+
+
 def test_extra_stamp_goes_into_the_stamp_and_the_script_text(
     tmp_path: Path, board: Board, monkeypatch
 ):

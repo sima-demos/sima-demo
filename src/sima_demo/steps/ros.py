@@ -56,10 +56,16 @@ INSTALLED = "installed"  # its key for the workspace's install
 NOT_ONE_LINE = "\n\r\0"  # what a comment line of the script cannot hold
 
 
-def _list(value: object, what: str) -> tuple:
+def _sequence(value: object, what: str) -> tuple:
+    """`value` as given (order and repeats kept), when it is a list and not a string."""
     if isinstance(value, str) or not isinstance(value, Sequence):
         raise ValueError(f"{what}, not {value!r}")
-    return tuple(dict.fromkeys(value))
+    return tuple(value)
+
+
+def _list(value: object, what: str) -> tuple:
+    """`value` (`_sequence`) without repeats: a set of names or paths, in their order."""
+    return tuple(dict.fromkeys(_sequence(value, what)))
 
 
 def _source(path: object) -> str:
@@ -151,7 +157,7 @@ class _ColconBuild(BoardFolder):
         self.workers = workers
         self.cmake_args = tuple(
             _cmake_arg(argument)
-            for argument in _list(cmake_args, "cmake_args is a list of CMake arguments")
+            for argument in _sequence(cmake_args, "cmake_args is a list of CMake arguments")
         )
         if extra_stamp is not None and not callable(extra_stamp):
             raise ValueError(f"extra_stamp is a function of the context, not {extra_stamp!r}")
