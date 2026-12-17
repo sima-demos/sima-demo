@@ -26,9 +26,9 @@ import pytest
 from fakes import Call, FakeBoard, HostTools
 
 from sima_demo import Command, Context, Demo, Host, Part, StepFailed
-from sima_demo.boards import Board
+from sima_demo.boards import Board, describe
 from sima_demo.remote import Completed, _make_folder
-from sima_demo.steps.board import baseline, checkout, neat, pairing
+from sima_demo.steps.board import baseline, checkout, key_values, neat, pairing
 from sima_demo.steps.insight import INSIGHT_URL, insight, insight_slot, slot_codec, source
 from sima_demo.steps.models import hf_models, model_browser, release_models
 from sima_demo.steps.page import node, page
@@ -1229,7 +1229,7 @@ def test_a_step_without_the_new_attributes_keeps_todays_defaults():
 
 FACTS = (
     "release=3.0.1\npython=3.11\nneat=0.6.2\ndeb:sima-tools=1.2-3\ndeb:libfoo=2\n"
-    "free_mb=5000\nclock=2026-12-01\n"
+    "free_mb.0=5000\nclock=2026-12-01\n"
 )
 
 
@@ -1260,7 +1260,7 @@ def test_baseline_all_ok(rig: Rig):
 def test_baseline_lists_every_mismatch(rig: Rig):
     rig.fake.on(
         "DISTRO_VERSION",
-        stdout="release=2.1.0\npython=3.10\nneat=0.6.1\ndeb:sima-tools=1.0\nfree_mb=5000\n",
+        stdout="release=2.1.0\npython=3.10\nneat=0.6.1\ndeb:sima-tools=1.0\nfree_mb.0=5000\n",
     )
     problem = full_baseline().check(rig.ctx())
     assert problem.readme == "Board"
@@ -1303,11 +1303,104 @@ def test_clock_before_the_floor(rig: Rig):
 
 def test_free_space_below_minimum(rig: Rig):
     step = baseline(min_free_mb=2000, free_path="/media/nvme")
-    rig.fake.on("df -Pm", stdout="free_mb=1500\n")
+    rig.fake.on("df -Pm", stdout="free_mb.0=1500\n")
     assert step.check(rig.ctx()).message == "1500 MB free on /media/nvme, wanted at least 2000"
     assert "df -Pm /media/nvme " in rig.fake.remote_commands[-1]
-    rig.fake.on("df -Pm", stdout="free_mb=2000\n")
+    rig.fake.on("df -Pm", stdout="free_mb.0=2000\n")
     assert step.check(rig.ctx()) is None
+
+
+def test_baseline_free_space_per_path(rig: Rig):
+    step = baseline(min_free_mb={"/": 2048, "/media/nvme/a b": 12000, "/data": 10})
+    rig.fake.on("df -Pm", stdout="free_mb.0=3000\nfree_mb.1=9000\nfree_mb.2=\n")
+    problem = step.check(rig.ctx())
+    assert problem.message == (
+        "9000 MB free on /media/nvme/a b, wanted at least 12000; "
+        "free space on /data unknown, wanted 10 MB"
+    )
+    commands = [c for c in rig.fake.remote_commands if "df -Pm" in c]
+    assert len(commands) == 1  # one board call for every folder
+    assert commands[0].count("df -Pm") == 3
+    rig.fake.on("df -Pm", stdout="free_mb.0=3000\nfree_mb.1=12000\nfree_mb.2=10\n")
+    assert step.check(rig.ctx()) is None
+
+
+def test_baseline_free_path_reaches_the_board_intact(tmp_path: Path):
+    """Paths with a space or a quote go through bash as one argument each."""
+    seen = tmp_path / "seen"
+    env = stub_executables(
+        tmp_path / "stub",
+        {
+            "df": f"#!/bin/sh\nprintf '%s\\n' \"$2\" >> {seen}\n"
+            "echo 'Filesystem 1M-blocks Used Available Capacity Mounted on'\n"
+            "echo 'x 100 1 99 1% /'\n"
+        },
+    )
+    paths = ["/a b", "/it's", '/q"x', "/$(echo hi)"]
+    step = baseline(min_free_mb=dict.fromkeys(paths, 1))
+    ctx = type("Ctx", (), {"python": sys.executable})()
+    done = subprocess.run(
+        ["bash", "-c", step._command(ctx)], env=env, capture_output=True, text=True, check=True
+    )
+    assert seen.read_text().splitlines() == paths
+    assert key_values(done.stdout) == {f"free_mb.{i}": "99" for i in range(len(paths))}
+
+
+def test_baseline_mapping_with_free_path_refused():
+    with pytest.raises(ValueError, match="free_path"):
+        baseline(min_free_mb={"/": 1}, free_path="/media")
+    for bad in ({}, {"rel": 1}, {"/": -1}, {"/": "5"}, {"/": True}):
+        with pytest.raises(ValueError):
+            baseline(min_free_mb=bad)
+
+
+IP_OUT = "addr:127.0.0.1=1\naddr:192.168.1.5=1\naddr:fe80::1=1\n"
+
+
+def test_baseline_address_present(rig: Rig):
+    step = baseline(addresses=["192.168.1.5", "fe80:0:0:0:0:0:0:1"])
+    rig.fake.on("ip -o addr show", stdout=IP_OUT)
+    assert step.check(rig.ctx()) is None
+    assert len([c for c in rig.fake.remote_commands if "ip -o addr show" in c]) == 1
+    by_function = baseline(addresses=lambda ctx: ["192.168.1.5"])
+    assert by_function.check(rig.ctx()) is None
+
+
+def test_baseline_address_missing(rig: Rig):
+    rig.fake.on("ip -o addr show", stdout=IP_OUT)
+    problem = baseline(addresses=["192.168.1.5", "10.0.0.2"]).check(rig.ctx())
+    assert problem.message == (
+        f"the board {describe(rig.ctx().board)} has no address 10.0.0.2: give the board that "
+        "address (or change the address the demo expects)"
+    )
+    rig.fake.on("ip -o addr show", returncode=1)
+    assert baseline(addresses=["10.0.0.2"]).check(rig.ctx()) is not None
+
+
+def test_baseline_addresses_are_validated_and_a_mistake_in_the_function_is_one_line(rig: Rig):
+    for bad in ("10.0.0.2", ["10.0.0.2; rm x"], [1], ["host"]):
+        with pytest.raises(ValueError):
+            baseline(addresses=bad)
+
+    def broken(ctx):
+        raise KeyError("x")
+
+    with pytest.raises(StepFailed, match="the demo's addresses of baseline: KeyError"):
+        baseline(addresses=broken).check(rig.ctx())
+    with pytest.raises(StepFailed, match="addresses of baseline: 'nope' is not an IP address"):
+        baseline(addresses=lambda ctx: ["nope"]).check(rig.ctx())
+
+
+def test_neat_accepts_a_list(rig: Rig):
+    step = neat(["0.6.2", "0.7.0"])
+    rig.fake.on("import pyneat", stdout="neat=0.7.0\n")
+    assert step.check(rig.ctx()) is None
+    rig.fake.on("import pyneat", stdout="neat=0.5.0\n")
+    assert step.check(rig.ctx()).message == (
+        "the board's pyneat (~/pyneat/bin/python) is 0.5.0, the demo is made for 0.6.2 or 0.7.0"
+    )
+    with pytest.raises(ValueError):
+        neat([])
 
 
 def test_baseline_quotes_and_validates_what_reaches_the_board(rig: Rig):
@@ -1400,7 +1493,7 @@ def test_the_baseline_script_runs_for_real(tmp_path: Path):
     assert facts["deb:held-tools"] == "4.1"
     assert "deb:old-tools" not in facts
     assert "deb:absent" not in facts
-    assert (facts["free_mb"], facts["clock"]) == ("5593", "2026-12-16")
+    assert (facts["free_mb.0"], facts["clock"]) == ("5593", "2026-12-16")
     assert not any(key.startswith("release=") for key in facts)
 
 

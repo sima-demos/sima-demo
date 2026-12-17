@@ -6,19 +6,21 @@ demo's board folder when the board gets a copy of the checkout.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from sima_demo.boards import BoardError, describe
+from sima_demo.context import demo_code
 from sima_demo.remote import (
     board_folder_state,
     check_python,
     make_board_folder,
     shell_python,
 )
-from sima_demo.steps import Problem, ReportOnly
+from sima_demo.steps import Problem, ReportOnly, StepFailed
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -99,6 +101,41 @@ def checkout():
     return _Checkout()
 
 
+def _min_free(min_free_mb: int | Mapping[str, int] | None, free_path: str) -> dict[str, int]:
+    """The folders to check and the megabytes each needs: `{free_path: n}` for a number."""
+    if min_free_mb is None:
+        return {}
+    if isinstance(min_free_mb, Mapping):
+        if free_path != "/":
+            raise ValueError("free_path names one folder: with min_free_mb as a mapping, leave it")
+        if not min_free_mb:
+            raise ValueError("min_free_mb names no folder")
+        wanted = dict(min_free_mb)
+    else:
+        wanted = {free_path: min_free_mb}
+    for path, megabytes in wanted.items():
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise ValueError(f"{path!r} is not an absolute path on the board")
+        if isinstance(megabytes, bool) or not isinstance(megabytes, int) or megabytes < 0:
+            raise ValueError(f"{megabytes!r} is not a number of megabytes")
+    return wanted
+
+
+def _addresses(addresses: object) -> tuple[str, ...]:
+    """`addresses` as normalized IP address texts, or ValueError."""
+    if isinstance(addresses, str) or not isinstance(addresses, Sequence):
+        raise ValueError(f"addresses is a list of IP addresses, not {addresses!r}")
+    found = []
+    for address in addresses:
+        try:
+            if not isinstance(address, str):
+                raise ValueError
+            found.append(str(ipaddress.ip_address(address)))
+        except ValueError as error:
+            raise ValueError(f"{address!r} is not an IP address") from error
+    return tuple(found)
+
+
 def _wanted(value: str, what: str, pattern: re.Pattern = VERSION) -> str:
     if not isinstance(value, str) or not pattern.fullmatch(value):
         raise ValueError(f"{value!r} is not {what}")
@@ -155,10 +192,11 @@ class _Baseline(ReportOnly):
         neat_python: str | None,
         debs: Mapping[str, str] | None,
         present_debs: Sequence[str],
-        min_free_mb: int | None,
+        min_free_mb: int | Mapping[str, int] | None,
         free_path: str,
         clock_floor: str | None,
         role: str | None,
+        addresses: Sequence[str] | Callable[[Context], Sequence[str]] = (),
     ):
         self.release = None if release is None else _wanted(release, "a firmware release")
         # not `self.python`: on `neat()` that is the Python's path, as 0.2's step had it
@@ -171,14 +209,12 @@ class _Baseline(ReportOnly):
         self.neat_python = None if neat_python is None else check_python(neat_python)
         self.debs = {deb_name(name): deb_version(version) for name, version in (debs or {}).items()}
         self.present_debs = tuple(deb_name(name) for name in present_debs if name not in self.debs)
-        if min_free_mb is not None and (
-            isinstance(min_free_mb, bool) or not isinstance(min_free_mb, int) or min_free_mb < 0
-        ):
-            raise ValueError(f"{min_free_mb!r} is not a number of megabytes")
-        self.min_free_mb = min_free_mb
         if not isinstance(free_path, str) or not free_path.startswith("/"):
             raise ValueError(f"{free_path!r} is not an absolute path on the board")
         self.free_path = free_path
+        self.min_free_mb = min_free_mb
+        self.min_free = _min_free(min_free_mb, free_path)
+        self.addresses = addresses if callable(addresses) else _addresses(addresses)
         if clock_floor is not None and not DATE.fullmatch(clock_floor):
             raise ValueError(f"{clock_floor!r} is not a date (YYYY-MM-DD)")
         self.clock_floor = clock_floor
@@ -206,10 +242,14 @@ class _Baseline(ReportOnly):
         names = [*self.debs, *self.present_debs]
         if names:
             parts.append(deb_versions_command(names))
-        if self.min_free_mb is not None:
-            path = shlex.quote(self.free_path)
+        for index, path in enumerate(self.min_free):
             parts.append(
-                f"echo \"free_mb=$(df -Pm {path} 2>/dev/null | awk 'NR==2 {{print $(NF-2)}}')\""
+                f'echo "free_mb.{index}=$(df -Pm {shlex.quote(path)} 2>/dev/null '
+                "| awk 'NR==2 {print $(NF-2)}')\""
+            )
+        if callable(self.addresses) or self.addresses:
+            parts.append(
+                'ip -o addr show 2>/dev/null | awk \'{split($4, a, "/"); print "addr:" a[1] "=1"}\''
             )
         if self.clock_floor is not None:
             parts.append('echo "clock=$(date +%F)"')
@@ -233,16 +273,12 @@ class _Baseline(ReportOnly):
             have = facts.get(f"deb:{name}")
             if have != wanted:
                 found.append(f"{name} {have or 'not installed'}, wanted {wanted}")
-        if self.min_free_mb is not None:
-            free = facts.get("free_mb", "")
+        for index, (path, wanted) in enumerate(self.min_free.items()):
+            free = facts.get(f"free_mb.{index}", "")
             if not free.isdigit():
-                found.append(
-                    f"free space on {self.free_path} unknown, wanted {self.min_free_mb} MB"
-                )
-            elif int(free) < self.min_free_mb:
-                found.append(
-                    f"{free} MB free on {self.free_path}, wanted at least {self.min_free_mb}"
-                )
+                found.append(f"free space on {path} unknown, wanted {wanted} MB")
+            elif int(free) < wanted:
+                found.append(f"{free} MB free on {path}, wanted at least {wanted}")
         if self.clock_floor is not None:
             clock = facts.get("clock", "")
             if not DATE.fullmatch(clock):
@@ -257,8 +293,37 @@ class _Baseline(ReportOnly):
             return {}
         return key_values(ctx.remote.run(command, check=False).stdout)
 
+    def _wanted_addresses(self, ctx: Context) -> tuple[str, ...]:
+        if not callable(self.addresses):
+            return self.addresses
+        with demo_code("addresses of baseline"):
+            given = self.addresses(ctx)
+        try:
+            return _addresses(given)
+        except ValueError as error:
+            raise StepFailed(f"the demo's addresses of baseline: {error}") from error
+
+    def _missing_addresses(
+        self, facts: dict[str, str], wanted: Sequence[str], ctx: Context
+    ) -> list[str]:
+        has = set()
+        for key in facts:
+            if key.startswith("addr:"):
+                try:
+                    has.add(str(ipaddress.ip_address(key[5:])))
+                except ValueError:
+                    pass
+        return [
+            f"the board {describe(ctx.board)} has no address {address}: give the board that "
+            "address (or change the address the demo expects)"
+            for address in wanted
+            if address not in has
+        ]
+
     def check(self, ctx: Context) -> Problem | None:
-        found = self._mismatches(self._facts(ctx))
+        wanted = self._wanted_addresses(ctx)  # before the board is asked: it picks the command
+        facts = self._facts(ctx)
+        found = self._mismatches(facts) + self._missing_addresses(facts, wanted, ctx)
         return Problem("; ".join(found), self.readme) if found else None
 
 
@@ -270,8 +335,9 @@ def baseline(
     neat_python: str | None = None,
     debs: Mapping[str, str] | None = None,
     present_debs: Sequence[str] = (),
-    min_free_mb: int | None = None,
+    min_free_mb: int | Mapping[str, int] | None = None,
     free_path: str = "/",
+    addresses: Sequence[str] | Callable[[Context], Sequence[str]] = (),
     clock_floor: str | None = None,
     role: str | None = None,
 ):
@@ -281,7 +347,9 @@ def baseline(
     `release`: the firmware release (`DISTRO_VERSION` in /etc/buildinfo). `python`: `major.minor`
     of the demo's Python (`neat_python`, else the context's). `neat`: the accepted `pyneat`
     versions of that Python. `debs`: installed packages and their exact versions; `present_debs`:
-    packages that must be installed in any version. `min_free_mb`: free megabytes on `free_path`.
+    packages that must be installed in any version. `min_free_mb`: free megabytes on `free_path`,
+    or `{folder: megabytes}` for several folders (then `free_path` stays `/`). `addresses`: IP
+    addresses the board must have (`ip addr`), or a function of the context returning them.
     `clock_floor`: the board's date (`YYYY-MM-DD`) is not before it."""
     return _Baseline(
         release=release,
@@ -292,6 +360,7 @@ def baseline(
         present_debs=present_debs,
         min_free_mb=min_free_mb,
         free_path=free_path,
+        addresses=addresses,
         clock_floor=clock_floor,
         role=role,
     )
@@ -303,11 +372,11 @@ class _Neat(_Baseline):
     name = "neat"
     readme = "Neat"
 
-    def __init__(self, version: str, python: str | None):
+    def __init__(self, version: str | Sequence[str], python: str | None):
         super().__init__(
             release=None,
             python=None,
-            neat=[version],
+            neat=[version] if isinstance(version, str) else version,
             neat_python=python,
             debs=None,
             present_debs=(),
@@ -321,16 +390,16 @@ class _Neat(_Baseline):
 
     def check(self, ctx: Context) -> Problem | None:
         found = self._facts(ctx).get("neat") or "none"
-        if found == self.version:
+        if found in self.neat:
             return None
         return Problem(
             f"the board's pyneat ({self.neat_python or ctx.python}) is {found}, "
-            f"the demo is made for {self.version}",
+            f"the demo is made for {' or '.join(self.neat)}",
             self.readme,
         )
 
 
-def neat(version: str, python: str | None = None):
-    """The board's pyneat is `version`, in `python` (default: the Python the demo's app runs
-    with, `Demo(python=...)`, evaluated for the board)."""
+def neat(version: str | Sequence[str], python: str | None = None):
+    """The board's pyneat is `version` (or any of a list of versions), in `python` (default: the
+    Python the demo's app runs with, `Demo(python=...)`, evaluated for the board)."""
     return _Neat(version, python)
