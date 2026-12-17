@@ -328,7 +328,8 @@ def debs_unpacked(
     `trees`, or absolute, strictly inside one of the demo's `board_folders`; it may not meet a
     board tree's folders, and the demo's folder must be on the board (not with a checkout the
     board sees over nfs). The step is OK when the folder is there and its stamp is the hash of
-    the files' sorted sha256s (their order does not count) and of the unpacking script. The fix
+    the files' sorted sha256s (their order does not count), of the unpacking script and of the
+    options below that are given. The fix
     fetches the files (`ctx.fetch_to_board`) and, as a long board command named `name` (a-z,
     0-9, `_`, `-`, not one of the demo's parts), makes `<into>.new` afresh and unpacks them into
     it in their order (`dpkg-deb --fsys-tarfile` into Python's tarfile, on the board), every

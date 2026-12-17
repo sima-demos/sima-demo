@@ -272,6 +272,22 @@ def test_pins_from_a_function_of_the_context(tmp_path: Path, monkeypatch):
             wrong.check(ctx)
 
 
+def test_a_mistake_in_folder_of_is_one_line(tmp_path: Path):
+    """folder_of of pins a function gives runs at check and fix time, as the demo's code: an
+    exception in it is one line naming it, before anything is fetched."""
+    folders = {}
+    step = tarballs_unpacked(
+        "src", lambda ctx: [A], "src", folder_of=lambda pin: folders[pin.name], readme="Sources"
+    )
+    fake = FakeBoard()
+    ctx = context(tmp_path, step, fake)
+    for run in (step.check, step.fix):
+        with pytest.raises(StepFailed) as failed:
+            run(ctx)
+        assert str(failed.value) == f"the demo's folder_of of src: KeyError: {A.name!r}"
+    assert not [text for text in fake.remote_commands if A.sha256 in text or A.name in text]
+
+
 def test_the_steps_flags_and_its_place_among_the_board_folders():
     step = unpacked_step(role="car")
     assert (step.name, step.readme, step.fixable, step.optional) == ("src", "Sources", True, False)

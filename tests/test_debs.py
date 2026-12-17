@@ -1108,9 +1108,24 @@ def test_board_libs_that_meet_the_sysroot_are_refused(tmp_path: Path, dpkg_deb, 
     new, final, outside = tree_in(tmp_path)
     root = new.parent if root_in == "top" else new.parent.parent
     package = deb(tmp_path / "debs", "a.deb", {"usr": None, "usr/lib": None})
-    with pytest.raises(sysroot.Refused, match=f"--board-libs {folder} is .* which meets the tree"):
+    meets = f"--board-libs {folder} is .* which meets the tree .*: give board_libs a board folder"
+    with pytest.raises(sysroot.Refused, match=meets):
         sysroot.unpack(str(new), final, [package], board_libs=folder, root=str(root))
     assert links_in(new) == {} and sorted(os.listdir(new)) == ["usr"]
+    assert untouched(outside)
+
+
+@pytest.mark.parametrize("folder", ["usr/lib", "/", ""])
+def test_board_libs_that_is_no_absolute_folder_below_root_says_what_to_give(
+    tmp_path: Path, folder: str
+):
+    new, final, outside = tree_in(tmp_path)
+    with pytest.raises(sysroot.Refused) as refused:
+        sysroot.unpack(str(new), final, [], board_libs=folder, root=str(new.parent))
+    assert str(refused.value) == (
+        f"--board-libs {folder} is no absolute folder below /: give the board's library folder "
+        "(/usr/lib/aarch64-linux-gnu, say)"
+    )
     assert untouched(outside)
 
 

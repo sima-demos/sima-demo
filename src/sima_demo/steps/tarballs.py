@@ -24,6 +24,7 @@ import posixpath
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
+from sima_demo.context import demo_code
 from sima_demo.steps import Problem, StepFailed, long_command_name
 from sima_demo.steps.debs import UNPACK_PROGRESS, unpack_command
 from sima_demo.steps.downloads import Pinned, Pins, pin_list, step_pins
@@ -99,10 +100,16 @@ class _TarballsUnpacked(BoardFolder):
             _layout(self.pins, folder_of)  # the mistake shows when the Demo is made
 
     def _layout(self, ctx: Context) -> Layout:
-        """The pins for `ctx`, each with its folder, checked."""
+        """The pins for `ctx`, each with its folder, checked; a mistake in the demo's `folder_of`
+        is one line naming it (StepFailed)."""
         pins = step_pins(self.name, self.pins, ctx, "tarballs")
+
+        def folder_of(pin: Pinned) -> str:
+            with demo_code(f"folder_of of {self.name}"):
+                return self.folder_of(pin)
+
         try:
-            return _layout(pins, self.folder_of)
+            return _layout(pins, folder_of)
         except ValueError as error:
             raise StepFailed(f"the tarballs of {self.name}: {error}") from error
 

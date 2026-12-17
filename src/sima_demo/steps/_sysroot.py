@@ -262,7 +262,10 @@ def unpack(
     check_python()
     check_tree(tree)
     if board_libs is not None and not (board_libs.startswith("/") and board_libs != "/"):
-        raise Refused(f"--board-libs {board_libs} is no absolute folder below /")
+        raise Refused(
+            f"--board-libs {board_libs} is no absolute folder below /: give the board's library "
+            "folder (/usr/lib/aarch64-linux-gnu, say)"
+        )
     if board_links or board_libs is not None:
         check_root(root)
     for deb in debs:
@@ -431,7 +434,10 @@ def link_board_libs(tree: str, root: str, folder: str) -> int:
     if board is None or not os.path.isdir(board):
         return 0  # the board has no such folder
     if _inside(board, tree) or _inside(tree, board):
-        raise Refused(f"--board-libs {folder} is {board}, which meets the tree {tree}")
+        raise Refused(
+            f"--board-libs {folder} is {board}, which meets the tree {tree}: give board_libs a "
+            "board folder that neither holds the tree nor lies in it"
+        )
     count = 0
     for here, folders, files in os.walk(board):  # follows no symlink
         below = os.path.relpath(here, board)

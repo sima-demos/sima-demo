@@ -281,11 +281,11 @@ class Remote:
         return self._ssh(cmd, cmd, input, check)
 
     def run_script(self, script: str, *, check: bool = True) -> Completed:
-        """Run the bash text `script` on the board, of any size: it travels on ssh's stdin to
-        `bash -s`, which parses it whole before it runs any of it (a script cut short on its way
-        runs nothing). Its commands get /dev/null as stdin, as `run`'s do. Errors as `run`'s.
-        What does bound it is bash's parser, which recurses once per command of a list: some
-        25,000 commands in one (lines or `&&`) exhaust an 8 MB stack."""
+        """Run the bash text `script` on the board, far past `run`'s 128 KiB: it travels on ssh's
+        stdin to `bash -s`, which parses it whole before it runs any of it (a script cut short on
+        its way runs nothing). Its commands get /dev/null as stdin, as `run`'s do. Errors as
+        `run`'s. What does bound it is bash's parser, which recurses once per command of a list:
+        some 25,000 commands in one (lines or `&&`) exhaust an 8 MB stack."""
         stdin = f"{SCRIPT_START}{script}{SCRIPT_END}".encode()
         return self._ssh(SCRIPT_COMMAND, script, stdin, check)
 
