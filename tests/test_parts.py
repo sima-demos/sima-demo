@@ -297,6 +297,83 @@ def test_part_settings_subset_fingerprint(tmp_path):
     assert web_part(settings=["rate"]).settings == ("rate",)
 
 
+def test_fingerprints_without_functions_are_those_of_0_3_1(tmp_path):
+    """A part whose readiness and page port are values fingerprints as sima-demo 0.3.1 (and
+    0.4 before the readiness functions joined it) did, byte for byte: an upgrade restarts
+    nothing. The sums are those that code gave for these parts."""
+    web = Part(
+        "web",
+        "board",
+        Command("serve --port 8090"),
+        ready=(
+            Http(8090, "/health", host="127.0.0.1"),
+            LogLines((Node("n", "n_node", "ready"),)),
+            ReadyCheck(lambda ctx: None),
+        ),
+        settings=("rate",),
+    )
+    page = Part(
+        "page", "board", Command("serve page"), ready=(PageHealth(),), timeout_s=lambda ctx: 30
+    )
+    demo = Demo(
+        "cats",
+        parts=[web, page],
+        page=Page("page", 8091),
+        settings={"rate": "10", "scene": "a"},
+        steps=[],
+    )
+    ctx = make_context(demo, tmp_path / "checkout")
+    assert [part_fingerprint(ctx, part, {"A": "1"}, "pushed") for part in demo.parts] == [
+        "bc49a09d69e861867574b4b747e30c4b43f34ea1f6ed87f06f5ce0bcf91534a0",
+        "c6ac5b1770ddb80b25684ae8b7446d9b926b8507a824c01cdd535ff4400bec16",
+    ]
+    app = Demo("cats", "cat_app", steps=[], python="/opt/py/bin/python3")
+    ctx = make_context(app, tmp_path / "app")
+    assert part_fingerprint(ctx, app.parts[0], {}, None) == (
+        "ebc50be365460f8a6e5d3074b51f3cfd7551883991ea204f2f995f514a41ebd6"
+    )
+
+
+def _b_nodes(ctx) -> list[Node]:
+    return [Node(name, f"{name}_node", "ready") for name in ctx.settings["b"].split()]
+
+
+def _b_number(ctx) -> int:
+    return 8000 + len(ctx.settings["b"])
+
+
+@pytest.mark.parametrize(
+    ("ready", "page_port"),
+    [
+        ((LogLines(_b_nodes),), 8090),
+        ((Http(_b_number),), 8090),
+        ((Http(8090, host=lambda ctx: f"127.0.0.{len(ctx.settings['b'])}"),), 8090),
+        ((), _b_number),
+    ],
+    ids=["nodes", "http port", "http host", "page port"],
+)
+def test_readiness_and_page_port_from_functions_are_in_the_fingerprint(tmp_path, ready, page_port):
+    """A part that names the setting `a` only, whose LogLines nodes, Http port or host, or page
+    port is a function reading `b`: a changed `b` changes its fingerprint, a changed `c` does
+    not."""
+    demo = Demo(
+        "cats",
+        parts=[web_part(settings=("a",), ready=ready)],
+        page=Page("web", page_port),
+        settings={"a": "1", "b": "planner", "c": "x"},
+        steps=[],
+    )
+
+    def fingerprint(**settings: str) -> str:
+        ctx = make_context(demo, tmp_path / "checkout", settings=settings)
+        return part_fingerprint(ctx, demo.parts[0], {}, None)
+
+    first = fingerprint()
+    assert fingerprint(b="planner control") != first
+    assert fingerprint(c="y") == first
+    assert fingerprint(a="2") != first
+
+
 # --- starting -------------------------------------------------------------------------------------
 
 

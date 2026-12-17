@@ -744,12 +744,34 @@ def _serves_page(ctx: Context, part: Part) -> bool:
     return ctx.demo.page is not None and ctx.demo.page.part == part.name
 
 
+def _computed(ctx: Context, part: Part) -> list[object]:
+    """What functions of the context decide of `part` beyond what it runs, as rendered for `ctx`:
+    an `Http`'s port and host when either is a function, a `LogLines`' nodes (name, process,
+    ready) when they are, and the page's port (its `DEMO_PORT`) when it is one and `part`
+    serves the page. Empty when none is a function, as every part of sima-demo 0.3 is."""
+    computed: list[object] = []
+    for given, check in zip(part.ready, rendered_ready(ctx, part), strict=True):
+        if isinstance(given, Http) and (callable(given.port) or callable(given.host)):
+            computed.append({"http": [check.port, check.host]})
+        elif isinstance(given, LogLines) and callable(given.nodes):
+            computed.append(
+                {"nodes": [[node.name, node.process, node.ready] for node in check.nodes]}
+            )
+    if _serves_page(ctx, part) and callable(ctx.demo.page.port):
+        computed.append({"page_port": page_port(ctx)})
+    return computed
+
+
 def part_fingerprint(ctx: Context, part: Part, env: Mapping[str, str], pushed: str | None) -> str:
     """What `up` compares to keep `part` running: a sha256 of where it runs, what it runs as
     rendered for `ctx` (the part's role's context; a host part's is the first role's), `env`
     (the demo's, the part's own and `library_env`), the settings it names (every setting when
     it names none), `pushed` (the copied checkout's fingerprint on its board, None when nothing
-    was copied) and, for a container, the id of the image it runs (a tag can move)."""
+    was copied), for a container the id of the image it runs (a tag can move), and what
+    functions of the context decide of its readiness and page port (`_computed`): a part is
+    restarted when they give something else, also from a setting it does not name. A part
+    without such functions has the fingerprint sima-demo 0.3.1 gave it: an upgrade restarts
+    nothing."""
     run = part.run
     if isinstance(run, PythonApp):
         what = {"module": run.module, "python": ctx.for_role(part.where).python}
@@ -777,6 +799,7 @@ def part_fingerprint(ctx: Context, part: Part, env: Mapping[str, str], pushed: s
             "env": dict(env),
             "settings": {name: ctx.settings[name] for name in names},
             "pushed": pushed,
+            **({"computed": computed} if (computed := _computed(ctx, part)) else {}),
         },
         sort_keys=True,
     )

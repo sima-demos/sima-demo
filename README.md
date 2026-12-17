@@ -267,13 +267,16 @@ one line naming it (`the demo's part gateway's Http port: KeyError: 'port'`), an
 before it starts or stops anything.
 
 `up` keeps a running part whose fingerprint is unchanged: what it runs (its command, image and the
-image's id, mounts), its env, its settings and the copied checkout. Its settings are every setting,
-or only those it names in `settings` (`settings=("rate",)`; each a setting of the demo, else
-`Demo` raises ValueError): a part that names its settings is not restarted when another one
-changes. Name every setting the part reads, its readiness and timeout included: what its command
-and env render is in the fingerprint anyway, its readiness is not. A part whose fingerprint did not change keeps running wherever it is in the order; only
-the changed ones are stopped (the last first) and started again in their place, each once the part
-before it is ready, and `up` waits for the kept ones to be ready in their place too. They share
+image's id, mounts), its env, its settings, the copied checkout, and what its readiness functions
+give (an `Http`'s port and host, a `LogLines`' nodes) and, for the page's part, a page port
+function (its `DEMO_PORT`). Its settings are every setting, or only those it names in `settings`
+(`settings=("rate",)`; each a setting of the demo, else `Demo` raises ValueError): a part that
+names its settings is not restarted when another one changes, unless what its command, env,
+readiness or page port render changes with it. Name every other setting the part reads, the ones
+its `timeout_s` and a `ReadyCheck` read included: those are not in the fingerprint. A part whose
+fingerprint did not change keeps running wherever it is in the order; only the changed ones are
+stopped (the last first) and started again in their place, each once the part before it is ready,
+and `up` waits for the kept ones to be ready in their place too. They share
 the up's mark. When a part fails to start or to get ready, or a kept one is not ready, `up` stops
 the parts it started in that run, the last first; the kept parts run on and stay recorded. The
 record (`.demo/up.json`) has each part before it starts, so `down` finds whatever did.
