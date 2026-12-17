@@ -33,13 +33,14 @@ import os
 import posixpath
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
+from sima_demo.context import demo_code
 from sima_demo.remote import BOARD_BASE, BOARD_CHECKOUT, BOARD_STATE, Completed
 from sima_demo.safety import (
     board_remove_files_command,
@@ -117,6 +118,35 @@ class Pinned:
             raise ValueError(f"{self.name!r} is not a file name for the board")
         if self.name.endswith((PART, SIDECAR)):
             raise ValueError(f"the name {self.name!r} ends in {PART} or {SIDECAR}, the library's")
+
+
+Pins = Sequence[Pinned] | Callable[["Context"], Sequence[Pinned]]
+
+
+def pin_list(files: object, what: str) -> list[Pinned]:
+    """`files`, when it is a list of at least one `Pinned`; else ValueError saying that the
+    step's `what` (`debs`, `tarballs`) are such a list."""
+    if (
+        isinstance(files, (str, Pinned))
+        or not isinstance(files, Sequence)
+        or not files
+        or not all(isinstance(file, Pinned) for file in files)
+    ):
+        raise ValueError(f"the {what} are a list of Pinned files, at least one, not {files!r}")
+    return list(files)
+
+
+def step_pins(name: str, files: Pins, ctx: Context, what: str) -> list[Pinned]:
+    """The pins of the step `name`: `files` as given (`pin_list` checked them when the step was
+    made), or what its function gives for `ctx`, checked (StepFailed saying `what` they are)."""
+    if not callable(files):
+        return list(files)
+    with demo_code(f"{what} of {name}"):
+        given = files(ctx)
+    try:
+        return pin_list(given, what)
+    except ValueError as error:
+        raise StepFailed(f"the {what} of {name}: {error}") from error
 
 
 def _is_https(url: object) -> bool:

@@ -1,15 +1,20 @@
-"""Unpack Debian packages into a folder without root: a sysroot. sima-demo's `debs_unpacked` step
-sends this script to the board and runs it there with the board's own Python, one whose
-`os.path.realpath` takes `strict=os.path.ALLOW_MISSING` (3.12.11, 3.13.4 or later), as tarfile's
-own filters need to be safe:
+"""Unpack Debian packages into a folder without root (a sysroot), or source tarballs into folders
+of one. sima-demo's `debs_unpacked` and `tarballs_unpacked` steps send this script to the board
+and run it there with the board's own Python, one whose `os.path.realpath` takes
+`strict=os.path.ALLOW_MISSING` (3.12.11, 3.13.4 or later), as tarfile's own filters need to be
+safe:
 
     python3 - [--board-links] [--cmake-paths] [--board-libs <folder>] <tree> <final> <deb>...
+    python3 - --tarballs <strip> <tree> <folder> <tarball> [<folder> <tarball>]...
 
 It fills `<tree>` (a folder that resolves to exactly itself, not `/`; `<final>.new` in practice)
 with the files of each `<deb>` in turn: `dpkg-deb --fsys-tarfile` streams them into Python's
 tarfile, whose every member passes `_Filter` first. Then it rewrites the absolute variables of
-the tree's pkg-config files to lie in `<final>`, the folder the tree is swapped to. Standard
-library only.
+the tree's pkg-config files to lie in `<final>`, the folder the tree is swapped to. With
+`--tarballs`, it unpacks each `<tarball>` (any compression tarfile reads) into `<tree>/<folder>`
+(relative, without `.` or `..` parts, made before and a real folder), the first `<strip>` parts
+of each member's normalized name dropped (a member with no part left, such as the archive's top
+folder, is left out), through the same filter, against that folder. Standard library only.
 
 Three options lay the tree out for building on the board itself, next to the board's installed
 packages (the board's `/`, a `root` parameter of `unpack` for tests):
@@ -22,19 +27,19 @@ packages (the board's `/`, a `root` parameter of `unpack` for tests):
   board's `<folder>` (its subfolders too, its `cmake/` not) the tree lacks at the same path is
   linked into the tree there (configs that look for their files next to themselves).
 
-It never writes outside the tree, nor through a symlink that leads out of it: each member is
-checked against the tree as it is at that moment (the members before it unpacked), every symlink
-on its way resolved (a path that cannot be resolved, too long or a loop, is refused), so a link
-a package makes and then writes through is caught too; and nothing but a folder is written at a
-path that is a symlink already. An absolute symlink is made relative, to the same path in the
-tree; a relative one that leads out of the tree is made as it is, and nothing is ever written
-through it. A hard link must lead to a regular file in the tree. Device files and pipes are left
-out; setuid and setgid bits are dropped. Like tar, the extraction replaces an entry at a
-member's own path; nothing else is removed. A pkg-config or CMake file is rewritten only when
-it is a regular file in the tree, by renaming a new file over it. The options replace only
-symlinks, and make links and folders only where nothing is, each in a folder of the tree that
-resolves to exactly itself; they never write on the board's side, and every link they make
-resolves into the tree or the board's root.
+It never writes outside the tree (for a tarball: its folder), nor through a symlink that leads
+out of it: each member is checked against the tree as it is at that moment (the members before
+it unpacked), every symlink on its way resolved (a path that cannot be resolved, too long or a
+loop, is refused), so a link a package makes and then writes through is caught too; and
+nothing but a folder is written at a path that is a symlink already. An absolute symlink is made
+relative, to the same path in the tree; a relative one that leads out of the tree is made as it
+is, and nothing is ever written through it. A hard link must lead to a regular file in the tree.
+Device files and pipes are left out; setuid and setgid bits are dropped. Like tar, the
+extraction replaces an entry at a member's own path; nothing else is removed. A pkg-config or
+CMake file is rewritten only when it is a regular file in the tree, by renaming a new file over
+it. The options replace only symlinks, and make links and folders only where nothing is, each in
+a folder of the tree that resolves to exactly itself; they never write on the board's side, and
+every link they make resolves into the tree or the board's root.
 """
 
 from __future__ import annotations
@@ -149,17 +154,28 @@ def _resolves_in(top: str, path: str) -> bool:
 
 
 class _Filter:
-    """tarfile's extraction filter for one package: `data_filter`'s checks, made against the tree
-    as it is when the member comes, except that absolute symlinks are made relative instead of
-    refused and relative ones may lead out; the member's mode is kept (without setuid and
-    setgid), ownership is not, and device files are left out."""
+    """tarfile's extraction filter for one archive (a package, a tarball): `data_filter`'s
+    checks, made against the tree as it is when the member comes, except that absolute symlinks
+    are made relative instead of refused and relative ones may lead out; the member's mode is
+    kept (without setuid and setgid), ownership is not, and device files are left out. With
+    `strip`, the first `strip` parts of each member's normalized name (and of a hard link's
+    target) are dropped first, and a member with no part left is left out."""
 
-    def __init__(self, tree: str, deb: str):
+    def __init__(self, tree: str, archive: str, strip: int = 0):
         self.tree = tree
-        self.deb = os.path.basename(deb)
+        self.archive = os.path.basename(archive)
+        self.strip = strip
 
     def _refused(self, name: str, why: str) -> Refused:
-        return Refused(f"refusing to unpack {self.deb}, whose {name} {why}: check the package")
+        return Refused(f"refusing to unpack {self.archive}, whose {name} {why}: check the archive")
+
+    def _stripped(self, name: str) -> str | None:
+        """The normalized relative `name` without its first `strip` parts; None when no part is
+        left (the root itself, `.`, has none)."""
+        if not self.strip:
+            return name
+        parts = [] if name == "." else name.split("/")
+        return "/".join(parts[self.strip :]) or None
 
     def _in_tree(self, name: str, path: str, why: str) -> str:
         """`path` with every symlink on it resolved, missing parts allowed; Refused (saying
@@ -177,9 +193,12 @@ class _Filter:
     def __call__(self, member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
         name = posixpath.normpath(member.name.lstrip("/"))
         if name == ".." or name.startswith("../"):
-            raise self._refused(member.name, "lies outside the package's root")
+            raise self._refused(member.name, "lies outside the archive's root")
+        name = self._stripped(name)
+        if name is None:
+            return None  # a folder the strip drops
         if member.isdev():  # character and block devices, pipes
-            print(f"leaving out {name} of {self.deb}: a device file", flush=True)
+            print(f"leaving out {name} of {self.archive}: a device file", flush=True)
             return None
         # Where it is written: through every symlink the tree has now.
         path = os.path.join(self.tree, name)
@@ -208,8 +227,13 @@ class _Filter:
             changes["linkname"] = posixpath.relpath(self.tree + inside.rstrip("/"), folder)
         elif member.islnk():
             linkname = posixpath.normpath(member.linkname.lstrip("/"))
-            target = os.path.join(self.tree, linkname)
             out = f"is a hard link to {member.linkname}, out of the tree"
+            if linkname == ".." or linkname.startswith("../"):
+                raise self._refused(name, out)
+            linkname = self._stripped(linkname)
+            if linkname is None:
+                raise self._refused(name, f"is a hard link to {member.linkname}, which is stripped")
+            target = os.path.join(self.tree, linkname)
             real = self._in_tree(name, target, out)
             if not os.path.isfile(real):
                 raise self._refused(name, f"is a hard link to {member.linkname}, no file in it")
@@ -235,11 +259,7 @@ def unpack(
     """Unpack `debs` into `tree`, in their order, and rewrite its pkg-config files for `final`;
     with the options, lay it out for building next to the board's root `root` (the module's
     docstring says how)."""
-    if not hasattr(os.path, "ALLOW_MISSING"):
-        raise Refused(
-            f"python3 {sys.version.split()[0]} has no os.path.ALLOW_MISSING, which a safe "
-            "unpacking needs: use Python 3.12.11, 3.13.4 or later on the board"
-        )
+    check_python()
     check_tree(tree)
     if board_libs is not None and not (board_libs.startswith("/") and board_libs != "/"):
         raise Refused(f"--board-libs {board_libs} is no absolute folder below /")
@@ -256,6 +276,32 @@ def unpack(
     if board_libs is not None:
         count = link_board_libs(tree, root, board_libs)
         print(f"linked {count} of the board's files in {board_libs} into the tree", flush=True)
+
+
+def unpack_tarballs(tree: str, tarballs: list[tuple[str, str]], strip: int) -> None:
+    """Unpack each `(folder, tarball)` into `<tree>/<folder>`, in their order: `folder` is
+    relative, without `.` or `..` parts, and already a real folder; the first `strip` parts of
+    each member's name are dropped (`_Filter`)."""
+    check_python()
+    check_tree(tree)
+    for folder, tarball in tarballs:
+        if folder.startswith("/") or any(part in ("", ".", "..") for part in folder.split("/")):
+            raise Refused(f"the folder {folder} is not relative, or has . or .. parts")
+        into = os.path.join(tree, folder)
+        check_tree(into)
+        print(f"unpacking {os.path.basename(tarball)}", flush=True)
+        with tarfile.open(tarball, "r:*") as archive:
+            archive.errorlevel = 2  # an error tarfile would only log fails the tarball too
+            archive.extractall(into, filter=_Filter(into, tarball, strip))
+
+
+def check_python() -> None:
+    """Refused unless this Python's `os.path.realpath` takes `strict=os.path.ALLOW_MISSING`."""
+    if not hasattr(os.path, "ALLOW_MISSING"):
+        raise Refused(
+            f"python3 {sys.version.split()[0]} has no os.path.ALLOW_MISSING, which a safe "
+            "unpacking needs: use Python 3.12.11, 3.13.4 or later on the board"
+        )
 
 
 def check_tree(tree: str) -> None:
@@ -416,14 +462,23 @@ def link_board_libs(tree: str, root: str, folder: str) -> int:
 
 USAGE = (
     "sima-demo: usage: python3 - [--board-links] [--cmake-paths] [--board-libs <folder>] "
-    "<tree> <final> <deb>..."
+    "<tree> <final> <deb>..., or python3 - --tarballs <strip> <tree> <folder> <tarball> "
+    "[<folder> <tarball>]..."
 )
 
 
-def main(arguments: list[str], root: str = BOARD) -> int:
-    """The script's command line; `root` is the board's root (a folder in tests)."""
-    options: dict = {}
+def _command(arguments: list[str], root: str) -> Callable[[], None] | None:
+    """What the command line asks for, ready to run; None when it cannot be read."""
     arguments = list(arguments)
+    if arguments[:1] == ["--tarballs"]:
+        strip, rest = arguments[1:2], arguments[2:]
+        if not (strip and strip[0].isascii() and strip[0].isdigit()):
+            return None
+        if len(rest) < 3 or len(rest) % 2 != 1:
+            return None
+        pairs = list(zip(rest[1::2], rest[2::2], strict=True))
+        return lambda: unpack_tarballs(rest[0], pairs, int(strip[0]))
+    options: dict = {}
     while arguments and arguments[0].startswith("--"):
         option = arguments.pop(0)
         if option in ("--board-links", "--cmake-paths"):
@@ -431,13 +486,20 @@ def main(arguments: list[str], root: str = BOARD) -> int:
         elif option == "--board-libs" and arguments:
             options["board_libs"] = arguments.pop(0)
         else:
-            print(USAGE, file=sys.stderr)
-            return 2
+            return None
     if len(arguments) < 3:
+        return None
+    return lambda: unpack(arguments[0], arguments[1], arguments[2:], **options, root=root)
+
+
+def main(arguments: list[str], root: str = BOARD) -> int:
+    """The script's command line; `root` is the board's root (a folder in tests)."""
+    command = _command(arguments, root)
+    if command is None:
         print(USAGE, file=sys.stderr)
         return 2
     try:
-        unpack(arguments[0], arguments[1], arguments[2:], **options, root=root)
+        command()
     except (Refused, OSError, tarfile.TarError) as error:
         print(f"sima-demo: {error}", file=sys.stderr)
         return 1

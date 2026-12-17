@@ -755,8 +755,8 @@ AWAY = {"usr": None, "usr/away": "../../outside"}  # a link out, made as it is
         ([{**AWAY, "usr/h": Hard("usr/away/secret")}], "usr/h is a hard link to usr/away"),
         ([{"usr": None, "usr/h": Hard("/../outside/secret")}], "usr/h is a hard link to"),
         # names
-        ([{"../outside/y": b"y"}], "../outside/y lies outside the package's root"),
-        ([{"usr": None, "usr/../../outside/y": b"y"}], "lies outside the package's root"),
+        ([{"../outside/y": b"y"}], "../outside/y lies outside the archive's root"),
+        ([{"usr": None, "usr/../../outside/y": b"y"}], "lies outside the archive's root"),
         ([{".": "/"}], "is a link in place of the tree itself"),
     ],
 )

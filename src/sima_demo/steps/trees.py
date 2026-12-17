@@ -18,7 +18,8 @@ the roots, and a board path that is a symlink is refused before anything is made
 copy brings without write permission for their owner (a read-only folder in a source) get it in
 `.new`, before the swap, so that the guarded delete can empty them once they are replaced.
 
-All of this but the copy is `BoardFolder`'s, which `debs.debs_unpacked` shares;
+All of this but the copy is `BoardFolder`'s, which `debs.debs_unpacked` and
+`tarballs.tarballs_unpacked` share (with the long command that fills `.new` on the board);
 `ros.colcon_build` shares its board path, its stamp and its place among the board folders.
 """
 
@@ -38,6 +39,7 @@ from sima_demo.remote import Completed
 from sima_demo.safety import (
     UnsafeBoardPath,
     UnsafeDelete,
+    board_delete_command,
     folders_below,
     paths_meet,
     real_folder,
@@ -173,9 +175,10 @@ class Target:
 
 
 class BoardFolder:
-    """What the steps that fill one folder on the board share (`board_tree`, `debs_unpacked`):
-    the folder's board path, where it lies, its stamp, the check of both, the making of
-    `<board path>.new` and the fix's end (swap it in, write the stamp). `colcon_build`, which
+    """What the steps that fill one folder on the board share (`board_tree`, `debs_unpacked`,
+    `tarballs_unpacked`): the folder's board path, where it lies, its stamp, the check of both,
+    the making of `<board path>.new` and the fix's end (swap it in, write the stamp), or the
+    long command that does all of it on the board (`_fill_script`). `colcon_build`, which
     builds in its folder, uses the board path, the stamp and the nfs refusal only. A subclass
     names its function in `kind`, for messages."""
 
@@ -242,6 +245,31 @@ class BoardFolder:
         ctx.remote.run(self._writable(target))
         ctx.remote.run(target.swap)
         self._stamp(ctx).write(value)
+
+    def _fill_script(
+        self, ctx: Context, target: Target, value: str, fill: str, fresh: Sequence[str] = ()
+    ) -> str:
+        """The long command of a step whose board command `fill` fills `.new` on the board
+        (`debs_unpacked`, `tarballs_unpacked`), which owns everything from the stamp to the
+        stamp: it removes the stamp (so a run stopped anywhere runs again), deletes what an
+        earlier run left in `.new` (the guarded board delete), makes it and the `fresh`
+        folders in it (below the root, which must exist, every folder checked), runs `fill`,
+        swaps `.new` in and writes the stamp `value` last. So a run collected or followed by a
+        later setup is finished whole, its stamp stays, and two runs never swap in each
+        other's `.new`. The stamp in its first line makes other inputs another run."""
+        new, root = target.new, target.root
+        begin = [
+            self._stamp(ctx).remove_command(),
+            board_delete_command(new, root, home=ctx.remote.home()),
+            self._make_folders(root, root_missing(ctx, root), target.out, [new, *fresh]),
+            real_folder(new),
+        ]
+        finish = [self._writable(target), target.swap, self._stamp(ctx).write_command(value)]
+        return (
+            f"# {self.kind} {self.name} {value}\n"
+            f"{' && '.join(begin)} && {fill}\n"
+            f"{' && '.join(finish)}"
+        )
 
     def _make_folders(self, root: str, missing: str, out: str, fresh: list[str]) -> str:
         """A board command that makes nothing at or above `root`, which must exist (else it
@@ -410,10 +438,10 @@ def _folders_used(path: str) -> list[str]:
 
 def check_board_trees(steps: Sequence[Step], first_role: str) -> None:
     """ValueError naming both steps when two board folder steps (`board_tree`,
-    `debs_unpacked`, `colcon_build`) for the same role's board would use the same folders: one's
-    board path (or its `.new` or `.old`) is, lies in or holds the other's. Relative board paths
-    are compared with relative ones (all in the demo's `trees`), absolute with absolute (never in
-    the demo's folder)."""
+    `debs_unpacked`, `tarballs_unpacked`, `colcon_build`) for the same role's board would use
+    the same folders: one's board path (or its `.new` or `.old`) is, lies in or holds the
+    other's. Relative board paths are compared with relative ones (all in the demo's `trees`),
+    absolute with absolute (never in the demo's folder)."""
     trees = [step for step in steps if isinstance(step, BoardFolder)]
     for index, first in enumerate(trees):
         for second in trees[index + 1 :]:
@@ -434,9 +462,9 @@ def check_board_trees(steps: Sequence[Step], first_role: str) -> None:
 def check_build_dependencies(steps: Sequence[Step], first_role: str) -> None:
     """ValueError naming the step when a board folder step's `depends_on` (`colcon_build`)
     names a step that is no board folder step (`board_tree`, `debs_unpacked`,
-    `colcon_build`), one of another role's board, or one listed after it; or when one of its
-    `underlays` is, or lies in, the board folder of a step of its board that `depends_on` does
-    not name (its stamp would not count)."""
+    `tarballs_unpacked`, `colcon_build`), one of another role's board, or one listed after it;
+    or when one of its `underlays` is, or lies in, the board folder of a step of its board that
+    `depends_on` does not name (its stamp would not count)."""
     folders = [step for step in steps if isinstance(step, BoardFolder)]
     named = {known.name: (where, known) for where, known in enumerate(folders)}
     for index, step in enumerate(folders):
@@ -446,8 +474,9 @@ def check_build_dependencies(steps: Sequence[Step], first_role: str) -> None:
             where, known = named.get(dependency, (None, None))
             if known is None:
                 raise ValueError(
-                    f"{kind} depends on {dependency!r}, which is no board_tree, debs_unpacked "
-                    "or colcon_build step of the demo: name the step that makes its stamp"
+                    f"{kind} depends on {dependency!r}, which is no board_tree, debs_unpacked, "
+                    "tarballs_unpacked or colcon_build step of the demo: name the step that "
+                    "makes its stamp"
                 )
             if (known.role or first_role) != role:
                 raise ValueError(

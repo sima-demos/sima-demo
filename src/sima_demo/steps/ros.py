@@ -69,6 +69,21 @@ def _source(path: object) -> str:
     return given_board_path(path)
 
 
+def _cmake_arg(argument: object) -> str:
+    """`argument`, when it is one line of text that colcon passes on to CMake: not empty, and
+    not starting with `--`, which colcon reads as an option of its own."""
+    if (
+        not isinstance(argument, str)
+        or not argument
+        or argument.startswith("--")
+        or any(char in argument for char in NOT_ONE_LINE)
+    ):
+        raise ValueError(
+            f"{argument!r} is no CMake argument for colcon (one line of text, not starting with --)"
+        )
+    return argument
+
+
 def _named(name: object, what: str, rule: re.Pattern[str]) -> str:
     if not (isinstance(name, str) and rule.fullmatch(name)):
         raise ValueError(f"{name!r} is not {what}")
@@ -103,6 +118,7 @@ class _ColconBuild(BoardFolder):
         depends_on: Sequence[str],
         packages_up_to: Sequence[str],
         workers: int | None,
+        cmake_args: Sequence[str],
         extra_stamp: Callable[[Context], str] | None,
         readme: str,
         role: str | None,
@@ -133,6 +149,10 @@ class _ColconBuild(BoardFolder):
         ):
             raise ValueError(f"workers is a number of parallel jobs above 0, not {workers!r}")
         self.workers = workers
+        self.cmake_args = tuple(
+            _cmake_arg(argument)
+            for argument in _list(cmake_args, "cmake_args is a list of CMake arguments")
+        )
         if extra_stamp is not None and not callable(extra_stamp):
             raise ValueError(f"extra_stamp is a function of the context, not {extra_stamp!r}")
         self.extra_stamp = extra_stamp
@@ -148,6 +168,8 @@ class _ColconBuild(BoardFolder):
             argv += ["--packages-up-to", *self.packages_up_to]
         if self.workers is not None:
             argv += ["--parallel-workers", str(self.workers)]
+        if self.cmake_args:
+            argv += ["--cmake-args", *self.cmake_args]  # last: colcon gives CMake all after it
         sourced = [f". {shlex.quote(path)}" for path in (*self.sources, *underlays)]
         build = " && ".join([f"cd -- {shlex.quote(out)}", *sourced, shlex.join(argv)])
         return out, root, src, build
@@ -271,6 +293,7 @@ def colcon_build(
     depends_on: Sequence[str] = (),
     packages_up_to: Sequence[str] = (),
     workers: int | None = None,
+    cmake_args: Sequence[str] = (),
     extra_stamp: Callable[[Context], str] | None = None,
     readme: str,
     role: str | None = None,
@@ -287,12 +310,12 @@ def colcon_build(
     must be on the board (not with a checkout the board sees over nfs). `sources` (required, as
     where ROS 2 is installed differs between boards; may be empty) are absolute paths of setup
     files on the board, such as ROS 2's own `setup.bash`, sourced in their order; then each
-    underlay's
-    `<underlay>/install/local_setup.bash` (another workspace, built before). `depends_on` names
-    the steps whose stamps (`.stamps/<step>.sha256` in the demo's board folder) count as inputs:
-    the board tree of the sources and the steps that build the underlays. Each must be a board
-    folder step (`board_tree`, `debs_unpacked`, `colcon_build`) of the same board listed before
-    this one, and an underlay that is another step's board folder needs that step in
+    underlay's `<underlay>/install/local_setup.bash` (another workspace, built before).
+    `depends_on` names the steps whose stamps (`.stamps/<step>.sha256` in the demo's board
+    folder) count as inputs: the board tree (or unpacked tarballs) of the sources and the steps
+    that build the underlays. Each must be a board folder step (`board_tree`, `debs_unpacked`,
+    `tarballs_unpacked`, `colcon_build`) of the same board listed before this one, and an
+    underlay that is another step's board folder needs that step in
     `depends_on`: else the Demo refuses it when it is made (`check_build_dependencies`).
 
     The step is OK when `<ws>/install/local_setup.bash` is there and its stamp is the hash of
@@ -300,7 +323,8 @@ def colcon_build(
     text the host gives, when given) and of the build command. The fix, a long board command named
     `name` (a-z, 0-9, `_`, `-`, not one of the demo's parts), makes the workspace when it is not
     there, sources the files with `.`, runs `colcon build --base-paths <src>`
-    (`--packages-up-to <packages_up_to>`, `--parallel-workers <workers>` when given) in it and
+    (`--packages-up-to <packages_up_to>`, `--parallel-workers <workers>` and, last,
+    `--cmake-args <cmake_args>` when given, such as `-DBUILD_TESTING=OFF`) in it and
     writes the stamp when colcon succeeded and the stamps of `depends_on` did not change
     meanwhile; setup prints colcon's `Starting >>>`, `Finished <<<`, `Failed <<<` and
     `Aborted <<<` lines. `up` only checks it unless `in_up="fix"`. Its problems point to the
@@ -315,6 +339,7 @@ def colcon_build(
         depends_on,
         packages_up_to,
         workers,
+        cmake_args,
         extra_stamp,
         readme,
         role,

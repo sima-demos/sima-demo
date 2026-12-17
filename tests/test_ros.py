@@ -313,6 +313,26 @@ def test_packages_up_to_and_workers_reach_argv(tmp_path: Path, board: Board, mon
     assert f" && {build(board, *argv)} && " in runs[0][1]
 
 
+def test_colcon_cmake_args_in_command_and_stamp(tmp_path: Path, board: Board, monkeypatch):
+    """`--cmake-args` comes last (colcon reads everything after it as CMake's), and changing
+    the arguments makes the workspace outdated."""
+    cmake_args = ("-DBUILD_TESTING=OFF", "-DPython3_EXECUTABLE=/usr/bin/python3")
+    step = nodes(cmake_args=cmake_args, workers=2)
+    board.stamp("files", FILES)
+    board.stamp("msgs", MSGS)
+    ctx = context(tmp_path, step, board.fake)
+    runs = recording(monkeypatch, ctx)
+    step.fix(ctx)
+    argv = ("--parallel-workers", "2", "--cmake-args", *cmake_args)
+    value = stamp_of(board, argv=argv)
+    assert runs[0][1].splitlines()[0] == f"# colcon_build nodes {value}"
+    assert f" && {build(board, *argv)} && " in runs[0][1]
+    built(board, argv=argv)
+    assert step.check(ctx) is None
+    assert nodes(cmake_args=cmake_args[:1], workers=2).check(ctx).state == "outdated"
+    assert nodes(workers=2).check(ctx).state == "outdated"
+
+
 def test_extra_stamp_goes_into_the_stamp_and_the_script_text(
     tmp_path: Path, board: Board, monkeypatch
 ):
@@ -403,6 +423,11 @@ def test_a_checkout_the_board_sees_over_nfs_is_refused(tmp_path: Path):
         {"ws": ""},
         {"ws": "."},
         {"in_up": "sometimes"},
+        {"cmake_args": "-DBUILD_TESTING=OFF"},
+        {"cmake_args": [""]},
+        {"cmake_args": [3]},
+        {"cmake_args": ["-DA=1\n-DB=2"]},
+        {"cmake_args": ["--trace"]},
     ],
 )
 def test_what_reaches_the_shell_is_checked(changes):
@@ -460,8 +485,8 @@ def test_a_dependency_is_a_board_folder_step_of_the_demo():
     with pytest.raises(ValueError) as raised:
         demo_of(files, nodes(depends_on=["files", "mgs"], underlays=[]))
     assert str(raised.value) == (
-        "the colcon_build step 'nodes' depends on 'mgs', which is no board_tree, debs_unpacked or "
-        "colcon_build step of the demo: name the step that makes its stamp"
+        "the colcon_build step 'nodes' depends on 'mgs', which is no board_tree, debs_unpacked, "
+        "tarballs_unpacked or colcon_build step of the demo: name the step that makes its stamp"
     )
     ros = debs_installed(
         "ros", [Pinned("https://x.example/a.deb", "a" * 64)], packages={"ros": "1"}, readme="R"

@@ -27,22 +27,20 @@ from __future__ import annotations
 import hashlib
 import posixpath
 import shlex
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from importlib import resources
 from typing import TYPE_CHECKING
 
-from sima_demo.context import demo_code
-from sima_demo.safety import board_delete_command, real_folder
 from sima_demo.steps import Problem, StepFailed, in_up_value, long_command_name
 from sima_demo.steps.board import deb_name, deb_version, deb_versions_command, key_values
-from sima_demo.steps.downloads import Pinned
+from sima_demo.steps.downloads import Pinned, Pins, pin_list, step_pins
 from sima_demo.steps.stamp import inputs_hash
-from sima_demo.steps.trees import BoardFolder, Target, root_missing
+from sima_demo.steps.trees import BoardFolder, Target
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
 
-Debs = Sequence[Pinned] | Callable[["Context"], Sequence[Pinned]]
+Debs = Pins
 INSTALL = (
     "DEBIAN_FRONTEND=noninteractive",  # sudo sets it for apt-get: no questions
     "apt-get",
@@ -67,7 +65,7 @@ ARCHIVE_INSTALL = (
     "DPkg::Lock::Timeout=300",
 )
 INSTALL_PROGRESS = "^(Unpacking|Setting up) "  # apt's lines setup prints
-UNPACK_PROGRESS = "^unpacking "  # _sysroot.py's lines setup prints
+UNPACK_PROGRESS = "^unpacking "  # _sysroot.py's lines setup prints (for tarballs too)
 HELD = "held "  # the check's lines for the packages apt-mark holds
 SYSROOT = resources.files("sima_demo.steps").joinpath("_sysroot.py").read_text()
 END = "SIMA_DEMO_SYSROOT"  # the here-document's end, which no line of the script is
@@ -76,27 +74,11 @@ if END in SYSROOT.splitlines():
 SYSROOT_SHA256 = hashlib.sha256(SYSROOT.encode()).hexdigest()
 
 
-def _debs(debs: object) -> list[Pinned]:
-    if (
-        isinstance(debs, (str, Pinned))
-        or not isinstance(debs, Sequence)
-        or not debs
-        or not all(isinstance(deb, Pinned) for deb in debs)
-    ):
-        raise ValueError(f"the debs are a list of Pinned files, at least one, not {debs!r}")
-    return list(debs)
-
-
-def _pins(name: str, debs: Debs, ctx: Context) -> list[Pinned]:
-    """The step's pins: as given, or what its function gives for `ctx`, checked."""
-    if not callable(debs):
-        return list(debs)
-    with demo_code(f"debs of {name}"):
-        given = debs(ctx)
-    try:
-        return _debs(given)
-    except ValueError as error:
-        raise StepFailed(f"the debs of {name}: {error}") from error
+def unpack_command(arguments: Sequence[str]) -> str:
+    """Board shell text that runs `_sysroot.py` with the board's `python3` and `arguments` (as
+    a here-document, so its text reaches the board with the long command), and exits 1 when it
+    fails. Ends with the here-document's last line."""
+    return f"python3 - {shlex.join(arguments)} <<'{END}' || exit 1\n{SYSROOT}{END}"
 
 
 def _sums(pins: Sequence[Pinned]) -> str:
@@ -121,7 +103,7 @@ class _DebsInstalled:
     ):
         self.name = self.long_command = long_command_name(name, "Debian packages")
         self.in_up = in_up_value(name, in_up)
-        self.debs = debs if callable(debs) else _debs(debs)
+        self.debs = debs if callable(debs) else pin_list(debs, "debs")
         if not isinstance(packages, Mapping) or not packages:
             raise ValueError(
                 f"packages maps the installed packages to their versions: {packages!r}"
@@ -188,7 +170,7 @@ class _DebsInstalled:
                 f"{', '.join(missing)} are not installed and the board {ctx.board.ssh_target} "
                 f"is offline: install them by hand ({self.readme})"
             )
-        pins = _pins(self.name, self.debs, ctx)
+        pins = step_pins(self.name, self.debs, ctx, "debs")
         paths = list(ctx.fetch_to_board(pins).values())
         commands = [shlex.join([*INSTALL, *paths])]
         if self.hold:
@@ -284,7 +266,7 @@ class _DebsUnpacked(BoardFolder):
     ):
         super().__init__(long_command_name(name, "Debian packages"), into, readme, role, in_up)
         self.long_command = self.name
-        self.debs = debs if callable(debs) else _debs(debs)
+        self.debs = debs if callable(debs) else pin_list(debs, "debs")
         board_links, cmake_paths, board_libs = layout
         self.options: list[str] = []  # _sysroot.py's, in its order
         self.options += ["--board-links"] if board_links else []
@@ -301,13 +283,13 @@ class _DebsUnpacked(BoardFolder):
         self._refuse_nfs(ctx)
         return self._compare(
             ctx,
-            self._value(_pins(self.name, self.debs, ctx)),
+            self._value(step_pins(self.name, self.debs, ctx, "debs")),
             "its packages changed since they were unpacked, or the unpacking did not finish",
         )
 
     def fix(self, ctx: Context) -> None:
         self._refuse_nfs(ctx)
-        pins = _pins(self.name, self.debs, ctx)
+        pins = step_pins(self.name, self.debs, ctx, "debs")
         target = self._target(ctx)
         paths = list(ctx.fetch_to_board(pins).values())  # before the old folder's stamp goes
         value = self._value(pins)
@@ -315,28 +297,10 @@ class _DebsUnpacked(BoardFolder):
         ctx.run_long(self.name, self._script(ctx, target, paths, value), progress=UNPACK_PROGRESS)
 
     def _script(self, ctx: Context, target: Target, paths: list[str], value: str) -> str:
-        """The long command, which owns everything from the stamp to the stamp: it removes the
-        stamp (so a run stopped anywhere runs again), deletes what an earlier run left in
-        `.new`, makes it (below the root, which must exist, every folder checked), fills it,
-        swaps it in and writes the stamp last. So a run collected or followed by a later setup
-        is finished whole, its stamp stays, and two runs never swap in each other's `.new`. The
-        stamp in its text makes other files under the same names, or another script, another
-        run."""
-        new, root = target.new, target.root
-        fresh = [
-            self._stamp(ctx).remove_command(),
-            board_delete_command(new, root, home=ctx.remote.home()),
-            self._make_folders(root, root_missing(ctx, root), target.out, [new]),
-            real_folder(new),
-        ]
-        finish = [self._writable(target), target.swap, self._stamp(ctx).write_command(value)]
-        arguments = shlex.join([*self.options, new, target.out, *paths])
-        return (
-            f"# debs_unpacked {self.name} {value}\n"
-            f"{' && '.join(fresh)} && python3 - {arguments} <<'{END}' || exit 1\n"
-            f"{SYSROOT}{END}\n"
-            f"{' && '.join(finish)}"
-        )
+        """The long command (`BoardFolder._fill_script`): `_sysroot.py` fills `.new` with the
+        packages."""
+        arguments = [*self.options, target.new, target.out, *paths]
+        return self._fill_script(ctx, target, value, unpack_command(arguments))
 
 
 def debs_unpacked(
