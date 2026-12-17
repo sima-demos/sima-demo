@@ -7,6 +7,7 @@ host's Docker a FakeDocker; waits take no real time and nothing runs.
 from __future__ import annotations
 
 import io
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -116,7 +117,9 @@ class World:
     events: list[str] = field(default_factory=list)  # starts and stops, on the board and host
     instance: str | None = None  # the mark of the stack that runs on the board
     processes: dict[int, str] = field(default_factory=dict)
-    log: list[str] = field(default_factory=list)
+    log: list[str] = field(default_factory=list)  # since the stack's last start
+    rotated: list[str] = field(default_factory=list)  # the log before it, `<log>.1`
+    reads_from: list[int] = field(default_factory=list)  # the byte each read of the log asked from
     crashes: bool = False  # the stack's nodes die over and over
     drops_at_start: bool = False  # the board stops answering when the stack starts
     silent_after_start: bool = False  # the board starts the stack, then stops answering
@@ -150,6 +153,8 @@ class World:
     def _start(self, call: Call) -> Completed:
         self.started.append(call.remote)
         self.events.append("start stack")
+        if ".log.1" in call.remote:  # the start moves the log to `<log>.1`
+            self.rotated, self.log = self.log, []
         self.instance = call.remote.split("DEMO_INSTANCE=", 1)[1].split()[0]
         self.processes = {PLANNER: "python3 planner_node", CONTROL: "python3 control_node"}
         self.say("[INFO] [planner-1]: process started with pid [5001]")
@@ -184,10 +189,18 @@ class World:
         return Completed(0, self._found(call), "")
 
     def _read(self, call: Call) -> Completed:
+        """The log's size, its bytes from where the read asks (`tail -c +N`), the processes and
+        the clock, as `readiness._read`'s one call prints them."""
         found = self._found(call)
         commands = "".join(f"{pid} {self.processes[pid]}\n" for pid in self.processes if found)
-        log = "".join(f"{line}\n" for line in self.log)
-        out = f"{log}\n{SECTION}\n{found}\n\n{SECTION}\n{commands}\n{SECTION}\n{self.now}\n"
+        log = "".join(f"{line}\n" for line in self.log).encode()
+        since = int(re.search(r'if \[ "\$size" -gt (\d+) \]', call.remote)[1])
+        self.reads_from.append(since)
+        text = log[since:].decode()
+        out = (
+            f"{len(log)}\n{SECTION}\n{text}\n{SECTION}\n{found}\n\n{SECTION}\n{commands}\n"
+            f"{SECTION}\n{self.now}\n"
+        )
         return Completed(0, out, "")
 
     def _date(self, call: Call) -> Completed:

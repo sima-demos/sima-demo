@@ -47,7 +47,7 @@ from sima_demo.parts import (
     parse_environ_search,
     stop_processes,
 )
-from sima_demo.readiness import SECTION
+from sima_demo.readiness import SECTION, log_bytes_command
 from sima_demo.remote import BoardUnreachable, CommandFailed
 from sima_demo.safety import (
     PARTIAL,
@@ -191,15 +191,8 @@ def _look(ctx: Context, long: _Long, since: int | None) -> _Look:
         section,
         f"cat -- {q(long.path(SCRIPT))} 2>/dev/null",
         section,
-        f"size=$(stat -c %s -- {q(long.log)} 2>/dev/null) || size=0",
-        'printf %s "$size"',
-        section,
+        log_bytes_command(long.log, since),
     ]
-    if since is not None:
-        command.append(
-            f'if [ "$size" -gt {since} ]; then '
-            f'tail -c +{since + 1} -- {q(long.log)} | head -c "$((size - {since}))"; fi'
-        )
     out = ctx.remote.run("; ".join(command)).stdout
     sections = out.split(f"\n{SECTION}\n", 5)
     garbled = StepFailed(

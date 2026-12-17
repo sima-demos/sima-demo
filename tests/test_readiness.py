@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from sima_demo import LogLines, Node
 from sima_demo.boards import Board
-from sima_demo.readiness import ReadyHold, log_state, read_log_and_processes
+from sima_demo.readiness import FollowedLog, ReadyHold, log_state, read_log_and_processes
 from sima_demo.remote import Completed, Remote
 from sima_demo.state import StateError
 from sima_demo.testing import BOARD_ADDRESS, FakeBoard
@@ -189,6 +191,72 @@ def test_last_lines_are_the_last_25():
     assert log_state(lines, SPEC, {}, NOW).last_lines == tuple(lines[-25:])
 
 
+def test_two_nodes_one_process_both_ready():
+    """Two nodes in one process (components in one container): its start counts for both, each
+    is ready by its own ready line after it, and a restart of the process is one restart of the
+    part."""
+    spec = LogLines(
+        (
+            Node("filter", r"component_container", r"filter\]: subscribed"),
+            Node("tracker", r"component_container", r"tracker\]: subscribed"),
+        )
+    )
+    lines = [start(900, "component_container", 10), line(901, "[filter]: subscribed")]
+    state = log_state(lines, spec, {10: "/opt/lib/component_container --x"}, NOW)
+    assert ready(state, "filter").ready and not ready(state, "tracker").ready
+    assert ready(state, "tracker").pids == (10,)
+    lines.append(line(902, "[tracker]: subscribed"))
+    assert all(
+        node.ready for node in log_state(lines, spec, {10: "c component_container"}, NOW).nodes
+    )
+    lines += [
+        line(950, "[ERROR] [component_container-1]: process has died [pid 10, exit code -11]"),
+        start(951, "component_container", 11),
+        line(952, "[tracker]: subscribed"),
+    ]
+    restarted = log_state(lines, spec, {11: "/opt/lib/component_container --x"}, NOW)
+    assert ready(restarted, "tracker").ready and not ready(restarted, "filter").ready
+    assert [node.restarts for node in restarted.nodes] == [1, 1]
+    assert restarted.restarts == 1
+
+
+def test_same_executable_distinct_patterns():
+    """Two nodes of one executable, started under their own node names: patterns that tell the
+    names apart give each node its own process, start and ready line. Patterns that match both
+    processes tell them apart no more: each node takes the starts of both."""
+    exe = r"lib/filters/resize_node( |$)"
+    distinct = LogLines(
+        (
+            Node("front", rf"{exe}.*__node:=front( |$)", r"\[front\]: ready"),
+            Node("rear", rf"{exe}.*__node:=rear( |$)", r"\[rear\]: ready"),
+        )
+    )
+    processes = {
+        10: "/ws/lib/filters/resize_node --ros-args -r __node:=front",
+        11: "/ws/lib/filters/resize_node --ros-args -r __node:=rear",
+    }
+    lines = [
+        line(900, "[INFO] [resize_node-1]: process started with pid [10]"),
+        line(900, "[INFO] [resize_node-2]: process started with pid [11]"),
+        line(901, "[rear]: ready"),
+    ]
+    state = log_state(lines, distinct, processes, NOW)
+    assert (ready(state, "front").pids, ready(state, "rear").pids) == ((10,), (11,))
+    assert ready(state, "rear").ready and not ready(state, "front").ready
+    state = log_state([*lines, line(902, "[front]: ready")], distinct, processes, NOW)
+    assert all(node.ready for node in state.nodes)
+    assert [node.restarts for node in state.nodes] == [0, 0]
+    alike = LogLines(
+        (
+            Node("front", exe, r"\[front\]: ready"),
+            Node("rear", exe, r"\[rear\]: ready"),
+        )
+    )
+    state = log_state(lines, alike, processes, NOW)
+    assert [node.pids for node in state.nodes] == [(10, 11), (10, 11)]
+    assert [node.restarts for node in state.nodes] == [1, 1]  # the other's start, as theirs
+
+
 def test_started_needs_exactly_one_group():
     for pattern in (r"started with pid \d+", r"(\w+) started with pid (\d+)"):
         with pytest.raises(ValueError, match="exactly one"):
@@ -198,9 +266,12 @@ def test_started_needs_exactly_one_group():
 # --- the board read ---------------------------------------------------------------------------
 
 
-def board_output(log: str, found: str, cmdlines: str, clock: int = 1234) -> str:
+def board_output(log: str, found: str, cmdlines: str, clock: int = 1234, size: int = -1) -> str:
+    """What the board prints for a read: the log's `size` (by default that of `log`, the bytes
+    read), `log`, the marked processes `found`, their command lines and the clock."""
     sep = "@@sima-demo-section@@"
-    return f"{log}\n{sep}\n{found}\n\n{sep}\n{cmdlines}\n{sep}\n{clock}\n"
+    size = len(log.encode()) if size < 0 else size
+    return f"{size}\n{sep}\n{log}\n{sep}\n{found}\n\n{sep}\n{cmdlines}\n{sep}\n{clock}\n"
 
 
 def test_read_log_and_processes_splits_the_one_call():
@@ -254,3 +325,44 @@ def test_read_log_and_processes_refuses_a_clock_that_is_no_epoch_second(clock: s
         read_log_and_processes(
             Remote(Board(host=BOARD_ADDRESS), fake), "/l", "1700000000-42-7", "ros"
         )
+
+
+class GrowingLog:
+    """A board whose part log is `text` (bytes, which the test changes between reads): each read
+    answers from the byte it asks for up to the log's size, and is noted."""
+
+    def __init__(self) -> None:
+        self.text = b""
+        self.asked: list[int] = []
+
+    def run(self, cmd, *, check=True, input=None):
+        since = int(re.search(r'if \[ "\$size" -gt (\d+) \]', cmd)[1])
+        self.asked.append(since)
+        found = "/proc/10/environ:DEMO_INSTANCE=1700000000-42-7\n/proc/10/environ:DEMO_PART=ros\n"
+        new = self.text[since:].decode()
+        return Completed(0, board_output(new, found, "10 /opt/talker\n", size=len(self.text)), "")
+
+
+def test_incremental_read_carries_offset():
+    """Each read asks only for the bytes after the last one's (a byte offset, so a character of
+    two bytes counts two), gives every line so far and ends a line the log ended since; a log
+    shorter than the offset was started anew and is read from its start."""
+    board = GrowingLog()
+    log = FollowedLog("/s/logs/ros.log")
+    read = lambda: log.read(board, "1700000000-42-7", "ros")  # noqa: E731
+    board.text = "1 caf\u00e9\n2 half".encode()
+    assert read() == (["1 caf\u00e9", "2 half"], {10: "/opt/talker"}, 1234.0)
+    board.text += b" a line\n3 more\n"
+    assert read()[0] == ["1 caf\u00e9", "2 half a line", "3 more"]
+    assert read()[0] == ["1 caf\u00e9", "2 half a line", "3 more"]  # nothing new
+    board.text = b"4 the next start\n"
+    assert read()[0] == ["4 the next start"]
+    assert board.asked == [0, 14, 29, 29, 0]
+    assert log.offset == len(board.text)
+
+
+def test_read_log_and_processes_reads_from_its_offset_up_to_the_size():
+    board = GrowingLog()
+    board.text = b"1 a\n2 b\n"
+    lines, _, _ = read_log_and_processes(board, "/s/logs/ros.log", "1700000000-42-7", "ros", 4)
+    assert (lines, board.asked) == (["2 b"], [4])

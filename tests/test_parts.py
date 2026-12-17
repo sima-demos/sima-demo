@@ -40,7 +40,7 @@ from sima_demo.parts import (
     stop_part,
 )
 from sima_demo.remote import BoardUnreachable, Completed, Remote
-from sima_demo.safety import ON_THIS_HOST, board_folder_command
+from sima_demo.safety import ON_THIS_HOST, board_folder_command, board_rotate_file_command
 from sima_demo.state import StateError
 from sima_demo.steps import StepFailed
 from sima_demo.testing import BOARD_ADDRESS, Clock, FakeBoard, make_context
@@ -361,13 +361,78 @@ def test_command_start_marks_the_part_and_runs_it_detached_in_the_state_folder(t
 
     text = start_command(ctx, demo.parts[0], INSTANCE, {"CATS": "3"}, started=STARTED)
 
-    logs = board_folder_command(f"{state}/logs", str(tmp_path / "board"), home=FakeBoard.home)
-    assert text.startswith(f"{logs} || exit 1; cd {state} || exit 1; ")
+    root = str(tmp_path / "board")
+    logs = board_folder_command(f"{state}/logs", root, home=FakeBoard.home)
+    rotate = board_rotate_file_command(f"{state}/logs/web.log", root, home=FakeBoard.home)
+    assert text.startswith(f"{logs} || exit 1; {rotate} || exit 1; cd {state} || exit 1; ")
     assert (
         f"env DEMO_INSTANCE={INSTANCE} DEMO_PART=web CATS=3 DEMO_PORT=8091 "
         f"DEMO_STATE_DIR={state} setsid -f nohup bash -c "
     ) in text
     assert text.endswith(f" >> {state}/logs/web.log 2>&1 < /dev/null")
+
+
+def test_log_rotated_at_start(tmp_path):
+    """Each start begins the part's log anew: the log before moves to `<log>.1`, replacing an
+    older one. Run in tmp_path, on the test's own files."""
+    ctx = copy_context(Demo("cats", parts=[web_part()], steps=[]), tmp_path)
+    part = Part("web", "board", Command("echo this run"))
+    logs = tmp_path / "board" / "state" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "web.log").write_text("1 the run before\n")
+    (logs / "web.log.1").write_text("1 the run before that\n")
+    instance = local_instance()
+
+    run_detached(start_command(ctx, part, instance, {}, started=STARTED), tmp_path)
+
+    [line] = wait_for(logs / "web.log", 1)
+    wait_gone(instance, "web")
+    assert line.endswith(" this run")
+    assert (logs / "web.log.1").read_text() == "1 the run before\n"
+    assert sorted(os.listdir(logs)) == ["web.log", "web.log.1"]
+
+
+def test_the_apps_log_starts_anew_before_its_header(tmp_path):
+    demo = Demo("cats", "cat_app", steps=[], python="/opt/py/bin/python3")
+    ctx = copy_context(demo, tmp_path)
+    state, board = tmp_path / "board" / "state", str(tmp_path / "board")
+
+    text = start_command(ctx, demo.parts[0], INSTANCE, {}, started=STARTED)
+
+    rotate = board_rotate_file_command(f"{state}/logs/app.log", board, home=FakeBoard.home)
+    assert text.index(f"{rotate} || exit 1; ") < text.index("printf '\\n%s\\n' '--- ")
+
+
+def test_a_host_parts_log_starts_anew_on_this_host(tmp_path):
+    ctx, part, checkout = host_context(tmp_path)
+    log = checkout / ".demo" / "host" / "logs" / "bag.log"
+
+    text = start_command(ctx, part, INSTANCE, {}, started=STARTED)
+
+    rotate = board_rotate_file_command(
+        str(log), f"{checkout}/.demo", home=str(checkout), place=ON_THIS_HOST
+    )
+    assert f"; {rotate} || exit 1; " in text
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_a_start_whose_older_log_is_a_folder_moves_and_starts_nothing(tmp_path, shell: str):
+    """The rotation refuses before anything moves (`rm` recorded, `mv` absent): the start ends
+    there, the log stays."""
+    top = Path(os.path.realpath(tmp_path))
+    ctx = copy_context(Demo("cats", parts=[web_part()], steps=[]), top)
+    logs = top / "board" / "state" / "logs"
+    (logs / "web.log.1").mkdir(parents=True)
+    (logs / "web.log").write_text("1 the run before\n")
+
+    text = start_command(ctx, ctx.demo.parts[0], INSTANCE, {}, started=STARTED)
+    status, calls, stderr = run_board_command(
+        top, text, str(top / "home"), top, deletes=0, tools=("mkdir",), shell=SHELLS[shell]
+    )
+
+    assert (status, calls) == (1, [])
+    assert f"sima-demo: {logs}/web.log.1 is a folder, not a file: remove it" in stderr
+    assert (logs / "web.log").read_text() == "1 the run before\n"
 
 
 @pytest.mark.parametrize("shell", SHELLS)

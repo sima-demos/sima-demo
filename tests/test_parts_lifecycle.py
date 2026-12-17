@@ -85,6 +85,25 @@ def test_up_starts_host_then_board_and_records_both(world: World):
     assert world.clock.slept >= 3  # the nodes stayed ready for LogLines' hold
 
 
+def test_up_reads_the_stack_log_on_from_look_to_look_and_status_reads_it_whole(world: World):
+    demo = stack_demo()
+    assert world.run(demo, "up").code == 0
+    size = len("".join(f"{line}\n" for line in world.log).encode())
+    first, *later = world.reads_from
+    assert first == 0 and later and set(later) == {size}  # the log did not grow after its start
+    world.reads_from.clear()
+    assert world.run(demo, "status").code == 0
+    assert world.reads_from == [0]
+
+
+def test_a_restart_starts_the_stack_log_anew(world: World):
+    assert world.run(stack_demo(), "up").code == 0
+    before = list(world.log)
+    assert world.run(stack_demo(), "up", "--set", "rate=20").code == 0
+    assert world.rotated == before
+    assert len(world.log) == len(before)  # only the new start's lines
+
+
 def test_an_unknown_host_address_is_said_once_for_all_parts(world: World):
     pairing = Path(world.environ["HOME"]) / ".devkit-sync.rc"
     pairing.write_text(PAIRING.replace(f"export CONTAINER_HOST_IP={HOST_IP}\n", ""))

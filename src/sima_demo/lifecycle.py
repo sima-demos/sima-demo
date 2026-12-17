@@ -12,6 +12,7 @@ import os
 import shlex
 import stat
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,7 +46,14 @@ from sima_demo.parts import (
     start_command,
     stop_part,
 )
-from sima_demo.readiness import LogState, ReadyHold, log_state, read_log_and_processes
+from sima_demo.readiness import (
+    FollowedLog,
+    LogRead,
+    LogState,
+    ReadyHold,
+    log_state,
+    read_log_and_processes,
+)
 from sima_demo.remote import BoardUnreachable
 from sima_demo.state import APP_PART, Failing, PageCertificateMismatch, Starting
 from sima_demo.steps import StepFailed
@@ -204,8 +212,6 @@ class Placed:
 
 # --- readiness ------------------------------------------------------------------------------------
 
-LogRead = tuple[list[str], dict[int, str], float]  # what read_log_and_processes returns
-
 
 @dataclass(frozen=True)
 class Liveness:
@@ -221,16 +227,20 @@ class Liveness:
     reads: dict[int, LogRead] = field(default_factory=dict)
 
 
-def liveness(placed: Placed) -> Liveness:
-    """One look at whether `placed` runs. Raises BoardUnreachable when its board does not
-    answer."""
+def liveness(placed: Placed, logs: Mapping[int, FollowedLog] | None = None) -> Liveness:
+    """One look at whether `placed` runs. A `LogLines` check's log is read on from where the
+    look before ended when `logs` has it (by its index in `ready`), else whole. Raises
+    BoardUnreachable when its board does not answer."""
     part = placed.part
+
+    def read(index: int) -> LogRead:
+        if logs is not None:
+            return logs[index].read(placed.shell, placed.instance, part.name)
+        log = part_log(placed.ctx, part)
+        return read_log_and_processes(placed.shell, log, placed.instance, part.name)
+
     reads = {
-        index: read_log_and_processes(
-            placed.shell, part_log(placed.ctx, part), placed.instance, part.name
-        )
-        for index, check in enumerate(part.ready)
-        if isinstance(check, LogLines)
+        index: read(index) for index, check in enumerate(part.ready) if isinstance(check, LogLines)
     }
     if reads:
         return Liveness(all(processes for _, processes, _ in reads.values()), reads=reads)
@@ -289,9 +299,10 @@ def with_restarts(restarts: int) -> str:
 
 class Watch:
     """Looks at a part's readiness, again and again while up waits: a `LogLines` check is ready
-    only once its nodes stayed ready for its hold time, which carries over from look to look.
-    Its readiness is rendered in the part's context (`rendered_ready`): a mistake in a function
-    of the demo's raises StepFailed here."""
+    only once its nodes stayed ready for its hold time, which carries over from look to look,
+    as does where its read of the part's log ended (`FollowedLog`: the first look reads the
+    whole log, each later one only what it got since). Its readiness is rendered in the part's
+    context (`rendered_ready`): a mistake in a function of the demo's raises StepFailed here."""
 
     def __init__(self, placed: Placed):
         self.placed = placed
@@ -301,13 +312,15 @@ class Watch:
             for index, check in enumerate(self.ready)
             if isinstance(check, LogLines)
         }
+        log = part_log(placed.ctx, placed.part)
+        self._logs = {index: FollowedLog(log) for index in self._holds}
 
     def look(self, *, hold: bool) -> Look:
         """One look at every readiness of the part; `hold` asks LogLines' nodes to have stayed
         ready (up's wait), without it ready nodes are ready (status). Raises BoardUnreachable
         when its board does not answer."""
         placed, part = self.placed, self.placed.part
-        live = liveness(placed)
+        live = liveness(placed, self._logs)
         look = Look(live.alive, restarts=live.restarts)
         if not live.alive:
             return look
@@ -345,7 +358,7 @@ class Watch:
     def _nodes(self, look: Look, index: int, check: LogLines, read, *, hold: bool) -> None:
         lines, processes, now = read
         state = log_state(lines, check, processes, now)  # the board's clock, as the log's
-        look.restarts += sum(node.restarts for node in state.nodes)
+        look.restarts += state.restarts
         for node in state.nodes:
             text = "OK" if node.ready else "STARTING" if node.pids else "DOWN"
             look.nodes.append((node.name, text, node.restarts))

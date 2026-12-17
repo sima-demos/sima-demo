@@ -253,7 +253,7 @@ class PartCheck:
                 continue
             lines, processes, now = live.reads[index]  # now: the part's machine's clock (R13)
             state = log_state(lines, spec, processes, now)
-            restarts += sum(node.restarts for node in state.nodes)
+            restarts += state.restarts
             if state.crash_loop and crash is None:
                 crash = crash_loop_reason(state, spec)
             waiting += [node.name for node in state.nodes if not node.ready]

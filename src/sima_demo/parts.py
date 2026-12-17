@@ -26,8 +26,10 @@ from sima_demo.safety import (
     ON_THE_BOARD,
     ON_THIS_HOST,
     ROOT_MISSING,
+    Place,
     UnsafeDelete,
     board_folder_command,
+    board_rotate_file_command,
     no_symlink,
 )
 from sima_demo.state import APP_PART, HOST, StateError, check_instance
@@ -625,7 +627,8 @@ def start_command(
     library's). A PythonApp runs in the checkout's `board` folder, its log getting a header line
     with `started` (the up's start) and the board; a Command runs in its state folder, its log
     lines carrying the epoch second they were written at. Its log's folder is made first, only
-    through real folders (`_logs_folder_command`).
+    through real folders (`_logs_folder_command`), then its log starts anew: the log of the
+    start before moves to `<log>.1`, replacing an older one (`_rotate_log_command`).
 
     The part starts with `detached_command`."""
     if isinstance(part.run, Container):
@@ -635,7 +638,10 @@ def start_command(
     state = variables["DEMO_STATE_DIR"]
     assignments = [f"{name}={q(value)}" for name, value in variables.items()]
     log = part_log(ctx, part)
-    start = [f"{_logs_folder_command(ctx, part)} || exit 1"]
+    start = [
+        f"{_logs_folder_command(ctx, part)} || exit 1",
+        f"{_rotate_log_command(ctx, part)} || exit 1",
+    ]
     if isinstance(part.run, PythonApp):
         board = ctx.for_role(part.where)
         header = f"--- {started}: ./demo.py up on {describe(board.board)}"
@@ -653,33 +659,70 @@ def start_command(
     return "; ".join(start)
 
 
+@dataclass(frozen=True)
+class _LogsRoot:
+    """Where the folder of a part's log lies: below `root` (the root of deletes there), with
+    `home` the home folder of the user that runs its start; what to do about a root the checks
+    refuse (`instead`) or one that is missing, and where its refusals say they run (`place`)."""
+
+    root: str
+    home: str
+    instead: str
+    missing: str
+    place: Place
+
+
+def _logs_root(ctx: Context, part: Part) -> _LogsRoot:
+    """Where the folder of `part`'s log lies: below its board's layout root (the root of board
+    deletes), or for a host part below the checkout's `.demo` (the host's root of deletes, which
+    up made), its refusals then saying "on this host"."""
+    if part.where == HOST:
+        return _LogsRoot(
+            str(ctx.checkout / HOST_STATE),
+            ctx.host.home,
+            "move the checkout into a folder of its own",
+            "run ./demo.py up again (it makes it)",
+            ON_THIS_HOST,
+        )
+    board = ctx.for_role(part.where)
+    instead = (
+        "move the checkout into a folder of its own"
+        if board.mode == "nfs"
+        else "choose another folder for this board in the boards file"
+    )
+    return _LogsRoot(board.layout.root, board.remote.home(), instead, ROOT_MISSING, ON_THE_BOARD)
+
+
 def _logs_folder_command(ctx: Context, part: Part) -> str:
     """The shell text that makes the folder of `part`'s log (`board_folder_command`), only
-    through folders that resolve to exactly themselves: below its board's layout root (the
-    root of board deletes), or for a host part below the checkout's `.demo` (the host's root of
-    deletes, which up made), its refusals then saying "on this host". A root the checks refuse
-    (too close to `/`, the home folder or above it) raises StepFailed saying what to do."""
-    logs = f"{part_state_dir(ctx, part)}/logs"
-    if part.where == HOST:
-        root, home = str(ctx.checkout / HOST_STATE), ctx.host.home
-        instead = "move the checkout into a folder of its own"
-        missing, place = "run ./demo.py up again (it makes it)", ON_THIS_HOST
-    else:
-        board = ctx.for_role(part.where)
-        root, home = board.layout.root, board.remote.home()
-        instead = (
-            "move the checkout into a folder of its own"
-            if board.mode == "nfs"
-            else "choose another folder for this board in the boards file"
-        )
-        missing, place = ROOT_MISSING, ON_THE_BOARD
+    through folders that resolve to exactly themselves, below its root (`_logs_root`). A root
+    the checks refuse (too close to `/`, the home folder or above it) raises StepFailed saying
+    what to do."""
+    logs, where = f"{part_state_dir(ctx, part)}/logs", _logs_root(ctx, part)
     try:
-        return board_folder_command(logs, root, home=home, missing=missing, place=place)
+        return board_folder_command(
+            logs, where.root, home=where.home, missing=where.missing, place=where.place
+        )
     except UnsafeDelete as error:
         raise StepFailed(
-            f"cannot make the log folder {logs} of the part {part.name}: its root {root} is "
-            f"too close to / or is the home folder {home} or a folder above it: {instead}"
+            f"cannot make the log folder {logs} of the part {part.name}: its root {where.root} "
+            f"is too close to / or is the home folder {where.home} or a folder above it: "
+            f"{where.instead}"
         ) from error
+
+
+def _rotate_log_command(ctx: Context, part: Part) -> str:
+    """The shell text that starts `part`'s log anew (`board_rotate_file_command`): the log moves
+    to `<log>.1`, replacing an older one, once its folder (which `_logs_folder_command` made)
+    resolves to exactly itself; a log that is a symlink or a folder is refused. A log the
+    checks refuse raises StepFailed."""
+    log, where = part_log(ctx, part), _logs_root(ctx, part)
+    try:
+        return board_rotate_file_command(log, where.root, home=where.home, place=where.place)
+    except UnsafeDelete as error:
+        raise StepFailed(f"cannot start the log {log} of the part {part.name} anew: {error}") from (
+            error
+        )
 
 
 def detached_command(assignments: Sequence[str], text: str, log: str) -> str:

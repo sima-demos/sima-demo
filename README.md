@@ -172,7 +172,7 @@ step that needed it.
 | `./demo.py up` | Runs setup, starts the demo's parts in order (the app, for `Demo(name, app)`), each once the one before is ready, and prints the page's address. Up again while the demo runs changes nothing; a part that is gone, or whose settings, copied checkout or configuration changed since, is stopped and started again, and so is every part after it. When a part does not come up, `up` stops the parts it started, the last first, and exits 5 (4 when a board stopped answering). |
 | `./demo.py down` | Stops what `up` started, the last part first. Nothing up is no error. When a board does not answer, `down` stops the other parts, keeps that board's parts in its record, says the demo may still run there and exits 4. |
 | `./demo.py status` | One line per part (`OK`, `STARTING`, `FAILING`, `DOWN`, and its restarts) and per node it watches, and the page's address; exit 0 when all are `OK`. |
-| `./demo.py logs [PART\|setup]` | The last lines of a part's log (default the first part; `DEMO_LOG_LINES=200` for more), or setup's. A container part's log comes from `docker logs`: without a usable Docker, `logs` exits 6. |
+| `./demo.py logs [PART\|setup]` | The last lines of a part's log since its last start (default the first part; `DEMO_LOG_LINES=200` for more; the log before that start is `<part>.log.1` beside it), or setup's. A container part's log comes from `docker logs`: without a usable Docker, `logs` exits 6. |
 | `./demo.py selftest [--duration S]` | Runs `up`, then measures for `S` seconds (default 60): the demo's own checks and that every part stayed up. Prints a table of results and `selftest: PASS` or `FAIL`, writes `.demo/selftest.json` and leaves the demo running; exit 0 on pass, 1 on fail, and `up`'s own exit code when `up` failed (see [Selftest](#selftest)). |
 
 Exit codes: 0 done, 1 failed or not ready (the message says why and what to do), 2 usage or
@@ -240,7 +240,21 @@ died=)` (each `Node(name, process, ready)`'s ready line, a regex, after its last
 part's log, staying so for `hold_s`; more than `deaths` process deaths in `window_s` is a crash
 loop, which fails `up` at once; `started` and `died` are the regexes of a start and a death,
 ROS 2 launch's by default) and `ReadyCheck(fn)` (`fn(ctx)` is None, else what is missing). `up`
-waits up to the part's `timeout_s` and says every 15 s what it still waits for. A part stops
+waits up to the part's `timeout_s` and says every 15 s what it still waits for.
+
+Each start of a `Command` or `PythonApp` part begins its log anew: the log of the start before
+moves to `<part>.log.1`, replacing an older one, through the guarded board commands (`rm -f` of
+the older file and a rename, only once the logs folder resolves to exactly itself; a log that is a
+symlink or a folder is refused and the part does not start). A part `up` keeps running keeps its
+log. So `LogLines` sees only this start's lines: `up`'s wait reads the log on from look to look
+(only what it got since the look before), `status` and `selftest` read it whole. A `LogLines` start
+line counts for every node whose `process` matches the process it names: several nodes in one
+process (components loaded into one container) share its starts and its restarts (counted once
+for the part), each ready by its own ready line after the start. Nodes are told apart only by
+their `process` patterns: two nodes of one executable need patterns that match only their own
+process, for example by the node name it is started with
+(`r"lib/filters/resize_node( |$).*__node:=front( |$)"`); patterns that match both processes give
+each node the starts of both. A part stops
 with the signals of its `stop` (`Stop(signals=(("TERM", 30),))`, each a signal and its wait),
 then `KILL`; a container with `docker stop -t` of the waits' sum, then it is removed.
 
@@ -313,8 +327,8 @@ line; so is one that has not returned 5 s after the window's end, which selftest
 
 Every demo gets the library's own check, also one without checks of its own: each part stayed up
 through the window, with no more restarts than the part's `max_restarts` (default 0), and its
-`LogLines` nodes are all ready at the end. A part with `LogLines` counts its nodes' restarts and
-fails on a crash loop; a container must be the same running container at the end (Docker's
+`LogLines` nodes are all ready at the end. A part with `LogLines` counts the restarts of its nodes'
+processes (one that several nodes share counts once) and fails on a crash loop; a container must be the same running container at the end (Docker's
 restart count is shown); any other part must have the same processes.
 
 That check is `sima_demo.selftest.PartCheck`, one per part: `selftest` makes each (taking a first
@@ -515,8 +529,9 @@ first and of the folder last, never through a symlink. A folder the board's user
 left alone (the app's start makes `logs` in it); one another user owns (another board's) is refused:
 `./demo.py down`, then remove `.demo/app`. Everything else in `.demo` stays root's: the lock,
 `up.json`, `logs/setup.log`, the board-side base in `board-lib`, downloads and tools. Once the
-folder is given, the library makes, writes, deletes and re-owns nothing in it (its guarded deletes
-refuse it), and `./demo.py logs app` only reads the log there, without following a symlink. As any
+folder is given, the library makes, writes, deletes and re-owns nothing in it from the host (its
+guarded deletes refuse it; the app's start on the board, as the board's user, starts its log anew),
+and `./demo.py logs app` only reads the log there, without following a symlink. As any
 other user, or in copy mode (the board then owns its copy on the board), nothing is given and
 nothing checked.
 
@@ -872,7 +887,7 @@ detached in a session of its own (every part starts so), with:
 | `DEMO_INSTANCE` | `up`'s mark for this start; the page's health answers with it, and `down` finds the part's processes by it. |
 | `DEMO_PART` | The part's name (`app`). |
 | `DEMO_PORT` | The page's port (`page_port`), on the page's part only. |
-| `DEMO_STATE_DIR` | The folder the part may write to; its log is `logs/<part>.log` there. On a board the checkout's `.demo/app` (nfs) or the board folder's `state` (copy, none); for a host part the checkout's `.demo/host`. |
+| `DEMO_STATE_DIR` | The folder the part may write to; its log is `logs/<part>.log` there (the one before its last start `logs/<part>.log.1`). On a board the checkout's `.demo/app` (nfs) or the board folder's `state` (copy, none); for a host part the checkout's `.demo/host`. |
 | `DEMO_SETUP` | The setup's name, empty without one. |
 | `DEMO_HOST_ADDRESS` | This host's address as the part's board reaches it (`ctx.host_address`, below). Empty when it cannot be found; `up` then says so once, with what to do: `host_address` in the setup, or `CONTAINER_HOST_IP` in the pairing. |
 | `DEMO_BOARD_<ROLE>_ADDRESS` | Each role's board address for data (`link_address`, else its address). |

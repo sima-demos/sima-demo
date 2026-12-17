@@ -16,10 +16,12 @@ from sima_demo.errors import os_reason
 from sima_demo.safety import (
     BOARD_MOUNTS_AWK,
     MOUNTINFO,
+    ON_THIS_HOST,
     UnsafeDelete,
     board_delete_command,
     board_folder_command,
     board_remove_files_command,
+    board_rotate_file_command,
     board_write_file_command,
     check_board_path,
     check_delete_path,
@@ -1400,6 +1402,137 @@ def test_board_remove_files_command_run_in_tmp_path(tmp_path: Path, linked: bool
         assert f"refusing to remove files in {given} on the board: it is a symlink" in stderr
     else:
         assert (status, calls, stderr) == (0, [f"PATH rm -f -- {folder}/a.part"], "")
+
+
+# --- a file started anew: moved to `<file>.1` ---------------------------------------------------
+
+BOARD_LOGS = f"{BOARD_ROOT}/state/logs"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/",
+        BOARD_ROOT,  # the root itself
+        f"{BOARD_ROOT}/web.log",  # a file in the root itself, whose folder is the root
+        "/home/sima/other/logs/web.log",  # beside the root
+        f"{BOARD_ROOT}/state/../logs/web.log",
+        f"{BOARD_ROOT}/state/logs/..",
+        "state/logs/web.log",  # relative
+        f"{BOARD_LOGS}/-web.log",  # its `.1` would be no file name rm -f takes
+        f"{BOARD_LOGS}/we\0b.log",
+    ],
+)
+def test_board_rotate_file_command_refuses_a_path_not_strictly_inside_the_root(path: str):
+    with pytest.raises(UnsafeDelete):
+        board_rotate_file_command(path, BOARD_ROOT, home=BOARD_HOME)
+
+
+def test_board_rotate_file_command_refuses_a_root_at_or_above_home():
+    for root in ("/home", BOARD_HOME, "/"):
+        with pytest.raises(UnsafeDelete):
+            board_rotate_file_command(f"{BOARD_HOME}/logs/web.log", root, home=BOARD_HOME)
+
+
+def test_board_rotate_file_command_removes_the_older_file_with_the_guarded_rm():
+    command = board_rotate_file_command(f"{BOARD_LOGS}/web.log", BOARD_ROOT, home=BOARD_HOME)
+    remove = board_remove_files_command(BOARD_LOGS, ["web.log.1"], BOARD_ROOT, home=BOARD_HOME)
+    log, rotated = f"{BOARD_LOGS}/web.log", f"{BOARD_LOGS}/web.log.1"
+    assert command.index(f"[ ! -L {log} ]") < command.index(remove)  # refused before any rm
+    assert command.endswith(f"{remove} && {{ [ ! -e {log} ] || mv -f -T -- {log} {rotated}; }}")
+    assert command.count("rm ") == 1 and "rm -r" not in command
+
+
+def rotation_world(tmp_path: Path, linked: bool = False) -> tuple[Path, Path, Path, Path]:
+    """A board in tmp_path: its home, the demo's root below it and the logs folder there (or,
+    when `linked`, the path of a logs folder through a symlink to a real one beside the root)."""
+    top = Path(os.path.realpath(tmp_path)) / "board"
+    home = top / "home" / "sima"
+    root = home / "sima-demo" / "d"
+    logs = root / "state" / "logs"
+    logs.mkdir(parents=True)
+    if linked:
+        elsewhere = top / "elsewhere"
+        elsewhere.mkdir()
+        logs.rmdir()  # the test's own empty folder, made just above
+        logs.symlink_to(elsewhere)
+    return top, home, root, logs
+
+
+def run_rotation(
+    tmp_path: Path, command: str, home: Path, shell: str
+) -> tuple[int, list[str], list[str], str]:
+    """Run a rotation with `rm` and `mv` recorded, not run: the status, the `rm` calls, the `mv`
+    calls and stderr."""
+    moves = Path(tempfile.mkdtemp(dir=tmp_path)) / "mv-calls"
+    prelude = f'mv() {{ printf "mv %s\\n" "$*" >> {shlex.quote(str(moves))}; }}; '
+    status, calls, stderr = run_board_command(
+        tmp_path, command, str(home), tmp_path, deletes=0, shell=SHELLS[shell], prelude=prelude
+    )
+    moved = moves.read_text().splitlines() if moves.exists() else []
+    return status, calls, moved, stderr
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("there", ["both", "log", "none"])
+def test_board_rotate_file_command_run_in_tmp_path(tmp_path: Path, shell: str, there: str):
+    """With `rm` and `mv` recorded, not run: the older file is removed (`rm -f`, also when it
+    is not there), then the file moves, when it is there."""
+    top, home, root, logs = rotation_world(tmp_path)
+    log = logs / "web.log"
+    if there in ("both", "log"):
+        log.write_text("1 the run before\n")
+    if there == "both":
+        (logs / "web.log.1").write_text("1 the run before that\n")
+    command = board_rotate_file_command(str(log), str(root), home=str(home))
+    status, calls, moved, stderr = run_rotation(tmp_path, command, home, shell)
+    assert (status, calls, stderr) == (0, [f"PATH rm -f -- {log}.1"], "")
+    assert moved == ([] if there == "none" else [f"mv -f -T -- {log} {log}.1"])
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize(
+    ("case", "says"),
+    [
+        ("log is a symlink", "web.log is a symlink: not writing through it"),
+        ("log is a folder", "web.log is a folder, not a file"),
+        ("older is a folder", "web.log.1 is a folder, not a file"),
+        ("logs folder is a symlink", "it is a symlink or inside one"),
+    ],
+)
+def test_board_rotate_file_command_refuses_and_moves_nothing(
+    tmp_path: Path, shell: str, case: str, says: str
+):
+    """Each refusal comes before any `rm` or `mv` (both recorded, not run); what the symlinks
+    point to stays as it was."""
+    top, home, root, logs = rotation_world(tmp_path, linked=case == "logs folder is a symlink")
+    outside = top / "outside"
+    outside.mkdir()
+    (outside / "victim").write_text("keep me\n")
+    log = logs / "web.log"
+    if case == "log is a symlink":
+        log.symlink_to(outside / "victim")
+    elif case == "log is a folder":
+        log.mkdir()
+    elif case == "older is a folder":
+        log.write_text("1 the run before\n")
+        (logs / "web.log.1").mkdir()
+    else:
+        log.write_text("1 a log beside the root\n")
+    command = board_rotate_file_command(str(log), str(root), home=str(home))
+    status, calls, moved, stderr = run_rotation(tmp_path, command, home, shell)
+    assert (status, calls, moved) == (1, [], [])
+    assert says in stderr
+    assert (outside / "victim").read_text() == "keep me\n"
+
+
+def test_board_rotate_file_command_says_where_it_runs():
+    command = board_rotate_file_command(
+        f"{BOARD_LOGS}/web.log", BOARD_ROOT, home=BOARD_HOME, place=ON_THIS_HOST
+    )
+    assert "on this host: it is a symlink or inside one" in command
+    assert "on the board" not in command
 
 
 # --- board writes: a file written whole, a folder made, only below a real root ------------------

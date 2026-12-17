@@ -10,7 +10,8 @@ hands it to the remover, `shutil.rmtree`. On the board, the command from `board_
 is run over ssh: the same path checks, then the symlink, home, mount-table and bind-mount checks
 again on the board itself, and `rm --one-file-system`. Single files in a board folder (a download's
 `.part`, a stale sidecar) go with `board_remove_files_command`: `rm -f` of named files, once the
-folder is its own resolved path. No other module deletes a path it computed.
+folder is its own resolved path; `board_rotate_file_command` uses it to start a part's log anew
+(the log moves to `<log>.1`). No other module deletes a path it computed.
 
 Writes on the board stay inside a root the same way: `board_folder_command` makes a folder and
 `board_write_file_command` writes a file whole (a partial file moved in place), each only below a
@@ -586,12 +587,14 @@ def board_delete_command(path: str, root: str, *, home: str) -> str:
     )
 
 
-def board_remove_files_command(folder: str, names: Iterable[str], root: str, *, home: str) -> str:
+def board_remove_files_command(
+    folder: str, names: Iterable[str], root: str, *, home: str, place: Place = ON_THE_BOARD
+) -> str:
     """A POSIX shell command that removes the single files `<folder>/<name>` on the board, each
     of `names`, with `rm -f` (which removes no folder, and nothing a symlink points to), only
     once `folder` resolves to exactly itself (no symlink in or above it); else a refusal that
     fails. A file that is not there is no failure; a folder at one of the names is refused,
-    naming it, before anything is removed.
+    naming it, before anything is removed. Its refusals say where it runs: `place`.
 
     `folder` gets the string checks of `check_board_path` against `root` (strictly inside it,
     with `home` the board user's home), and each name must be one file name: not empty, `.` or
@@ -618,11 +621,43 @@ def board_remove_files_command(folder: str, names: Iterable[str], root: str, *, 
     no_folders = " && ".join(_no_folder(path) for path in paths)
     files = " ".join(shlex.quote(path) for path in paths)
     refused = refusal(
-        f"sima-demo: refusing to remove files in {checked} on the board: it is a symlink or "
+        f"sima-demo: refusing to remove files in {checked} {place.where}: it is a symlink or "
         "inside one"
     )
     return (
         f"if {real_folder_test(checked)}; then {no_folders} && rm -f -- {files}; else {refused}; fi"
+    )
+
+
+ROTATED = ".1"  # beside a file `board_rotate_file_command` starts anew: the one before
+
+
+def board_rotate_file_command(
+    path: str, root: str, *, home: str, place: Place = ON_THE_BOARD
+) -> str:
+    """A POSIX shell command that moves the file `path` to `<path>.1`, replacing an older one, so
+    that what writes `path` next starts it anew. `path` must be no symlink (a writer would follow
+    it) and no folder, else a refusal that fails before anything moves. `<path>.1` goes first,
+    with `board_remove_files_command` (`rm -f`, only once the folder holding them resolves to
+    exactly itself; a folder there is refused), then `path`, when it is there, moves with
+    `mv -f -T` (a rename within that folder, which never writes through a symlink). Its
+    refusals say where it runs: `place`.
+
+    The folder holding `path` gets the string checks of `board_remove_files_command` against
+    `root` (strictly inside it, with `home` the board user's home), and the names its name
+    checks; else UnsafeDelete, before any text is made."""
+    path = check_board_path(path, root, home=home)
+    folder, name = posixpath.split(path)
+    remove = board_remove_files_command(folder, [f"{name}{ROTATED}"], root, home=home, place=place)
+    q = shlex.quote(path)
+    rotated = shlex.quote(f"{path}{ROTATED}")
+    return " && ".join(
+        [
+            no_symlink(path),
+            _no_folder(path),
+            remove,
+            f"{{ [ ! -e {q} ] || mv -f -T -- {q} {rotated}; }}",
+        ]
     )
 
 
