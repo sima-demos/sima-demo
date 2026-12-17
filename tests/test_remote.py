@@ -2,6 +2,7 @@
 records argv and stdin and serves canned results; only the tests of scripts run one, in this
 machine's bash, as the board would."""
 
+import io
 import os
 import shlex
 import stat
@@ -248,6 +249,26 @@ def test_run_process_passes_each_line_as_it_comes(tmp_path):
     assert result == Completed(0, "first\ngiven\nno line end", "to stderr\r\n")
     assert lines[0] == "first"
     assert sorted(lines[1:]) == ["given", "no line end", "to stderr"]
+
+
+def test_run_process_writes_standard_output_to_a_binary_file(tmp_path):
+    """Bytes that are no text go to `stdout` as they are; standard error is kept, and its lines
+    reach `on_line`."""
+    program = (
+        "import sys\n"
+        "sys.stdout.buffer.write(bytes(range(256)) * 1000)\n"
+        "print('a warning', file=sys.stderr)\n"
+        "sys.exit(2)\n"
+    )
+    sink = io.BytesIO()
+    lines = []
+    result = run_process([sys.executable, "-c", program], stdout=sink, on_line=lines.append)
+    assert result == Completed(2, "", "a warning\n")
+    assert sink.getvalue() == bytes(range(256)) * 1000
+    assert lines == ["a warning"]
+    plain = io.BytesIO()
+    assert run_process([sys.executable, "-c", "print('x')"], stdout=plain).stdout == ""
+    assert plain.getvalue() == b"x\n"
 
 
 def test_run_process_with_on_line_reports_a_missing_program_as_a_shell_would():

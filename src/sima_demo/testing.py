@@ -35,6 +35,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 from sima_demo.boards import Board
 from sima_demo.context import Context, Host
@@ -194,13 +195,14 @@ LABEL_TEMPLATE = re.compile(r'\{\{ index \.Config\.Labels "([^"{}\\]+)" \}\}')
 @dataclass
 class FakeDocker:
     """Plays `docker` on the host for `HostTools`: `run -d`, `inspect`, `image inspect` (an
-    id, or a label), `build`, `stop`, `rm -f`, `logs`, `info`, `save -o`, `load -i` and `tag`,
+    id, or a label), `build`, `stop`, `rm -f`, `logs`, `info`, `save`, `load -i` and `tag`,
     with the containers it was told to run and the images it has (`images`, name to id; a test
     adds them). `calls` has every argv (without `docker`).
     `missing` plays a host without docker (exit 127); `daemon_error` one whose daemon does not
     answer; a test changes a container's `running` and `restarts` directly and gives it output
-    with `say`. `save -o` writes a small archive as Docker lays it out (`manifest.json`, the
-    image's config with its labels as a blob, a layer), `load -i` reads one (gzip or not) and
+    with `say`. `save IMAGE` writes a small archive as Docker lays it out (`manifest.json`, the
+    image's config with its labels as a blob, a layer) to the `stdout` it is given (the runner's
+    binary standard output), `load -i` reads one (gzip or not) and
     names the image it loaded; `load_labels` makes a load give the image other labels than the
     archive's (another file under the name). Its answers and error texts are those of Docker
     29."""
@@ -213,6 +215,7 @@ class FakeDocker:
     images: dict[str, str] = field(default_factory=dict)
     image_labels: dict[str, dict[str, str]] = field(default_factory=dict)  # image name to labels
     build_error: str | None = None  # `docker build` fails with this on stderr
+    build_output: str = ""  # what `docker build` says on stderr (BuildKit's `#N ...` lines)
     save_error: str | None = None  # `docker save` fails with this on stderr
     load_labels: dict[str, str] | None = None  # a loaded image's labels, instead of the archive's
     _ids: itertools.count = field(default_factory=itertools.count)
@@ -224,6 +227,7 @@ class FakeDocker:
         input: bytes | None = None,
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
+        stdout: BinaryIO | None = None,
     ) -> Completed:
         arguments = list(argv[1:])
         self.calls.append(arguments)
@@ -257,8 +261,8 @@ class FakeDocker:
                 return self._remove(name)
             case ["logs", "--timestamps", "--tail", count, name] if count.isdigit():
                 return self._logs(name, int(count))
-            case ["save", "-o", path, image]:
-                return self._save(Path(path), image)
+            case ["save", image]:
+                return self._save(stdout, image)
             case ["load", "-i", path]:
                 return self._load(Path(path))
             case ["tag", source, target]:
@@ -286,11 +290,15 @@ class FakeDocker:
         for tag in tags:
             self.images[tag] = f"sha256:{next(self._ids):064x}"
             self.image_labels[tag] = labels
-        return Completed(0, "Successfully built\n", "")
+        return Completed(0, "Successfully built\n", self.build_output)
 
-    def _save(self, path: Path, image: str) -> Completed:
-        """`docker save -o`: the image's archive at `path`, laid out as Docker's (a manifest
-        naming the config blob, which holds the labels, and a layer)."""
+    def _save(self, sink: BinaryIO | None, image: str) -> Completed:
+        """`docker save`: the image's archive to `sink`, laid out as Docker's (a manifest naming
+        the config blob, which holds the labels, and a layer)."""
+        if sink is None:
+            return Completed(
+                1, "", "cowardly refusing to save to a terminal. Use the -o flag or redirect\n"
+            )
         if self.save_error is not None:
             return Completed(1, "", f"{self.save_error}\n")
         if image not in self.images:
@@ -305,7 +313,7 @@ class FakeDocker:
             f"blobs/sha256/{digest}": config,
             "manifest.json": json.dumps(manifest).encode(),
         }
-        with tarfile.open(path, "w") as archive:
+        with tarfile.open(fileobj=sink, mode="w|") as archive:
             for name, data in members.items():
                 info = tarfile.TarInfo(name)
                 info.size = len(data)
@@ -430,7 +438,9 @@ class HostTools:
     """The host's runner for a test: ssh, rsync and bash go to the fake board, docker to the
     fake docker, every other tool runs for real, which with `stub_executables`' PATH is its stub.
     Calls of the other tools are recorded in `calls` with their stdin. With `on_line`, a real
-    tool's lines reach it as they come, the fakes' once they answered (standard output first)."""
+    tool's lines reach it as they come, the fakes' once they answered (standard output first);
+    with `stdout`, a real tool's and the fake board's standard output is written to it, and the
+    fake docker writes there what it would (`save`)."""
 
     fake: FakeBoard
     environ: Mapping[str, str]
@@ -445,17 +455,27 @@ class HostTools:
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
         on_line: Callable[[str], None] | None = None,
+        stdout: BinaryIO | None = None,
     ) -> Completed:
-        if argv[0] in ("ssh", "rsync", "bash", "docker"):
+        if argv[0] not in ("ssh", "rsync", "bash", "docker"):
+            self.calls.append(Call(list(argv), input, cwd, env))
+            environment = self.environ if env is None else env
+            streams = {} if stdout is None else {"stdout": stdout}
+            return run_process(
+                argv, input=input, cwd=cwd, env=environment, on_line=on_line, **streams
+            )
+        if argv[0] == "docker" and stdout is not None:
+            result = self.docker(argv, input=input, cwd=cwd, env=env, stdout=stdout)
+        else:
             fake = self.docker if argv[0] == "docker" else self.fake
             result = fake(argv, input=input, cwd=cwd, env=env)
-            if on_line is not None:
-                for line in [*result.stdout.splitlines(), *result.stderr.splitlines()]:
-                    on_line(line)
-            return result
-        self.calls.append(Call(list(argv), input, cwd, env))
-        environment = self.environ if env is None else env
-        return run_process(argv, input=input, cwd=cwd, env=environment, on_line=on_line)
+            if stdout is not None:  # the fake board's answer, written as a real tool's would be
+                stdout.write(result.stdout.encode())
+                result = Completed(result.returncode, "", result.stderr)
+        if on_line is not None:
+            for line in [*result.stdout.splitlines(), *result.stderr.splitlines()]:
+                on_line(line)
+        return result
 
 
 class Clock:

@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, BinaryIO, TextIO
 
 from sima_demo.boards import (
     Board,
@@ -505,6 +505,7 @@ class Context:
         check: bool = True,
         log_stdout: bool = True,
         progress: str | None = None,
+        stdout: BinaryIO | None = None,
     ) -> Completed:
         """Run a host tool for a fix, its command line and output appended to setup.log.
 
@@ -518,20 +519,23 @@ class Context:
         it matches (`re.search`) is also said, indented, as it comes. A `progress` that is not a
         regex is a ValueError, before the tool runs. setup.log still gets the output once the
         tool has ended.
+
+        `stdout` (a binary file) gets the tool's standard output as it comes, instead of the
+        returned result and setup.log: for output too big to hold (a `docker save`).
         """
         try:
             pattern = None if progress is None else re.compile(progress)
         except (re.error, TypeError) as error:
             raise ValueError(f"run_logged's progress {progress!r} is not a regex") from error
         environment = {**self.host.environ, **NO_PROMPTS, **(env or {})}
-        streaming = {}
+        streaming: dict[str, object] = {} if stdout is None else {"stdout": stdout}
         if pattern is not None:
 
             def said(line: str) -> None:
                 if pattern.search(line):
                     self.say(f"    {line.rstrip()}")
 
-            streaming = {"on_line": said}
+            streaming["on_line"] = said
         result = self.host.runner(list(argv), input=input, cwd=cwd, env=environment, **streaming)
         where = f" (in {cwd})" if cwd is not None else ""
         status = f"exit status {result.returncode}"

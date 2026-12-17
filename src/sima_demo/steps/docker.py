@@ -22,7 +22,6 @@ import json
 import os
 import posixpath
 import re
-import shutil
 import tarfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -31,10 +30,9 @@ from typing import TYPE_CHECKING
 from sima_demo.context import demo_code
 from sima_demo.host_parts import docker_available, image_label
 from sima_demo.parts import DOCKER_IMAGE
-from sima_demo.safety import UnsafeDelete, host_partial, remove_host_partial
+from sima_demo.safety import UnsafeDelete, create_host_partial, host_partial, remove_host_partial
 from sima_demo.state import HOST
 from sima_demo.steps import Problem, StepFailed, in_up_value
-from sima_demo.steps._files import fresh_folder
 from sima_demo.steps.stamp import inputs_hash, tree_hash
 from sima_demo.steps.trees import NAME
 
@@ -114,6 +112,7 @@ class _DockerImage:
         readme: str,
         optional: bool,
         in_up: str,
+        progress: str | None,
     ):
         if not (isinstance(name, str) and NAME.fullmatch(name)):
             raise ValueError(f"{name!r} is not a step name")
@@ -132,6 +131,12 @@ class _DockerImage:
         self.inputs = tuple(dict.fromkeys(_inside(path, "input") for path in inputs))
         self.skip = tuple(skip)
         self.unhashed_args = _names(unhashed_args)
+        try:
+            if progress is not None:
+                re.compile(progress)
+        except (re.error, TypeError) as error:
+            raise ValueError(f"the image {name}'s progress {progress!r} is not a regex") from error
+        self.progress = progress
         self.build_args = (
             build_args if callable(build_args) else _args(build_args or {}, self.unhashed_args)
         )
@@ -208,7 +213,7 @@ class _DockerImage:
         argv += ["-f", str(dockerfile)]
         for key, value in sorted(args.items()):
             argv += ["--build-arg", f"{key}={value}"]
-        ctx.run_logged([*argv, str(context)])
+        ctx.run_logged([*argv, str(context)], progress=self.progress)
 
 
 def docker_image(
@@ -224,6 +229,7 @@ def docker_image(
     readme: str,
     optional: bool = False,
     in_up: str = "check",
+    progress: str | None = None,
 ):
     """The Docker image `tag` on the host, built from `dockerfile` (in the checkout) with the
     folder `context` as its build context, built again when `inputs` (files and folders of the
@@ -235,6 +241,10 @@ def docker_image(
     (a number of parallel jobs, which changes how the image is built, not what it holds): a
     change of theirs alone does not build it again. Each must be among the build arguments.
     `step.wanted(ctx)` is the hash the image's label must carry.
+
+    `progress` (a regex) shows a long build's progress: each line of the build's output it
+    matches is printed as it comes (BuildKit prints `#<n> [<stage> <k>/<n>] <instruction>` lines
+    and `#<n> DONE <s>s`, say `progress=r"^#\\d+ \\["`). One that is not a regex is a ValueError.
 
     The context's contents enter the hash only through `inputs`: with the default `context="."`
     the `inputs` must cover everything the Dockerfile `COPY`s. A tag takes no registry port
@@ -253,13 +263,12 @@ def docker_image(
         readme,
         optional,
         in_up,
+        progress,
     )
 
 
 # --- carrying the image to another machine --------------------------------------------------------
 
-# In the checkout's .demo: the uncompressed `docker save`, while it lasts.
-SAVE_FOLDER = "image-save"
 LOADED = re.compile(r"Loaded image(?: ID)?: (\S+)")  # `docker load`'s line naming what it loaded
 SMALL_MEMBER = 4 * 1024 * 1024  # an archive's JSON members the label check reads stay below this
 
@@ -273,22 +282,36 @@ def _current(ctx: Context, step: _DockerImage) -> tuple[str, str, str | None]:
     return tag, wanted, image_label(ctx, tag, INPUTS_LABEL)
 
 
-def save_image(ctx: Context, step: _DockerImage, path: Path) -> None:
-    """Save the image of the `docker_image` step `step` to the file `path` (gzip-compressed
-    `docker save`), for `load_image` on a machine that cannot build it. The image must be as
-    this checkout builds it, else StepFailed with the setup command that builds it. The save
-    goes uncompressed into the checkout's `.demo/image-save` (so the checkout's disk needs room
-    for the whole image), is compressed into `<path>.partial` and moved over `path` only once
-    whole: a failed save leaves `path` as it was and no partial file."""
-    path = Path(path)
+def _save_target(ctx: Context, path: Path) -> None:
+    """StepFailed unless `path` names a file save_image may write: not a folder, and not in the
+    checkout's `.demo`, whose folders the library makes and deletes (also through a symlink)."""
     try:
         host_partial(str(path))
     except UnsafeDelete:
         raise StepFailed(
             f"{str(path)!r} names no file: name the file to save the image to"
         ) from None
+    own = Path(os.path.realpath(ctx.host_state))
+    for where in (Path(os.path.realpath(path.parent)) / path.name, Path(os.path.realpath(path))):
+        if where == own or where.is_relative_to(own):
+            raise StepFailed(
+                f"{path} lies in the checkout's {ctx.host_state.name}, which holds sima-demo's "
+                "own files: save the image elsewhere"
+            )
     if path.is_dir():
         raise StepFailed(f"{path} is a folder: name the file to save the image to")
+
+
+def save_image(ctx: Context, step: _DockerImage, path: Path) -> None:
+    """Save the image of the `docker_image` step `step` to the file `path` (gzip-compressed
+    `docker save`), for `load_image` on a machine that cannot build it. The image must be as
+    this checkout builds it, else StepFailed with the setup command that builds it. Docker's
+    output is compressed as it comes into `<path>.partial`, a new file (one that is there
+    already is refused: an earlier save's, to remove by hand), moved over `path` only once whole:
+    a failed save leaves `path` as it was and removes the partial file it made. A `path` in the
+    checkout's `.demo` is refused."""
+    path = Path(path)
+    _save_target(ctx, path)
     tag, wanted, found = _current(ctx, step)
     if found != wanted:
         raise StepFailed(
@@ -296,24 +319,27 @@ def save_image(ctx: Context, step: _DockerImage, path: Path) -> None:
             f"run ./demo.py setup --only {step.name} first"
         )
     ctx.say(f"  saving image {tag} to {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = Path(host_partial(str(path)))
+    partial = host_partial(str(path))
     try:
-        with fresh_folder(ctx, SAVE_FOLDER) as folder:
-            archive = folder / "image.tar"
-            ctx.run_logged(["docker", "save", "-o", str(archive), tag])
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-            with (
-                open(archive, "rb") as source,
-                open(os.open(partial, flags, 0o644), "wb") as out,
-                gzip.GzipFile(fileobj=out, mode="wb", compresslevel=6, mtime=0) as compressed,
-            ):
-                shutil.copyfileobj(source, compressed, 1024 * 1024)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, made = create_host_partial(str(path))
+    except FileExistsError:
+        raise StepFailed(
+            f"{partial} is there already (left by an earlier save?): remove it, then save again"
+        ) from None
+    except OSError as error:
+        raise StepFailed(f"saving the image {tag} to {path} failed: {error}") from None
+    try:
+        with (
+            open(fd, "wb") as out,
+            gzip.GzipFile(fileobj=out, mode="wb", compresslevel=6, mtime=0) as compressed,
+        ):
+            ctx.run_logged(["docker", "save", tag], stdout=compressed)
         os.replace(partial, path)
     except OSError as error:
         raise StepFailed(f"saving the image {tag} to {path} failed: {error}") from None
     finally:
-        remove_host_partial(str(path))
+        remove_host_partial(str(path), made)
     ctx.say(f"  saved image {tag} to {path} ({path.stat().st_size // 1_000_000} MB)")
 
 

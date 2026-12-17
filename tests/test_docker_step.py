@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import os
 from pathlib import Path
 
 import pytest
@@ -395,7 +397,7 @@ def test_save_load_label_check(tmp_path):
     save_image(ctx, step, saved)
     assert saved.read_bytes()[:2] == b"\x1f\x8b"  # gzip
     assert sorted(path.name for path in saved.parent.iterdir()) == ["web.tar.gz"]
-    assert not (ctx.checkout / ".demo" / "image-save").exists()
+    assert ["save", TAG] in docker.calls  # its output streamed, no file of docker's own
     assert f"saved image {TAG} to {saved}" in ctx.host.stdout.getvalue()
 
     # Another machine, the same checkout: the image is loaded and carries the wanted label.
@@ -446,7 +448,6 @@ def test_a_failed_save_leaves_no_partial_file(tmp_path):
         save_image(ctx, step, saved)
     assert saved.read_bytes() == b"the file before"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["checkout", "web.tar.gz"]
-    assert not (ctx.checkout / ".demo" / "image-save").exists()
 
 
 def test_a_save_that_fails_while_compressing_leaves_no_partial_file(tmp_path, monkeypatch):
@@ -454,15 +455,81 @@ def test_a_save_that_fails_while_compressing_leaves_no_partial_file(tmp_path, mo
     step.fix(ctx)
     saved = tmp_path / "web.tar.gz"
 
-    def disk_full(source, target, length):
-        target.write(source.read(10))
-        raise OSError(28, "No space left on device")
+    class DiskFull(gzip.GzipFile):
+        def write(self, data):
+            super().write(data[:10])
+            raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr("sima_demo.steps.docker.shutil.copyfileobj", disk_full)
+    monkeypatch.setattr("sima_demo.steps.docker.gzip.GzipFile", DiskFull)
     with pytest.raises(StepFailed, match="No space left on device"):
         save_image(ctx, step, saved)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["checkout"]
-    assert not (ctx.checkout / ".demo" / "image-save").exists()
+
+
+@pytest.mark.parametrize("kind", ["file", "hard link"])
+def test_a_partial_file_that_is_there_is_refused_and_kept(tmp_path, kind):
+    """`<path>.partial` that this save did not make (an earlier save's, or a hard link to
+    another file) is neither written nor removed; docker is not asked to save."""
+    step, ctx, docker = make(tmp_path)
+    step.fix(ctx)
+    saved = tmp_path / "web.tar.gz"
+    precious = tmp_path / "precious"
+    precious.write_text("keep")
+    partial = tmp_path / "web.tar.gz.partial"
+    if kind == "file":
+        partial.write_text("keep")
+    else:
+        os.link(precious, partial)
+    with pytest.raises(StepFailed, match=r"web.tar.gz.partial is there already .*remove it"):
+        save_image(ctx, step, saved)
+    assert partial.read_text() == "keep" and precious.read_text() == "keep"
+    assert not saved.exists()
+    assert not any(call[0] == "save" for call in docker.calls)
+
+
+@pytest.mark.parametrize("where", [".demo/web.tar.gz", ".demo/image-save/web.tar.gz", ".demo"])
+def test_save_refuses_a_path_in_the_checkouts_demo_folder(tmp_path, where):
+    step, ctx, docker = make(tmp_path)
+    step.fix(ctx)
+    with pytest.raises(StepFailed, match="holds sima-demo's own files"):
+        save_image(ctx, step, ctx.checkout / where)
+    assert not any(call[0] == "save" for call in docker.calls)
+
+
+def test_save_refuses_a_path_through_a_symlink_into_the_demo_folder(tmp_path):
+    step, ctx, docker = make(tmp_path)
+    step.fix(ctx)
+    (ctx.checkout / ".demo").mkdir(exist_ok=True)
+    (tmp_path / "carry").symlink_to(ctx.checkout / ".demo")
+    with pytest.raises(StepFailed, match="holds sima-demo's own files"):
+        save_image(ctx, step, tmp_path / "carry" / "web.tar.gz")
+    (tmp_path / "file-link.tar.gz").symlink_to(ctx.checkout / ".demo" / "x.tar.gz")
+    with pytest.raises(StepFailed, match="holds sima-demo's own files"):
+        save_image(ctx, step, tmp_path / "file-link.tar.gz")
+    assert not any(call[0] == "save" for call in docker.calls)
+
+
+# --- the build's progress -------------------------------------------------------------------------
+
+
+def test_the_build_shows_the_lines_progress_matches(tmp_path):
+    step, ctx, docker = make(tmp_path, progress=r"^#\d+ \[")
+    docker.build_output = "#1 [internal] load build definition\n#5 [2/3] RUN make\n#5 DONE 1.0s\n"
+    step.fix(ctx)
+    assert ctx.host.stdout.getvalue().splitlines() == [
+        f"  building image {TAG}",
+        "    #1 [internal] load build definition",
+        "    #5 [2/3] RUN make",
+    ]
+    quiet, other, other_docker = make(tmp_path / "quiet")
+    other_docker.build_output = docker.build_output
+    quiet.fix(other)
+    assert other.host.stdout.getvalue() == f"  building image {TAG}\n"
+
+
+def test_a_build_progress_that_is_no_regex_is_refused_when_the_step_is_made():
+    with pytest.raises(ValueError, match=r"progress '\(' is not a regex"):
+        _made({"progress": "("})
 
 
 @pytest.mark.parametrize("name", ["", ".", ".."])

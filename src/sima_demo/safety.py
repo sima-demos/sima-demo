@@ -9,8 +9,9 @@ another path) and the mount table (`check_mounts`: no mount point at the path or
 hands it to the remover, `shutil.rmtree`. On the board, the command from `board_delete_command`
 is run over ssh: the same path checks, then the symlink, home, mount-table and bind-mount checks
 again on the board itself, and `rm --one-file-system`. On the host, a write to a file the user
-named (a saved image) goes through `<file>.partial`, which `remove_host_partial` removes when the
-write fails: that one regular file, nothing else. Single files in a board folder (a download's
+named (a saved image) goes through `<file>.partial`, created new (`create_host_partial`: never
+one that is there), which `remove_host_partial` removes when the write fails: that one file this
+write created, nothing else. Single files in a board folder (a download's
 `.part`, a stale sidecar) go with `board_remove_files_command`: `rm -f` of named files, once the
 folder is its own resolved path; `board_rotate_file_command` uses it to start a part's log anew
 (the log moves to `<log>.1`). No other module deletes a path it computed.
@@ -278,16 +279,32 @@ def host_partial(path: str) -> str:
     return path + PARTIAL
 
 
-def remove_host_partial(path: str, *, unlink: Callable[[str], None] = os.unlink) -> None:
+FileId = tuple[int, int]  # a file's device and inode: which file a name held
+
+
+def create_host_partial(path: str) -> tuple[int, FileId]:
+    """Create the partial file of a write to `path` (`host_partial(path)`) for writing: a new,
+    empty file, never one that is there (FileExistsError, also for a symlink or a hard link at
+    the name). Returns its descriptor and its id, which `remove_host_partial` takes."""
+    partial = host_partial(path)
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    made = os.fstat(fd)
+    return fd, (made.st_dev, made.st_ino)
+
+
+def remove_host_partial(
+    path: str, made: FileId, *, unlink: Callable[[str], None] = os.unlink
+) -> None:
     """Remove the partial file of a write to `path` that did not finish (`host_partial(path)`),
-    when it is a regular file: never a folder, never what a symlink points to, nothing at any
-    other name. `unlink` is the remover (tests stub it)."""
+    only when the name still holds the regular file `create_host_partial` made (`made`): never a
+    file this write did not create, never a folder, never what a symlink points to, nothing at
+    any other name. `unlink` is the remover (tests stub it)."""
     partial = host_partial(path)
     try:
         found = os.lstat(partial)
     except FileNotFoundError:
         return
-    if stat.S_ISREG(found.st_mode):
+    if stat.S_ISREG(found.st_mode) and (found.st_dev, found.st_ino) == made:
         unlink(partial)
 
 

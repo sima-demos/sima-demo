@@ -18,7 +18,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import IO, Literal, Protocol
+from typing import IO, BinaryIO, Literal, Protocol
 
 from sima_demo.boards import Board, BoardError, check_board
 from sima_demo.safety import (
@@ -107,9 +107,11 @@ class Completed:
 
 
 class Runner(Protocol):
-    """Runs a host command. `on_line` is passed only by a caller that wants the output's lines
-    as they come (`Context.run_logged` with `progress`): a runner that takes it calls it with
-    each line of both streams, without its line end, as well as returning the output whole."""
+    """Runs a host command. Two keywords are passed only by a caller that uses them
+    (`Context.run_logged`): `on_line`, for the output's lines as they come (with `progress`): a
+    runner that takes it calls it with each line, without its line end, as well as returning the
+    output whole; and `stdout`, a binary file the command's standard output is written to as it
+    comes (a `docker save`), instead of returning it (its `Completed.stdout` is then "")."""
 
     def __call__(
         self,
@@ -132,14 +134,16 @@ def run_process(
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
     on_line: Callable[[str], None] | None = None,
+    stdout: BinaryIO | None = None,
 ) -> Completed:
     """The real Runner: `argv` without a shell, stdin from `input` (/dev/null when None, so no
     tool can wait for an answer), in `cwd` with the environment `env` (None: this process's),
-    output captured; with `on_line`, each line of either stream is also passed to it as it comes.
-    A program that is not installed exits 127, as in a shell."""
+    output captured; with `on_line`, each line of either stream (of standard error only, with
+    `stdout`) is also passed to it as it comes; with `stdout`, the standard output is written to
+    it as it comes, not captured. A program that is not installed exits 127, as in a shell."""
     try:
-        if on_line is not None:
-            return _run_streamed(argv, input, cwd, env, on_line)
+        if on_line is not None or stdout is not None:
+            return _run_streamed(argv, input, cwd, env, on_line, stdout)
         done = subprocess.run(
             list(argv),
             input=input,
@@ -172,11 +176,14 @@ def _run_streamed(
     input: bytes | None,
     cwd: Path | None,
     env: Mapping[str, str] | None,
-    on_line: Callable[[str], None],
+    on_line: Callable[[str], None] | None,
+    sink: BinaryIO | None,
 ) -> Completed:
-    """`run_process` with `on_line`: both streams read as they come (a line ends at `\n`; a
-    `\r` before it is dropped), each whole line passed to `on_line`, the last one also without
-    its line end. An exception from `on_line` (Ctrl-C too) kills the process."""
+    """`run_process` with `on_line` or `stdout` (`sink`): both streams read as they come; the
+    standard output written to `sink` when given, else kept; each whole line of what is kept
+    passed to `on_line` (a line ends at `\n`; a `\r` before it is dropped), the last one also
+    without its line end. An exception from `on_line` or `sink` (Ctrl-C too) kills the
+    process."""
     with subprocess.Popen(
         list(argv),
         stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
@@ -199,13 +206,19 @@ def _run_streamed(
                     for key, _ in selector.select():
                         stream = key.fileobj
                         chunk = os.read(key.fd, 65536)
+                        if sink is not None and stream is process.stdout:
+                            if chunk:
+                                sink.write(chunk)
+                            else:
+                                selector.unregister(stream)
+                            continue
                         if not chunk:
                             selector.unregister(stream)
                             lines = [unended[stream]] if unended[stream] else []
                         else:
                             output[stream] += chunk
                             *lines, unended[stream] = (unended[stream] + chunk).split(b"\n")
-                        for line in lines:
+                        for line in lines if on_line is not None else ():
                             on_line(_text(line.removesuffix(b"\r")))
             returncode = process.wait()
             if feeder is not None:

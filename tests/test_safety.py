@@ -30,6 +30,7 @@ from sima_demo.safety import (
     check_mounts,
     check_tree,
     choose_delete_root,
+    create_host_partial,
     folders_below,
     guarded_delete,
     host_partial,
@@ -1915,7 +1916,9 @@ def test_a_path_that_names_no_file_has_no_partial_and_nothing_is_removed(path):
     with pytest.raises(UnsafeDelete, match="names no file"):
         host_partial(path)
     with pytest.raises(UnsafeDelete, match="names no file"):
-        remove_host_partial(path, unlink=unlink)
+        create_host_partial(path)
+    with pytest.raises(UnsafeDelete, match="names no file"):
+        remove_host_partial(path, (0, 0), unlink=unlink)
     assert unlink.calls == []
 
 
@@ -1924,25 +1927,51 @@ def test_the_partial_lies_beside_the_file():
     assert host_partial("web.tar.gz") == "web.tar.gz.partial"
 
 
-def test_only_the_partial_regular_file_is_removed(tmp_path):
+def _create(path: Path) -> tuple[int, int]:
+    fd, made = create_host_partial(str(path))
+    os.close(fd)
+    return made
+
+
+def test_only_the_partial_this_write_created_is_removed(tmp_path):
     target = tmp_path / "web.tar.gz"
     target.write_text("the file")
-    (tmp_path / "web.tar.gz.partial").write_text("half")
     (tmp_path / "other.partial").write_text("keep")
-    remove_host_partial(str(target))
+    made = _create(target)
+    remove_host_partial(str(target), made)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["other.partial", "web.tar.gz"]
-    remove_host_partial(str(target))  # nothing there: nothing happens
-    remove_host_partial(str(tmp_path / "missing" / "web.tar.gz"))
+    remove_host_partial(str(target), made)  # nothing there: nothing happens
+    remove_host_partial(str(tmp_path / "missing" / "web.tar.gz"), made)
 
 
-def test_a_partial_that_is_a_symlink_or_a_folder_is_left(tmp_path):
+def test_a_partial_that_is_there_is_never_created_over(tmp_path):
+    """A file, a hard link to another file, a symlink and a folder at the partial's name: the
+    create refuses each, and nothing is written to the file behind it."""
+    precious = tmp_path / "precious"
+    precious.write_text("keep")
+    (tmp_path / "file.partial").write_text("an earlier save's")
+    os.link(precious, tmp_path / "hard.partial")
+    (tmp_path / "soft.partial").symlink_to(precious)
+    (tmp_path / "folder.partial").mkdir()
+    for name in ("file", "hard", "soft", "folder"):
+        with pytest.raises(FileExistsError):
+            create_host_partial(str(tmp_path / name))
+    assert precious.read_text() == "keep"
+    assert (tmp_path / "file.partial").read_text() == "an earlier save's"
+
+
+def test_a_partial_this_write_did_not_create_is_left(tmp_path):
+    """Another file at the name (the made one replaced), a symlink and a folder: never removed."""
+    target = tmp_path / "a"
+    made = _create(target)
+    (tmp_path / "a.partial").rename(tmp_path / "moved")  # kept, so its inode is not reused
+    (tmp_path / "a.partial").write_text("someone else's")
     kept = tmp_path / "kept"
     kept.write_text("keep")
-    (tmp_path / "a.partial").symlink_to(kept)
-    (tmp_path / "b.partial").mkdir()
-    (tmp_path / "b.partial" / "inside").write_text("keep")
+    (tmp_path / "b.partial").symlink_to(kept)
+    (tmp_path / "c.partial").mkdir()
     unlink = Recorder()
-    remove_host_partial(str(tmp_path / "a"), unlink=unlink)
-    remove_host_partial(str(tmp_path / "b"), unlink=unlink)
+    for name in ("a", "b", "c"):
+        remove_host_partial(str(tmp_path / name), made, unlink=unlink)
     assert unlink.calls == []
-    assert kept.read_text() == "keep" and (tmp_path / "b.partial" / "inside").exists()
+    assert kept.read_text() == "keep" and (tmp_path / "a.partial").exists()
