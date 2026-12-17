@@ -18,7 +18,7 @@ from sima_demo.parts import (
     ReadyCheck,
     Stop,
 )
-from sima_demo.selftest import Result, Window
+from sima_demo.selftest import Result, Window, selftest_check
 from sima_demo.settings import Setting
 from sima_demo.steps import Problem, StatusPart, Step, StepFailed
 
@@ -47,4 +47,5 @@ __all__ = [
     "StepFailed",
     "Stop",
     "Window",
+    "selftest_check",
 ]

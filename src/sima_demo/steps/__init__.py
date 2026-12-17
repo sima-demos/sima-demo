@@ -9,7 +9,7 @@ line says more in `setup --check` has a `detail(ctx)` (`Detailed`).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
@@ -98,9 +98,25 @@ class ReportOnly:
 class StatusPart(Protocol):
     name: str
 
-    def status(self, ctx: Context) -> str:
-        """The part's state: `OK`, or what is wrong in a few words (`DOWN (src1 not live)`)."""
+    def status(self, ctx: Context) -> str | Sequence[str]:
+        """The part's state: `OK`, or what is wrong in a few words (`DOWN (src1 not live)`).
+        Several lines (a sequence) are shown in order; a line passes when its first word is
+        `OK`, so `OK detections: 10.1 Hz` does and `SLOW detections: 3 Hz` does not."""
         ...
+
+
+def status_lines(status: str | Sequence[str]) -> list[str]:
+    """What a `StatusPart.status` returned as a list of lines: a text is one line, an empty
+    sequence gives one `DOWN` line (it is no evidence that the part works)."""
+    if isinstance(status, str):
+        return [status]
+    return list(status) or ["DOWN (no status line)"]
+
+
+def status_ok(line: str) -> bool:
+    """Whether a status line passes: its first word is exactly `OK` (case-sensitive)."""
+    words = line.split(maxsplit=1)
+    return bool(words) and words[0] == "OK"
 
 
 @runtime_checkable

@@ -1413,6 +1413,113 @@ def test_status_parts_default_to_the_steps_that_report_a_status(world: World):
     ]
 
 
+def test_status_part_several_lines(world: World):
+    class Streams:
+        name = "streams"
+
+        def status(self, ctx: Context) -> list[str]:
+            return ["OK detections rois0: 10.1 Hz", "OK objects: 8.0 Hz"]
+
+    demo, _ = make_demo(world, status_parts=[Streams()])
+    ready(world, demo)
+    world.run(demo, "up")
+    status = world.run(demo, "status")
+    assert status.code == 0
+    first = status.lines.index("streams    OK detections rois0: 10.1 Hz")
+    assert status.lines[first + 1] == "streams    OK objects: 8.0 Hz"
+
+
+@pytest.mark.parametrize(
+    ("lines", "code"),
+    [
+        ("OK", 0),
+        ("OK 10 Hz", 0),
+        (["OK 10 Hz", "OK  3 Hz"], 0),
+        ("SLOW 3 Hz", 1),
+        ("OKAY", 1),
+        ("ok", 1),
+        ("", 1),
+        ("  ", 1),
+        ([], 1),
+        (["OK 10 Hz", "SLOW 3 Hz"], 1),
+        (["OK 10 Hz", ""], 1),
+    ],
+)
+def test_status_line_first_word_ok(world: World, lines, code: int):
+    class Probe:
+        name = "probe"
+
+        def status(self, ctx: Context):
+            return lines
+
+    demo, _ = make_demo(world, status_parts=[Probe()])
+    ready(world, demo)
+    world.run(demo, "up")
+    status = world.run(demo, "status")
+    assert status.code == code, status.lines
+    assert [line for line in status.lines if line.startswith("probe")] != []
+
+
+def test_status_part_without_lines_says_so(world: World):
+    class Probe:
+        name = "probe"
+
+        def status(self, ctx: Context) -> list[str]:
+            return []
+
+    demo, _ = make_demo(world, status_parts=[Probe()])
+    ready(world, demo)
+    world.run(demo, "up")
+    assert "probe      DOWN (no status line)" in world.run(demo, "status").lines
+
+
+def test_check_settings_exit_2(world: World):
+    seen = []
+
+    def check(settings):
+        seen.append(dict(settings))
+        return "channel must differ from 7 while it is on" if settings["channel"] == "7" else None
+
+    demo, _ = make_demo(world, check_settings=check)
+    ready(world, demo)
+    for verb in ("setup", "up"):
+        result = world.run(demo, verb, "--set", "channel=7")
+        assert result.code == 2, (verb, result.err)
+        assert result.err == "demo.py: the settings: channel must differ from 7 while it is on\n"
+    assert not world.up_file.exists()
+    assert seen[-1] == {"channel": "7"}
+    assert world.run(demo, "up", "--set", "channel=3").code == 0
+
+
+def test_check_settings_none_passes(world: World):
+    demo, _ = make_demo(world, check_settings=lambda settings: None)
+    ready(world, demo)
+    assert world.run(demo, "setup", "--check").code == 0
+    assert world.run(demo, "up").code == 0
+
+
+def test_check_settings_that_raises_is_one_line(world: World):
+    def check(settings):
+        return settings["nope"]
+
+    demo, _ = make_demo(world, check_settings=check)
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert result.err == "demo.py: the demo's check_settings: KeyError: 'nope'\n"
+
+
+def test_check_settings_that_returns_not_text_is_one_line(world: World):
+    demo, _ = make_demo(world, check_settings=lambda settings: 3)
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert result.err == "demo.py: the demo's check_settings returned 3, not a message or None\n"
+
+
+def test_check_settings_must_be_callable():
+    with pytest.raises(ValueError, match="check_settings"):
+        Demo("x", "app", steps=[], check_settings="no")
+
+
 # --- logs -----------------------------------------------------------------------------------------
 
 

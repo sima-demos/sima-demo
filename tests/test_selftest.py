@@ -22,6 +22,7 @@ from stack_world import CONTAINER, EPOCH, PAGE, TARGET, Run, World, stack_demo
 from sima_demo import Command, Context, Demo, Page, Part, Result, Window
 from sima_demo.cli import UsageError, parse
 from sima_demo.remote import Completed
+from sima_demo.selftest import selftest_check
 from sima_demo.state import StateError, checkout_lock, load_up
 from sima_demo.testing import Clock
 
@@ -409,6 +410,34 @@ def test_a_check_that_never_returns_is_a_failed_result(world: World, monkeypatch
         ["ok", "latency", "20 ms", "<= 100 ms"],
     ]
     assert selftest_json(world)["results"][0]["ok"] is False
+
+
+def test_selftest_check_grace(world: World, monkeypatch):
+    monkeypatch.setattr("sima_demo.selftest.CHECK_GRACE_S", 0.1)
+    never = threading.Event()
+
+    @selftest_check(grace_s=0.3)
+    def late(ctx: Context, window: Window) -> list[Result]:
+        time.sleep(0.2)  # past the default grace, within its own
+        return [Result("late", "1", "", True)]
+
+    def stuck(ctx: Context, window: Window) -> list[Result]:
+        never.wait()
+        return []
+
+    try:
+        result = world.run(stack_demo(selftest=[late, stuck]), "selftest", "--duration", "5")
+    finally:
+        never.set()
+    rows = table(result.lines)[:2]
+    assert rows[0] == ["ok", "late", "1"]
+    assert rows[1] == ["FAIL", "stuck", "error", "did not return within 0.1 s of the window's end"]
+
+
+@pytest.mark.parametrize("grace", [-1, "5", True, float("nan")])
+def test_selftest_check_grace_is_a_number_of_seconds(grace):
+    with pytest.raises(ValueError, match="grace_s"):
+        selftest_check(grace_s=grace)
 
 
 def test_ctrl_c_in_the_window_ends_selftest_at_once_and_frees_the_lock(world: World):

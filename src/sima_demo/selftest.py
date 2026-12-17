@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from math import inf
 from pathlib import Path
 
 from sima_demo.context import Context
@@ -38,6 +39,7 @@ __all__ = [
     "one_line",
     "open_window",
     "run_checks",
+    "selftest_check",
     "table",
 ]
 
@@ -102,6 +104,25 @@ class Window:
 Check = Callable[[Context, Window], list[Result]]
 
 
+def selftest_check(grace_s: float = CHECK_GRACE_S) -> Callable[[Check], Check]:
+    """Decorator for a demo's check that may run `grace_s` real seconds past the window's end
+    (default 5) before it counts as not returned: one that starts something slow (a probe that
+    waits for its first messages) before it measures."""
+    if isinstance(grace_s, bool) or not isinstance(grace_s, int | float) or not 0 <= grace_s < inf:
+        raise ValueError(f"grace_s is a number of seconds, 0 or more, not {grace_s!r}")
+
+    def register(check: Check) -> Check:
+        check.grace_s = grace_s  # type: ignore[attr-defined]
+        return check
+
+    return register
+
+
+def _grace(check: Check) -> float:
+    """How long past the window's end `check` may run: its own, else `CHECK_GRACE_S`."""
+    return getattr(check, "grace_s", CHECK_GRACE_S)
+
+
 def board_clock(ctx: Context) -> float | None:
     """The clock of `ctx`'s board in epoch seconds, None when it cannot be read."""
     try:
@@ -128,9 +149,9 @@ def run_checks(checks: Sequence[Check], ctx: Context, window: Window) -> list[Re
     """Every check at once over `window`, each in a thread of its own; returns at the window's
     end once they returned, their results in the order the checks are declared. A check that
     raises, or returns something else than a list of Result, is one failed Result named after
-    the function; so is one that has not returned `CHECK_GRACE_S` (real time) after the end,
-    which is left running. The threads are daemons: Ctrl-C and the program's end do not wait
-    for them."""
+    the function; so is one that has not returned its grace (`selftest_check`, else
+    `CHECK_GRACE_S`; real time) after the end, which is left running. The threads are daemons:
+    Ctrl-C and the program's end do not wait for them."""
     done: list[list[Result] | None] = [None] * len(checks)
 
     def run(index: int, check: Check) -> None:
@@ -143,13 +164,13 @@ def run_checks(checks: Sequence[Check], ctx: Context, window: Window) -> list[Re
     for thread in threads:
         thread.start()
     window.wait_end()
-    grace_end = time.monotonic() + CHECK_GRACE_S
-    for thread in threads:
-        thread.join(max(0.0, grace_end - time.monotonic()))
+    ended = time.monotonic()
+    for check, thread in zip(checks, threads, strict=True):
+        thread.join(max(0.0, ended + _grace(check) - time.monotonic()))
     results = []
     for check, returned in zip(checks, done, strict=True):
         if returned is None:
-            late = f"did not return within {CHECK_GRACE_S:g} s of the window's end"
+            late = f"did not return within {_grace(check):g} s of the window's end"
             returned = [Result(_name(check), "error", "", False, late)]
         results += returned
     return results

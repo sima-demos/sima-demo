@@ -149,6 +149,7 @@ the versions it names.
 | `board_folders` | none | `ctx -> [path]`: folders on the board the demo owns, where its steps and the library may delete (see [Checkout modes](#checkout-modes)). |
 | `host_folders` | none | Folders in the checkout, relative to it, that the demo owns likewise. |
 | `selftest` | none | The demo's own checks, `fn(ctx, window) -> [Result]` (see [Selftest](#selftest)). |
+| `check_settings` | none | `settings -> message or None`: checks the resolved settings together (see [Settings](#settings)). |
 | `settings` | none | The demo's settings: a default, or a `Setting` with what it accepts (see [Settings](#settings)). |
 | `removed` | none | `{key: why}`: settings that no longer exist; giving one is an error with that text. |
 | `env` | none | `ctx -> {name: value}`: the variables the app gets beyond the ones `up` sets (see [The app's environment](#the-apps-environment)). |
@@ -324,6 +325,8 @@ at the start, in epoch seconds), `board_start` (each role's board clock then, fr
 starts a moment after the window. A check that raises (or calls `sys.exit`), or returns something
 else than a list of `Result`, is a failed row named after the function, with the error in one
 line; so is one that has not returned 5 s after the window's end, which selftest leaves behind.
+A check that needs longer (a probe that waits for its first messages before it measures) says so
+with `@selftest_check(grace_s=30)` (from `sima_demo`): it then has 30 s past the end.
 
 Every demo gets the library's own check, also one without checks of its own: each part stayed up
 through the window, with no more restarts than the part's `max_restarts` (default 0), and its
@@ -632,6 +635,12 @@ A step with a line of its own in `./demo.py status` needs a class: one with a `n
 (with `fixable`, `check` and `fix`) or in `status_parts`. The function steps of `demo.step` have
 no status.
 
+`status` may also return several lines (a list of text, shown in order, each with the part's
+name). A line passes when its first word is exactly `OK` (case-sensitive): `OK detections: 10.1 Hz`
+passes; `SLOW detections: 3 Hz`, `OKAY`, `ok` and an empty line fail. `status` exits 0 only when
+every line of every part passes. An empty list fails too (`DOWN (no status line)`): it is no
+evidence that the part works.
+
 The `ctx` a step gets has:
 
 | Name | What it is |
@@ -818,6 +827,14 @@ default that fails its own check is a `ValueError` when the demo is built.
 `Demo(removed={"fps": "use frame_rate"})` retires a setting: giving it anywhere is a usage error
 with that text. A key that is neither a setting nor removed is a usage error naming the known
 ones, whether it comes from the file, `SIMA_DEMO_<KEY>` or `--set`.
+
+`Demo(check_settings=fn)` checks the settings together, which one `Setting` cannot (a value that
+is only valid with another). `fn(settings)` gets the resolved settings (read only) and returns a
+message, or `None` when they are fine; a message is a configuration error, exit 2, printed as
+`the settings: <message>`. It runs in `setup`, `setup --check` and `up` (so also in `selftest`),
+after the values are resolved; `down`, `status` and `logs` act on the record and do not run it. A
+`fn` that raises fails with one line naming it (`the demo's check_settings: KeyError: 'x'`,
+exit 1), not a traceback.
 
 **`demo.local.toml`** in the checkout root holds the machine's own values. It is not committed:
 add `demo.local.toml` to the demo's `.gitignore`.

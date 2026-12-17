@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, NoReturn
 
 from sima_demo.boards import (
@@ -146,6 +147,8 @@ from sima_demo.steps import (
     Step,
     StepBuilder,
     StepFailed,
+    status_lines,
+    status_ok,
 )
 from sima_demo.steps.files import check_board_files
 from sima_demo.steps.trees import check_board_trees, check_build_dependencies
@@ -270,6 +273,7 @@ class Demo:
         python: str | Callable[[Context], str] = DEFAULT_PYTHON,
         roles: Sequence[str] = ("board",),
         selftest: Sequence[Check] = (),
+        check_settings: Callable[[Mapping[str, str]], str | None] | None = None,
     ):
         if not DEMO_NAME.fullmatch(name):
             raise ValueError(
@@ -383,6 +387,12 @@ class Demo:
                 f"selftest is a list of functions fn(ctx, window) -> list[Result], not {selftest!r}"
             )
         self.selftest = tuple(selftest)
+        if check_settings is not None and not callable(check_settings):
+            raise ValueError(
+                f"check_settings is a function fn(settings) -> message or None, not "
+                f"{check_settings!r}"
+            )
+        self.check_settings = check_settings
 
     def _check_parts(self, parts: Sequence[Part], page: Page | None) -> tuple[Part, ...]:
         """`parts`, when each runs where it can and the page is one of theirs."""
@@ -587,8 +597,9 @@ class _Session:
 
     def _settings_over(self, record: UpRecord | None) -> dict[str, str]:
         """The settings `setup` and `up` run with: the demo's defaults, `demo.local.toml`, the
-        recorded ones (they stay until `down`), then `SIMA_DEMO_<KEY>` and `--set`."""
-        return resolve_settings(
+        recorded ones (they stay until `down`), then `SIMA_DEMO_<KEY>` and `--set`; then the
+        demo's `check_settings` has its say on them together."""
+        settings = resolve_settings(
             self.demo.setting_specs,
             self.demo.removed,
             local=self.local,
@@ -596,6 +607,25 @@ class _Session:
             environ=self.host.environ,
             given=self.args.settings,
         )
+        self._check_together(settings)
+        return settings
+
+    def _check_together(self, settings: Mapping[str, str]) -> None:
+        """Refuse settings that the demo's `check_settings` finds wrong together (exit 2)."""
+        check = self.demo.check_settings
+        if check is None:
+            return
+        try:
+            with demo_code("check_settings"):
+                message = check(MappingProxyType(dict(settings)))
+                if message is not None and not (isinstance(message, str) and message.strip()):
+                    raise StepFailed(
+                        f"the demo's check_settings returned {message!r}, not a message or None"
+                    )
+        except StepFailed as error:
+            raise Failed(str(error)) from error
+        if message is not None:
+            raise ConfigurationError(f"the settings: {message}")
 
     def run(self) -> int:
         verbs = {
@@ -1359,7 +1389,11 @@ class _Session:
             return 1
         ctx = self._recorded(record)
         looks = [(name, self._look(ctx, part, record)) for name, part in self._shown(record)]
-        parts = [(part.name, self._part_status(ctx, part)) for part in self.demo.status_parts]
+        parts = [
+            (part.name, line)
+            for part in self.demo.status_parts
+            for line in self._part_status(ctx, part)
+        ]
         several = len(record.boards) > 1
         for role, board in record.boards.items():
             self._line(f"board {role}" if several else "board", describe(board.board))
@@ -1386,7 +1420,7 @@ class _Session:
                 self._line("hint", f"./demo.py logs {name} shows why")
                 break
         ready = all(ok for _, (_, _, ok) in looks)
-        return 0 if ready and all(state == "OK" for _, state in parts) else 1
+        return 0 if ready and all(status_ok(state) for _, state in parts) else 1
 
     def _shown(self, record: UpRecord) -> list[tuple[str, PartRecord | None]]:
         """The parts status shows: the demo's in order (None for one up did not start), then
@@ -1414,11 +1448,12 @@ class _Session:
     def _line(self, part: str, state: str) -> None:
         self.host.say(f"{part:<10} {state}")
 
-    def _part_status(self, ctx: Context, part: StatusPart) -> str:
+    def _part_status(self, ctx: Context, part: StatusPart) -> list[str]:
+        """The lines of `part`'s status: at least one."""
         try:
-            return part.status(ctx)
+            return status_lines(part.status(ctx))
         except BoardUnreachable:
-            return DOWN_UNREACHABLE
+            return [DOWN_UNREACHABLE]
 
     # --- logs --------------------------------------------------------------------------------
 
