@@ -32,10 +32,8 @@ from sima_demo.host_parts import docker_available, image_label
 from sima_demo.parts import DOCKER_IMAGE
 from sima_demo.safety import (
     UnsafeDelete,
-    create_host_partial,
-    holds_host_partial,
+    host_file_replacing,
     host_partial,
-    remove_host_partial,
 )
 from sima_demo.state import HOST
 from sima_demo.steps import Problem, StepFailed, in_up_value, kind_of
@@ -319,8 +317,9 @@ def save_image(ctx: Context, step: _DockerImage, path: Path) -> None:
     """Save the image of the `docker_image` step `step` to the file `path` (gzip-compressed
     `docker save`), for `load_image` on a machine that cannot build it. The image must be as
     this checkout builds it, else StepFailed with the setup command that builds it. Docker's
-    output is compressed as it comes into `<path>.partial`, a new file (one that is there
-    already is refused: an earlier save's, to remove by hand), moved over `path` only once whole:
+    output is compressed as it comes into `<path>.partial` (`host_file_replacing`), a new file
+    (one that is there already is refused: an earlier save's, to remove by hand), moved over
+    `path` only once whole:
     a failed save leaves `path` as it was and removes the partial file it made (checked to be
     that file, with its descriptor still open). When the partial's name no longer holds that file
     at the end (another program replaced it), it fails instead of moving it over `path`. A `path`
@@ -335,35 +334,21 @@ def save_image(ctx: Context, step: _DockerImage, path: Path) -> None:
         )
     ctx.say(f"  saving image {tag} to {path}")
     partial = host_partial(str(path))
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, made = create_host_partial(str(path))
-    except FileExistsError:
+    if os.path.lexists(partial):  # beside a file the user named: never taken over
         raise StepFailed(
             f"{partial} is there already (left by an earlier save?): remove it, then save again"
-        ) from None
-    except OSError as error:
-        raise StepFailed(f"saving the image {tag} to {path} failed: {error}") from None
-    # The descriptor stays open until the partial is moved or removed, so its inode stays ours.
+        )
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         with (
-            open(fd, "wb", closefd=False) as out,
+            host_file_replacing(str(path)) as out,
             gzip.GzipFile(fileobj=out, mode="wb", compresslevel=6, mtime=0) as compressed,
         ):
             ctx.run_logged(["docker", "save", tag], stdout=compressed)
-        if not holds_host_partial(str(path), made):
-            raise StepFailed(
-                f"{partial} is no longer the file this save wrote (did another program replace "
-                "it?): make sure nothing else saves to it, remove it, then save again"
-            )
-        os.replace(partial, path)
+    except UnsafeDelete as error:  # a symlink at the partial's name, or the partial replaced
+        raise StepFailed(str(error)) from None
     except OSError as error:
         raise StepFailed(f"saving the image {tag} to {path} failed: {error}") from None
-    finally:
-        try:
-            remove_host_partial(str(path), made)  # after the move: nothing there that is ours
-        finally:
-            os.close(fd)
     ctx.say(f"  saved image {tag} to {path} ({path.stat().st_size // 1_000_000} MB)")
 
 

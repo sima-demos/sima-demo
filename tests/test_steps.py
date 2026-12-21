@@ -1113,6 +1113,20 @@ def test_a_failed_page_build_is_built_again(rig: Rig):
     assert rig.calls("npm") == ["npm ci --no-audit --no-fund", "npm run build"]
 
 
+def test_stale_partial_page_stamps_are_removed_by_the_next_build(rig: Rig):
+    """A setup killed while it wrote a page stamp leaves its partial file: the next build removes
+    it and writes the stamp."""
+    demo = make_demo()
+    state = rig.checkout / ".demo"
+    state.mkdir(parents=True, exist_ok=True)
+    partials = [state / "npm.hash.partial", state / "page.hash.partial"]
+    for partial in partials:
+        partial.write_text("a cut-off write's")
+    assert rig.run(demo, "setup").code == 0
+    assert not any(os.path.lexists(partial) for partial in partials)
+    assert (state / "npm.hash").is_file() and (state / "page.hash").is_file()
+
+
 def test_an_install_or_build_that_fails_part_way_runs_again(rig: Rig):
     demo = make_demo()
     ready(rig, demo)

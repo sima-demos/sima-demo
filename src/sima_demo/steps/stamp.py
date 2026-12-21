@@ -33,7 +33,9 @@ from sima_demo.safety import (
     board_write_file_command,
     check_board_path,
     choose_delete_root,
+    host_partial,
     swap_command,
+    write_replacing,
 )
 
 if TYPE_CHECKING:
@@ -124,12 +126,20 @@ class HostStamp:
         """The stamp, None when there is none."""
         return self.path.read_text().strip() if self.path.is_file() else None
 
+    def clear(self, ctx: Context) -> None:
+        """Delete the stamp and the partial file a cut-off `write` left, each by
+        `ctx.delete_host_if_present` (only inside `ctx.host_roots`, never through a symlink), so
+        the next `write` can make its own. A fix calls it before it builds: a failed build builds
+        again."""
+        for path in (self.path, Path(host_partial(str(self.path)))):
+            ctx.delete_host_if_present(path)
+
     def write(self, value: str) -> None:
-        """Replace the stamp (atomically: a reader sees the old or the new)."""
+        """Replace the stamp (atomically: a reader sees the old or the new), by `write_replacing`:
+        never through a symlink at the stamp or at its partial file, never over a partial file
+        that is there (`clear` removes one)."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        partial = self.path.with_name(f"{self.path.name}.partial")
-        partial.write_text(value + "\n")
-        os.replace(partial, self.path)
+        write_replacing(self.path, (value + "\n").encode())
 
 
 def board_path(ctx: Context, path: str) -> tuple[str, str]:

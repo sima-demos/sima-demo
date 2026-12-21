@@ -8,13 +8,16 @@ on the host), the tree at it (`check_tree`: no folder on another device, no home
 another path) and the mount table (`check_mounts`: no mount point at the path or below it) and
 hands it to the remover, `shutil.rmtree`. On the board, the command from `board_delete_command`
 is run over ssh: the same path checks, then the symlink, home, mount-table and bind-mount checks
-again on the board itself, and `rm --one-file-system`. On the host, a write to a file the user
-named (a saved image) goes through `<file>.partial`, created new (`create_host_partial`: never
-one that is there), which `remove_host_partial` removes when the write fails: that one file this
-write created, nothing else. Single files in a board folder (a download's
-`.part`, a stale sidecar) go with `board_remove_files_command`: `rm -f` of named files, once the
-folder is its own resolved path; `board_rotate_file_command` uses it to start a part's log anew
-(the log moves to `<log>.1`). No other module deletes a path it computed.
+again on the board itself, and `rm --one-file-system`. On the host, a file written whole (an
+image saved to a file the user named, a stamp) goes through `<file>.partial`, created new
+(`create_host_partial`: never one that is there; one a cut-off write left is taken over only
+when `check_stale_partial` accepts it), which `remove_host_partial` removes when the write fails:
+that one file this write holds, nothing else. `host_file_replacing` is that write
+as a `with` block; `write_replacing` (public) writes given bytes or a stream with it. Single
+files in a board folder (a download's `.part`, a stale sidecar) go with
+`board_remove_files_command`: `rm -f` of named files, once the folder is its own resolved path;
+`board_rotate_file_command` uses it to start a part's log anew (the log moves to `<log>.1`).
+No other module deletes a path it computed.
 
 Writes on the board stay inside a root the same way: `board_folder_command` makes a folder and
 `board_write_file_command` writes a file whole (a partial file moved in place), each only below a
@@ -27,10 +30,13 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import stat
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 from sima_demo.errors import os_reason
 
@@ -282,12 +288,13 @@ def host_partial(path: str) -> str:
 FileId = tuple[int, int]  # a file's device and inode: which file a name held
 
 
-def create_host_partial(path: str) -> tuple[int, FileId]:
+def create_host_partial(path: str, *, mode: int = 0o644) -> tuple[int, FileId]:
     """Create the partial file of a write to `path` (`host_partial(path)`) for writing: a new,
-    empty file, never one that is there (FileExistsError, also for a symlink or a hard link at
-    the name). Returns its descriptor and its id, which `remove_host_partial` takes."""
+    empty file with `mode` (less the umask), never one that is there (FileExistsError, also for a
+    symlink or a hard link at the name). Returns its descriptor and its id, which
+    `remove_host_partial` takes."""
     partial = host_partial(path)
-    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     made = os.fstat(fd)
     return fd, (made.st_dev, made.st_ino)
 
@@ -313,6 +320,142 @@ def holds_host_partial(path: str, made: FileId) -> bool:
     except FileNotFoundError:
         return False
     return stat.S_ISREG(found.st_mode) and (found.st_dev, found.st_ino) == made
+
+
+def check_stale_partial(found: os.stat_result, path: str) -> None:
+    """Raise UnsafeDelete unless `found` (the `lstat` or `fstat` of the partial file of a write
+    to `path`, `host_partial(path)`) is a file a cut-off write of this user may have left, which
+    a new write may take over: a regular file, with no other hard link, owned by this user."""
+    if stat.S_ISLNK(found.st_mode):
+        why = "is a symlink"
+    elif stat.S_ISDIR(found.st_mode):
+        why = "is a folder"
+    elif not stat.S_ISREG(found.st_mode):
+        why = "is not a regular file"
+    elif found.st_nlink != 1:
+        why = "has other hard links"
+    elif found.st_uid != os.geteuid():
+        why = "belongs to another user"
+    else:
+        return
+    raise UnsafeDelete(
+        f"refusing to write {path}: its partial file {host_partial(path)} {why}: remove it, then "
+        "write again"
+    )
+
+
+@contextmanager
+def host_file_replacing(path: str, *, mode: int = 0o644) -> Iterator[BinaryIO]:
+    """Write the host file `path` whole: the block writes to the binary file this yields, which
+    is a new partial file (`create_host_partial`, with `mode`); when the block ends, it is
+    flushed to disk and moved over `path`, so a reader sees the old file or the new one, never
+    half. A partial file that is there already (a cut-off write's) is taken over when
+    `check_stale_partial` accepts it, emptied and given `mode`; anything else there is refused
+    and kept (UnsafeDelete). When its name no longer holds the file this write made
+    (another program replaced it), it is not moved: UnsafeDelete, and `path` stays as it was.
+
+    When the block or any step after it fails, the partial file is removed if its name still
+    holds the file this write made (`remove_host_partial`, while the descriptor is still open),
+    and the error is raised as it was: a failure of that cleanup is added to it as a note."""
+    partial = host_partial(path)
+    try:
+        fd, made = create_host_partial(path, mode=mode)
+    except FileExistsError:
+        fd, made = _take_over_partial(path, mode)
+    # The descriptor stays open until the partial is moved or removed, so its inode stays ours.
+    out: BinaryIO | None = None
+    try:
+        out = open(fd, "wb", closefd=False)
+        yield out
+        out.close()
+        os.fsync(fd)
+        if not holds_host_partial(path, made):
+            raise UnsafeDelete(
+                f"refusing to move {partial} over {path}: it is no longer the partial file this "
+                "write made (did another program replace it?): make sure nothing else writes it, "
+                "remove it, then write again"
+            )
+        os.replace(partial, path)
+    except BaseException as error:
+        _undo_partial(error, out, path, made)
+        raise
+    finally:
+        os.close(fd)
+
+
+def _take_over_partial(path: str, mode: int) -> tuple[int, FileId]:
+    """Open the partial file a cut-off write to `path` left (`host_partial(path)`) to write it
+    anew, as `create_host_partial` opens a new one: only when `check_stale_partial` accepts it by
+    its name (`lstat`, before it is opened) and by the descriptor (`fstat`, before it is emptied).
+    It is opened without following a symlink and without blocking or taking a terminal, then
+    emptied and given `mode` less the umask. Else UnsafeDelete, and nothing was written."""
+    partial = host_partial(path)
+    check_stale_partial(os.lstat(partial), path)
+    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        fd = os.open(partial, flags)
+    except OSError as error:
+        raise UnsafeDelete(
+            f"refusing to write {path}: its partial file {partial} could not be opened "
+            f"({os_reason(error)}): remove it, then write again"
+        ) from None
+    try:
+        found = os.fstat(fd)
+        check_stale_partial(found, path)
+        os.ftruncate(fd, 0)
+        os.fchmod(fd, mode & ~_umask())
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, (found.st_dev, found.st_ino)
+
+
+def _umask() -> int:
+    """This process's umask, read from /proc/self/status without changing it (`os.umask` would,
+    for every thread at once); 0o077 when it cannot be read."""
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0o077
+
+
+def _undo_partial(error: BaseException, out: BinaryIO | None, path: str, made: FileId) -> None:
+    """After a write to `path` failed with `error`: close the partial's file object, if it was
+    opened (what it still buffers goes into the partial), and remove the partial if its name
+    still holds the file this write made (`made`). Raises nothing: a failure here becomes a note
+    on `error`."""
+    closing = [] if out is None else [out.close]
+    for undo in (*closing, lambda: remove_host_partial(path, made)):
+        try:
+            undo()
+        except Exception as late:
+            error.add_note(f"cleaning up {host_partial(path)} failed too: {os_reason(late)}")
+
+
+def write_replacing(path: Path, data: bytes | BinaryIO, *, mode: int = 0o644) -> None:
+    """Write `data` (bytes, or a binary stream read to its end) to the host file `path` whole,
+    through a new partial file beside it (`host_file_replacing`: `<path>.partial`, created with
+    `mode` less the umask, never one that is there, flushed to disk and moved over `path`). A
+    failed write leaves `path` as it was, removes the partial file only if it is still the one
+    this write made, and raises its error as it was. Refused (UnsafeDelete) when `path` or its
+    partial file is a symlink. A partial file a cut-off write left is taken over when
+    `check_stale_partial` accepts it (a regular file of this user with no other hard link); any
+    other is refused (UnsafeDelete) and kept."""
+    name = os.fspath(path)
+    if os.path.islink(name):
+        raise UnsafeDelete(
+            f"refusing to write {name}: it is a symlink: write to the file it leads to, or "
+            "remove the link"
+        )
+    with host_file_replacing(name, mode=mode) as out:
+        if isinstance(data, bytes | bytearray | memoryview):
+            out.write(data)
+        else:
+            shutil.copyfileobj(data, out)
 
 
 def real_folder_test(folder: str) -> str:

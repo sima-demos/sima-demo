@@ -941,7 +941,8 @@ old one and swaps it in, so an interrupted build leaves the old output usable.
 | `inputs_hash({name: value})` | One sha256 over named inputs: a `str` as text, a `Path` as a file, a tree or a symlink's target, a list of `Path` as a file set. |
 | `tree_hash(root, skip=("__pycache__",))` | A tree's hash: its paths, modes, contents and symlinks by target, without the `skip` names. |
 | `hash_files(folder, paths)`, `sha256_of(path)` | A set of files' hash (paths relative to `folder`, missing files left out), one file's sha256. |
-| `HostStamp(path)` | A stamp file on the host: `read()` (None when there is none), `write(value)` (atomic). |
+| `HostStamp(path)` | A stamp file on the host: `read()` (None when there is none), `write(value)` (atomic, by `write_replacing`), and `clear(ctx)`, which deletes the stamp and a partial file a cut-off write left (only inside `ctx.host_roots`, never through a symlink): call it in a fix before building, so a failed or killed build builds again. |
+| `sima_demo.safety.write_replacing(path, data, mode=0o644)` | Writes `data` (bytes, or a binary stream read to its end) to the host file `path` whole: into `<path>.partial`, a new file (created with `mode` less the umask), flushed to disk and moved over `path`, so a reader sees the old file or the new one. A failed write leaves `path` as it was, removes the partial file only if it is still the one this write made, and raises its own error (a failed cleanup is a note on it). A partial file that is there already (one a killed write left) is taken over when it is a regular file of this user with no other hard link: emptied and written anew. A symlink at `path` or at its partial file is refused (`UnsafeDelete`, naming it), as is any other partial file (a folder, a hard-linked file, another user's). |
 | `BoardStamp(ctx, path)` | A stamp file on the board, in a folder inside one of `ctx.board_roots` (not in the root itself): `read()`, `write(value)`, and `write_command(value)` and `remove_command()` for a board script that writes it itself. A write removes a stale partial file first and never writes through a symlink. |
 | `swap_in(ctx, built, out)` | Puts `built`, made beside `out` on the host, in place of `out` by way of `<out>.old`, which is deleted after (only inside `ctx.host_roots`). |
 | `board_swap_command(ctx, new, out)` | The board command that does the same on the board, inside one of `ctx.board_roots`. |
@@ -989,8 +990,10 @@ setup builds again when a file in the source folder, the toolchain file, one of 
 `SYSROOT` path is), and a compiler that only a toolchain file names. Every build configures a
 fresh build tree in `.demo/cmake/trees/<target>` (CMake keeps the environment of its first
 configure), with as many jobs as the host has CPUs, and replaces the program only once it is
-built, so a failed build leaves the last one and builds again next time. `build_dir` is a folder of
-the checkout outside `.demo` and outside the source folder.
+built, so a failed build leaves the last one and builds again next time. The program is written
+by `write_replacing` (through `<program>.partial`, with the built file's mode), so a symlink at
+either name is refused, and a partial file a killed setup left is taken over. `build_dir` is a folder of the checkout outside `.demo` and outside the
+source folder.
 The CMakeLists.txt leaves the program's output folder to the step (no
 `RUNTIME_OUTPUT_DIRECTORY` of its own):
 

@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from sima_demo import Demo, StepFailed
+from sima_demo.safety import UnsafeDelete
 from sima_demo.steps.cmake import cmake_cross
 from sima_demo.testing import BOARD_ADDRESS, make_context, stub_executables
 
@@ -399,3 +400,47 @@ def test_the_fix_writes_the_hash_the_old_code_wrote(rig: Rig):
     build(rig)
     stamp = rig.checkout / ".demo" / "cmake" / f"{TARGET}.hash"
     assert stamp.read_text() == old_inputs_hash(rig) + "\n"
+
+
+def test_a_stale_partial_stamp_is_removed_by_the_next_build(rig: Rig):
+    """A setup killed while it wrote the stamp leaves its partial file: the next build removes
+    it (inside the checkout's .demo) and writes the stamp."""
+    stamp = rig.checkout / ".demo" / "cmake" / f"{TARGET}.hash"
+    stamp.parent.mkdir(parents=True)
+    partial = stamp.with_name(f"{stamp.name}.partial")
+    partial.write_text("a cut-off write's")
+    build(rig)
+    assert not os.path.lexists(partial)
+    assert stamp.is_file()
+
+
+def test_a_stale_partial_program_is_taken_over_by_the_next_build(rig: Rig):
+    """A setup killed while it copied the program leaves `<program>.partial` in the build folder,
+    where the library deletes nothing: the next build writes it anew and moves it in place."""
+    rig.binary.parent.mkdir(parents=True)
+    partial = rig.binary.with_name(f"{TARGET}.partial")
+    partial.write_text("a cut-off copy, longer than the program would ever be " * 10)
+    build(rig)
+    assert not os.path.lexists(partial)
+    assert rig.binary.read_text() == "#!/bin/sh\necho built by aarch64-linux-gnu-g++ -O2\n"
+    assert os.access(rig.binary, os.X_OK)
+
+
+def test_the_program_is_never_written_through_a_symlinked_partial(rig: Rig):
+    (rig.root / "elsewhere").mkdir()
+    sentinel = rig.root / "elsewhere" / "sentinel"
+    sentinel.write_text("keep")
+    rig.binary.parent.mkdir(parents=True)
+    partial = rig.binary.with_name(f"{TARGET}.partial")
+    partial.symlink_to(sentinel)
+    with pytest.raises(UnsafeDelete, match=f"{TARGET}.partial is a symlink"):
+        rig.step.fix(rig.ctx)
+    assert sentinel.read_text() == "keep"
+    assert partial.is_symlink()
+    assert not os.path.lexists(rig.binary)
+
+
+def test_the_program_keeps_the_built_files_mode(rig: Rig):
+    build(rig)
+    assert rig.binary.stat().st_mode & 0o777 == 0o755
+    assert rig.binary.read_text().startswith("#!/bin/sh\necho built by aarch64-linux-gnu-g++")

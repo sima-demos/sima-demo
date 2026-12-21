@@ -14,7 +14,7 @@ import pytest
 from test_safety import SHELLS, run_board_command
 
 from sima_demo import Command, Demo, Part
-from sima_demo.safety import UnsafeBoardPath, swap_command
+from sima_demo.safety import UnsafeBoardPath, UnsafeDelete, swap_command
 from sima_demo.steps.stamp import (
     BoardStamp,
     HostStamp,
@@ -418,3 +418,61 @@ def test_board_swap_deletes_a_stale_old_first(tmp_path: Path):
     assert (status, stderr) == (0, "")
     assert calls == [str(old), str(old)]
     assert (old / "v").read_text() == "maps.old"
+
+
+def test_host_stamp_uses_it(tmp_path: Path):
+    """The stamp is written through `write_replacing`: a symlink at its `.partial` is refused, not
+    followed, and the file it points to stays as it was."""
+    (tmp_path / "elsewhere").mkdir()
+    sentinel = tmp_path / "elsewhere" / "sentinel"
+    sentinel.write_text("keep")
+    stamp = HostStamp(tmp_path / "state" / "out.hash")
+    stamp.write("abc")
+    partial = tmp_path / "state" / "out.hash.partial"
+    partial.symlink_to(sentinel)
+    with pytest.raises(UnsafeDelete, match="is a symlink"):
+        stamp.write("def")
+    assert sentinel.read_text() == "keep"
+    assert stamp.read() == "abc"
+    assert partial.is_symlink()
+
+
+def test_host_stamp_clear_removes_a_stale_partial(tmp_path: Path):
+    """`clear`, which a fix calls before it builds, deletes the stamp and a partial file a
+    cut-off write (a killed setup) left."""
+    ctx = make_context(Demo("d", "d_app", steps=[]), tmp_path / "checkout")
+    stamp = HostStamp(ctx.host_state / "out.hash")
+    stamp.write("abc")
+    partial = ctx.host_state / "out.hash.partial"
+    partial.write_text("a cut-off write's")
+    stamp.clear(ctx)
+    assert not os.path.lexists(stamp.path) and not os.path.lexists(partial)
+    stamp.clear(ctx)  # nothing there: nothing happens
+    stamp.write("def")
+    assert stamp.read() == "def"
+
+
+def test_host_stamp_write_takes_over_a_stale_partial(tmp_path: Path):
+    stamp = HostStamp(tmp_path / "state" / "out.hash")
+    stamp.write("abc")
+    partial = tmp_path / "state" / "out.hash.partial"
+    partial.write_text("a cut-off write's, longer than the stamp")
+    stamp.write("def")
+    assert stamp.path.read_text() == "def\n"
+    assert [path.name for path in stamp.path.parent.iterdir()] == ["out.hash"]
+
+
+def test_host_stamp_clear_refuses_a_symlinked_partial(tmp_path: Path):
+    (tmp_path / "elsewhere").mkdir()
+    sentinel = tmp_path / "elsewhere" / "sentinel"
+    sentinel.write_text("keep")
+    ctx = make_context(Demo("d", "d_app", steps=[]), tmp_path / "checkout")
+    stamp = HostStamp(ctx.host_state / "out.hash")
+    stamp.write("abc")
+    partial = ctx.host_state / "out.hash.partial"
+    partial.symlink_to(sentinel)
+    with pytest.raises(UnsafeDelete, match="is a symlink"):
+        stamp.clear(ctx)
+    assert sentinel.read_text() == "keep"
+    assert partial.is_symlink()
+    assert str(partial) not in ctx.host.remover.removed

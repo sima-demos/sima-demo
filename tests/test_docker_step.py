@@ -571,7 +571,7 @@ def test_a_partial_file_another_program_replaced_is_never_moved_or_removed(tmp_p
     partial = tmp_path / "web.tar.gz.partial"
     step, ctx, docker = make(tmp_path, _Swapping(partial, fail=fail))
     step.fix(ctx)
-    expected = "write failed" if fail else "no longer the file this save wrote"
+    expected = "write failed" if fail else "no longer the partial file this write made"
     with pytest.raises(StepFailed, match=expected):
         save_image(ctx, step, saved)
     assert not saved.exists()
@@ -602,7 +602,7 @@ def test_a_failed_saves_partial_is_removed_while_its_descriptor_is_open(tmp_path
         open_at_removal.append(partial in links())
         remove_host_partial(path, made, **options)
 
-    monkeypatch.setattr("sima_demo.steps.docker.remove_host_partial", remove)
+    monkeypatch.setattr("sima_demo.safety.remove_host_partial", remove)
     with pytest.raises(StepFailed, match="write failed"):
         save_image(ctx, step, saved)
     assert open_at_removal == [True]

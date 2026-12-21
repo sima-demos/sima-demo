@@ -1,9 +1,12 @@
 """The guarded delete. No test here deletes anything: refusals run on plain strings or against a
 stub remover that only records its calls, and the symlink cases call `check_delete_path` alone."""
 
+import io
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
@@ -28,6 +31,7 @@ from sima_demo.safety import (
     check_delete_root,
     check_home,
     check_mounts,
+    check_stale_partial,
     check_tree,
     choose_delete_root,
     create_host_partial,
@@ -36,6 +40,7 @@ from sima_demo.safety import (
     host_partial,
     remove_host_partial,
     swap_command,
+    write_replacing,
 )
 
 HOME = "/nonexistent-sima-demo-test/home/ann"
@@ -1998,3 +2003,200 @@ def test_a_partial_this_write_did_not_create_is_left(tmp_path):
         remove_host_partial(str(tmp_path / name), made, unlink=unlink)
     assert unlink.calls == []
     assert kept.read_text() == "keep" and (tmp_path / "a.partial").exists()
+
+
+# --- write_replacing: a host file written whole, through a partial of its own ---------------------
+
+
+def test_check_stale_partial_accepts_only_a_lone_regular_file_of_this_user(tmp_path):
+    """On `lstat` results of real files: nothing here opens, writes or truncates anything."""
+    sentinel = _elsewhere(tmp_path)
+    (tmp_path / "work").mkdir()
+    work = tmp_path / "work"
+    (work / "lone.partial").write_text("a cut-off write's")
+    check_stale_partial(os.lstat(work / "lone.partial"), str(work / "lone"))
+    (work / "link.partial").symlink_to(sentinel)
+    (work / "folder.partial").mkdir()
+    os.link(sentinel, work / "hard.partial")
+    os.mkfifo(work / "fifo.partial")
+    for name, why in [
+        ("link", "is a symlink"),
+        ("folder", "is a folder"),
+        ("hard", "has other hard links"),
+        ("fifo", "is not a regular file"),
+    ]:
+        partial = re.escape(str(work / f"{name}.partial"))
+        with pytest.raises(UnsafeDelete, match=f"its partial file {partial} {why}: remove it"):
+            check_stale_partial(os.lstat(work / f"{name}.partial"), str(work / name))
+    lone = os.lstat(work / "lone.partial")
+    foreign = os.stat_result((*lone[:4], os.geteuid() + 1, *lone[5:]))
+    with pytest.raises(UnsafeDelete, match="belongs to another user"):
+        check_stale_partial(foreign, str(work / "lone"))
+    assert sentinel.read_text() == "keep"
+
+
+def test_write_replacing_new_and_replace(tmp_path):
+    target = tmp_path / "out.bin"
+    write_replacing(target, b"first")
+    assert target.read_bytes() == b"first"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644 & ~_umask()
+    write_replacing(target, io.BytesIO(b"second, from a stream"), mode=0o600)
+    assert target.read_bytes() == b"second, from a stream"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert [path.name for path in tmp_path.iterdir()] == ["out.bin"]
+
+
+def _umask() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+def _elsewhere(tmp_path: Path) -> Path:
+    """A sentinel file in a folder of its own, for a symlink to point at."""
+    (tmp_path / "elsewhere").mkdir()
+    sentinel = tmp_path / "elsewhere" / "sentinel"
+    sentinel.write_text("keep")
+    return sentinel
+
+
+def test_write_replacing_refuses_symlinked_partial(tmp_path):
+    sentinel = _elsewhere(tmp_path)
+    (tmp_path / "work").mkdir()
+    target = tmp_path / "work" / "out.bin"
+    target.write_bytes(b"before")
+    partial = tmp_path / "work" / "out.bin.partial"
+    partial.symlink_to(sentinel)
+    with pytest.raises(UnsafeDelete, match=rf"{re.escape(str(partial))} is a symlink"):
+        write_replacing(target, b"new")
+    assert sentinel.read_text() == "keep"
+    assert partial.is_symlink() and os.readlink(partial) == str(sentinel)
+    assert target.read_bytes() == b"before"
+
+
+def test_write_replacing_refuses_symlink_target(tmp_path):
+    sentinel = _elsewhere(tmp_path)
+    (tmp_path / "work").mkdir()
+    target = tmp_path / "work" / "out.bin"
+    target.symlink_to(sentinel)
+    with pytest.raises(UnsafeDelete, match=rf"{re.escape(str(target))}: it is a symlink"):
+        write_replacing(target, b"new")
+    assert sentinel.read_text() == "keep"
+    assert target.is_symlink()
+    assert sorted(path.name for path in (tmp_path / "work").iterdir()) == ["out.bin"]
+
+
+def test_write_replacing_takes_over_a_stale_partial(tmp_path):
+    """A partial file a cut-off write left (a killed process): a lone regular file of this user,
+    emptied, written anew with `mode` and moved over the file."""
+    target = tmp_path / "out.bin"
+    partial = tmp_path / "out.bin.partial"
+    partial.write_text("an earlier write's, longer than the new content")
+    partial.chmod(0o600)
+    write_replacing(target, b"new", mode=0o755)
+    assert target.read_bytes() == b"new"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755 & ~_umask()
+    assert [path.name for path in tmp_path.iterdir()] == ["out.bin"]
+
+
+def test_write_replacing_refuses_a_hardlinked_partial(tmp_path):
+    other = tmp_path / "other"
+    other.write_text("keep")
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"before")
+    partial = tmp_path / "out.bin.partial"
+    os.link(other, partial)
+    with pytest.raises(UnsafeDelete, match=rf"{re.escape(str(partial))} has other hard links"):
+        write_replacing(target, b"new")
+    assert other.read_text() == "keep" and partial.read_text() == "keep"
+    assert target.read_bytes() == b"before"
+
+
+def test_write_replacing_refuses_a_folder_at_the_partials_name(tmp_path):
+    target = tmp_path / "out.bin"
+    partial = tmp_path / "out.bin.partial"
+    partial.mkdir()
+    (partial / "inside").write_text("keep")
+    with pytest.raises(UnsafeDelete, match=rf"{re.escape(str(partial))} is a folder"):
+        write_replacing(target, b"new")
+    assert (partial / "inside").read_text() == "keep"
+    assert not target.exists()
+
+
+class _Failing(io.RawIOBase):
+    """A stream that gives some bytes, then raises (a disk that failed, a cut connection); `then`
+    runs just before it raises."""
+
+    def __init__(self, then: Callable[[], None] = lambda: None):
+        self.given, self.then = False, then
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        if not self.given:
+            self.given = True
+            buffer[:4] = b"half"
+            return 4
+        self.then()
+        raise OSError(5, "Input/output error")
+
+
+def test_write_replacing_failure_leaves_no_partial(tmp_path):
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"before")
+    with pytest.raises(OSError, match="Input/output error") as raised:
+        write_replacing(target, _Failing())
+    assert raised.value.errno == 5  # the stream's own error, not one from the cleanup
+    assert target.read_bytes() == b"before"
+    assert [path.name for path in tmp_path.iterdir()] == ["out.bin"]
+
+
+def test_write_replacing_cleanup_failure_does_not_mask_the_error(tmp_path, monkeypatch):
+    """The remover is a stub that fails: the stream's error comes through, the cleanup's failure
+    rides along as a note."""
+
+    def failing_remove(path, made, **options):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr("sima_demo.safety.remove_host_partial", failing_remove)
+    with pytest.raises(OSError, match="Input/output error") as raised:
+        write_replacing(tmp_path / "out.bin", _Failing())
+    assert raised.value.errno == 5
+    assert raised.value.__notes__ == [
+        f"cleaning up {tmp_path / 'out.bin.partial'} failed too: Permission denied"
+    ]
+
+
+def test_write_replacing_leaves_foreign_partial(tmp_path):
+    """Another program moves the write's partial away and puts its own at the name: on a failure
+    that one is not removed and the stream's error comes through; at the end it is not moved over
+    the file either."""
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"before")
+    partial = tmp_path / "out.bin.partial"
+
+    def swap() -> None:
+        partial.rename(tmp_path / "moved")  # kept, so its inode is not given to another file
+        partial.write_text("someone else's")
+
+    with pytest.raises(OSError, match="Input/output error"):
+        write_replacing(target, _Failing(then=swap))
+    assert partial.read_text() == "someone else's"
+    assert target.read_bytes() == b"before"
+
+    class Swapping(io.BytesIO):
+        """Swaps the partial once the write has read everything."""
+
+        def read(self, size=-1):
+            data = super().read(size)
+            if not data and not (tmp_path / "moved").exists():
+                swap()
+            return data
+
+    (tmp_path / "moved").unlink()
+    partial.unlink()
+    with pytest.raises(UnsafeDelete, match="no longer the partial file this write made"):
+        write_replacing(target, Swapping(b"new"))
+    assert partial.read_text() == "someone else's"
+    assert target.read_bytes() == b"before"

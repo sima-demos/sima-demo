@@ -15,10 +15,12 @@ import os
 import re
 import shlex
 import shutil
+import stat
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from sima_demo.context import HOST_STATE
+from sima_demo.safety import write_replacing
 from sima_demo.steps import Problem, StepFailed
 from sima_demo.steps._files import checkout_file
 from sima_demo.steps.stamp import HostStamp, hash_files
@@ -133,7 +135,7 @@ class _CMakeCross:
             raise StepFailed("cmake is not on the PATH (the Neat SDK container has it)")
         tree, stamp, program = self._tree(ctx), self._stamp(ctx), self._program(ctx)
         inputs = self._build_inputs(ctx)
-        ctx.delete_host_if_present(stamp.path)  # a failed build builds again
+        stamp.clear(ctx)  # a failed build builds again
         ctx.delete_host_if_present(tree)  # CMake keeps the environment of its first configure
         ctx.say(f"  building {self.target}")
         configure = ["cmake", "-S", str(ctx.checkout / self.source), "-B", str(tree)]
@@ -151,9 +153,8 @@ class _CMakeCross:
             )
         # Replaced, not overwritten: a program the board runs from an nfs checkout keeps running.
         program.parent.mkdir(parents=True, exist_ok=True)
-        partial = program.with_name(f"{program.name}.partial")
-        shutil.copy2(built, partial)
-        os.replace(partial, program)
+        with built.open("rb") as copied:
+            write_replacing(program, copied, mode=stat.S_IMODE(built.stat().st_mode))
         stamp.write(inputs)
 
 

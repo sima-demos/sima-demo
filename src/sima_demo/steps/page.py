@@ -181,10 +181,10 @@ class _Page:
         env = {"PATH": f"{bin}{os.pathsep}{ctx.host.environ.get('PATH', os.defpath)}"}
         ctx.say("  building the page")
         if npm_stamp.read() != deps or not (ui / "node_modules").is_dir():
-            ctx.delete_host_if_present(npm_stamp.path)  # a failed install installs again
+            npm_stamp.clear(ctx)  # a failed install installs again
             ctx.run_logged(["npm", "ci", "--no-audit", "--no-fund"], cwd=ui, env=env)
             npm_stamp.write(deps)
-        ctx.delete_host_if_present(page_stamp.path)  # a failed build builds again
+        page_stamp.clear(ctx)  # a failed build builds again
         ctx.run_logged(["npm", "run", "build"], cwd=ui, env=env)
         page_stamp.write(inputs)
 
