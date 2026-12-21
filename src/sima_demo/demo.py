@@ -558,7 +558,7 @@ class Demo:
                 raise
             if isinstance(error, UsageError):
                 if not argv:
-                    print(USAGE, end="", file=host.err)
+                    print(USAGE + help_lines(self.tools), end="", file=host.err)
                 print(f"demo.py: {error} (./demo.py --help)", file=host.err)
             else:
                 print(f"demo.py: {error}", file=host.err)

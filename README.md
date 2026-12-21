@@ -294,11 +294,15 @@ A `ToolContext` has `demo`, `host`, `checkout`, `settings` (read-only), `local` 
   as `up` resolves it (`--setup`, `--board`, `demo.local.toml`, `setups.toml`, the pairing), and
   while the demo is up a setup or board other than the running one is refused (exit 2, as `up`
   words it). A tool that never calls `context()` resolves no board: it needs no pairing, no boards
-  file and no answer from a board.
+  file and no answer from a board. `is_up`, `settings` and the record `context()` follows are as
+  they were when the tool started: a tool that runs `./demo.py up` itself and calls `context()`
+  after it gets a context resolved as `up` resolved it, not read from the new record.
 - A tool takes no checkout lock. A tool that brings the demo up or down runs `./demo.py up` or
-  `./demo.py down` as a process, which takes the lock itself; `verb_args()` gives it the
-  `--setup`, `--board` and `--set` options of this command line, in the order given and in the
-  `--x V` form (`["--board", "r=b", "--set", "k=v"]`), to append to the verb's command line.
+  `./demo.py down` as a process, which takes the lock itself. `verb_args()` gives the `--setup`,
+  `--board` and `--set` options of this command line, in the order given and in the `--x V` form
+  (`["--board", "r=b", "--set", "k=v"]`), to append to the command line of `setup`, `up` or
+  `selftest`, the verbs that take them. `down`, `status` and `logs` take none: they act on what
+  `up` recorded, so a tool runs them without these options.
 
 The exit code is the int the tool returns. Anything but an int from 0 to 255 is a bug of the demo:
 `demo.py: the tool NAME returned X, not an exit code 0-255`, exit 1. A tool's errors end as the

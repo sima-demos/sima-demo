@@ -44,6 +44,11 @@ def test_tool_name_must_be_unique():
         demo_of(tool("rec"), tool("rec"))
 
 
+def test_tools_from_a_generator_are_kept():
+    demo = Demo("demo-template", "tracker_demo", steps=[], tools=(t for t in [tool("rec")]))
+    assert [t.name for t in demo.tools] == ["rec"]
+
+
 def test_tools_are_tools():
     with pytest.raises(ValueError, match="a Tool"):
         Demo("demo-template", "tracker_demo", steps=[], tools=["rec"])
@@ -121,6 +126,19 @@ def test_help_lists_tools(world: World):
         + "        Records a clip.\n"
         + "  ./demo.py check\n"
         + "        Checks it.\n"
+    )
+
+
+def test_no_command_prints_usage_with_the_tools(world: World):
+    demo = demo_of(tool("rec", summary="Records a clip."))
+    code, out, err = world.run(demo)
+    assert (code, out) == (2, "")
+    assert err == (
+        USAGE
+        + "\nTools of this demo:\n"
+        + "  ./demo.py rec\n"
+        + "        Records a clip.\n"
+        + "demo.py: no command (./demo.py --help)\n"
     )
 
 

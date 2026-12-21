@@ -37,8 +37,10 @@ class ToolContext:
     `context()` is the board context the verbs would use, made on first call and the same after:
     while up and without `--setup` and `--board`, the one `up` recorded; otherwise as `up`
     resolves it, and while up another setup or board than the running one is refused. A tool that
-    never calls it resolves no board. `verb_args()` are the `--setup`, `--board` and `--set`
-    options of this command line, for a tool that runs `./demo.py VERB` itself.
+    never calls it resolves no board. `is_up`, `settings` and the record `context()` follows are
+    as they were when the tool started. `verb_args()` are the `--setup`, `--board` and `--set`
+    options of this command line, for a tool that runs `./demo.py setup`, `up` or `selftest`
+    itself; `down`, `status` and `logs` take none (they act on what `up` recorded).
 
     A tool takes no checkout lock: the verbs it runs take theirs.
     """
@@ -74,7 +76,8 @@ class ToolContext:
         self.host.warn(text)
 
     def verb_args(self) -> list[str]:
-        """The `--setup`, `--board` and `--set` options as given, in order, each as `--x V`."""
+        """The `--setup`, `--board` and `--set` options as given, in order, each as `--x V`: for
+        the command line of `setup`, `up` or `selftest` (`down`, `status` and `logs` take none)."""
         return list(self._verb_args)
 
     def context(self) -> Context:
@@ -103,6 +106,7 @@ def check_tools(tools: Sequence[Tool]) -> tuple[Tool, ...]:
     """`tools` when each is a Tool with a name of its own that no verb has (ValueError else)."""
     if isinstance(tools, Tool) or isinstance(tools, str):
         raise ValueError(f"tools is a list of Tool, not {tools!r}")
+    tools = tuple(tools)  # a generator is read once: checked and kept the same
     names: set[str] = set()
     for tool in tools:
         if not isinstance(tool, Tool):
@@ -120,7 +124,7 @@ def check_tools(tools: Sequence[Tool]) -> tuple[Tool, ...]:
         names.add(name)
         if not callable(tool.run):
             raise ValueError(f"the tool {name} has no function to run: {tool.run!r}")
-    return tuple(tools)
+    return tools
 
 
 def help_lines(tools: Sequence[Tool]) -> str:
