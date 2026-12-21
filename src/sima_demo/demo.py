@@ -474,9 +474,9 @@ class Demo:
     @property
     def status_parts(self) -> list[StatusPart]:
         """The parts `status` shows beside the app: as given, else the steps that have a
-        status."""
+        status; a wrapped step as the library step inside it (`kind_of`), whose status it is."""
         if self._status_parts is not None:
-            return list(self._status_parts)
+            return [kind_of(part) for part in self._status_parts]
         kinds = [kind_of(step) for step in self.steps]
         return [step for step in kinds if isinstance(step, StatusPart)]
 

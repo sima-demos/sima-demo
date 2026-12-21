@@ -53,7 +53,7 @@ from sima_demo.state import (
     StateError,
     load_up,
 )
-from sima_demo.steps import ReportOnly
+from sima_demo.steps import ReportOnly, wrapped
 from sima_demo.testing import Clock, make_context
 
 BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
@@ -1437,6 +1437,26 @@ def test_status_parts_default_to_the_steps_that_report_a_status(world: World):
         "insight",
         "page",
     ]
+
+
+def test_a_wrapped_step_given_as_a_status_part_keeps_its_status_line(world: World):
+    class Channel:
+        name, fixable = "channel", False
+
+        def check(self, ctx: Context) -> None:
+            return None
+
+        def fix(self, ctx: Context) -> None:
+            raise AssertionError("only reports")
+
+        def status(self, ctx: Context) -> str:
+            return "OK 3 clients"
+
+    step = wrapped(Channel(), check=lambda ctx, step: step.check(ctx))
+    demo, _ = make_demo(world, status_parts=[step])
+    ready(world, demo)
+    world.run(demo, "up")
+    assert "channel    OK 3 clients" in world.run(demo, "status").lines
 
 
 def test_status_part_several_lines(world: World):

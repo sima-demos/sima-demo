@@ -318,9 +318,16 @@ def test_a_dependency_without_a_stamp_is_missing_and_stops_the_fix(
     board.stamp("files", FILES)
     ctx = context(tmp_path, step, board.fake)
     assert step.check(ctx) == Problem(
-        f"{board.ws} cannot be built yet: msgs, which it depends on, has no stamp on the board",
+        f"{board.ws} cannot be built yet: msgs, which it depends on, has no stamp on the board: "
+        "run ./demo.py setup --only msgs,nodes",
         "Nodes",
     )
+    board.stamps.joinpath("files.sha256").unlink()  # both absent: named in the demo's order
+    assert step.check(ctx).message == (
+        f"{board.ws} cannot be built yet: files, msgs, which it depends on, have no stamp on the "
+        "board: run ./demo.py setup --only files,msgs,nodes"
+    )
+    board.stamp("files", FILES)
     runs = recording(monkeypatch, ctx)
     with pytest.raises(StepFailed) as raised:
         step.fix(ctx)

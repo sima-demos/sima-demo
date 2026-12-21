@@ -234,12 +234,15 @@ class _ColconBuild(BoardFolder):
     def _needs(self, ctx: Context, missing: Sequence[str]) -> str:
         """The message of a build that lacks the stamps of `missing`, steps of its `depends_on`."""
         are = "is" if len(missing) == 1 else "are"
+        needed = ", ".join(missing)
+        return f"{self.name} needs {needed}, which {are} not made: {self._run(ctx, missing)}"
+
+    def _run(self, ctx: Context, missing: Sequence[str]) -> str:
+        """What makes `missing` and then this build: the setup of those steps, in the demo's
+        order."""
         wanted = {*missing, self.name}
         only = ",".join(step.name for step in ctx.demo.steps if step.name in wanted)
-        return (
-            f"{self.name} needs {', '.join(missing)}, which {are} not made: "
-            f"run ./demo.py setup --only {only}"
-        )
+        return f"run ./demo.py setup --only {only}"
 
     def _value(self, stamps: Mapping[str, str | None], extra: str | None, build: str) -> str:
         inputs = {
@@ -275,7 +278,7 @@ class _ColconBuild(BoardFolder):
             names, has, _ = _some(missing)
             return Problem(
                 f"{out} cannot be built yet: {names}, which it depends on, {has} no stamp on "
-                "the board",
+                f"the board: {self._run(ctx, missing)}",
                 self.readme,
             )
         if not installed:

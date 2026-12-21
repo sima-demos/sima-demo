@@ -223,6 +223,8 @@ class _Wrapped:
                     f"the {what} of the wrapped step {inner.name!r} is a function of the context "
                     f"and the step, or None, not {function!r}"
                 )
+        if fix is not None and not inner.fixable:  # setup never fixes it: the fix would not run
+            raise ValueError(f"the step {inner.name!r} only reports: it takes no fix")
         self.inner = inner
         self._check, self._fix = check, fix
 
@@ -269,8 +271,10 @@ def wrapped(step: Step, *, check: WrapCheck | None = None, fix: WrapFix | None =
     `step.check(ctx)` or `step.fix(ctx)`, or instead of it. The wrapped step has `step`'s name,
     readme, `fixable`, `in_up`, `optional`, `role`, `long_command` and `gate`; `inner` is `step`,
     and the library sees its kind through it (`kind_of`): a wrapped `board_tree` is still a
-    board folder step. A callable's own error (a KeyError, say) fails the step in one line
-    naming it; a check that gives anything but a Problem or None fails it too."""
+    board folder step. A `fix` for a step that only reports (`fixable` False, such as `pairing`)
+    is refused (ValueError), as `@demo.step(...).fix` refuses it: setup never fixes such a step.
+    A callable's own error (a KeyError, say) fails the step in one line naming it; a check that
+    gives anything but a Problem or None fails it too."""
     return _Wrapped(step, check, fix)
 
 

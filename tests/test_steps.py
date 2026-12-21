@@ -1916,6 +1916,13 @@ def test_wrapped_callables_are_demo_code():
         wrapped(inner, fix=3)  # type: ignore[arg-type]
 
 
+def test_a_fix_around_a_step_that_only_reports_is_refused():
+    """setup never fixes a step that only reports, so a fix given for one would never run."""
+    with pytest.raises(ValueError, match="^the step 'pairing' only reports: it takes no fix$"):
+        wrapped(pairing(), fix=lambda ctx, step: None)
+    assert wrapped(pairing(), check=lambda ctx, step: step.check(ctx)).fixable is False
+
+
 def test_a_wrapped_check_that_fails_is_the_steps_problem(rig: Rig):
     """`setup --check` lists a wrapped check's own mistake as the step's problem and checks the
     step after it."""
