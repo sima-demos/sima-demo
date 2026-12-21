@@ -332,12 +332,29 @@ def _missing(
     return [pin for pin in pins if pin.name not in there]
 
 
+def _how_many(pins: list[Pinned]) -> str:
+    """`N files (S MB)`: S counts the pinned sizes, `at least` when a file has none; no size
+    when none has one."""
+    count = f"{len(pins)} file{'' if len(pins) == 1 else 's'}"
+    sizes = [pin.size for pin in pins if pin.size is not None]
+    if not sizes:
+        return count
+    at_least = "at least " if len(sizes) < len(pins) else ""
+    return f"{count} ({at_least}{sum(sizes) // 1_000_000} MB)"
+
+
 def _download_on_board(
     ctx: Context, missing: list[Pinned], on_board: dict[str, _Files], folder: str
 ) -> None:
-    """The board downloads the missing files, in one script."""
+    """The board downloads the missing files, in one script; setup says how many and how big,
+    and setup.log gets their names."""
     names = ", ".join(pin.name for pin in missing)
-    ctx.say(f"  downloading {names} into {folder} on the board")
+    ctx.say(f"  downloading {_how_many(missing)} into {folder} on the board")
+    ctx.log_setup(
+        "\n".join(
+            [f"downloading into {folder} on the board:"] + [f"  {pin.name}" for pin in missing]
+        )
+    )
     no_curl = refusal(
         f"sima-demo: curl is not on the board {ctx.board.ssh_target}: install it, or mark the "
         "board offline (offline = true in the boards file) to download on this host"

@@ -336,7 +336,31 @@ def test_online_board_downloads_missing_ones_in_one_script(tmp_path: Path):
     assert script.count("rm -f -- ") == 2 + 2 + 2  # stale, failed curl, wrong sum; per file
     assert "rm -r" not in script
     assert streams(fake) == [] and curls(ctx) == []
-    assert "  downloading b.deb, c.deb into" in ctx.host.stdout.getvalue()
+    assert f"  downloading 2 files (at least 0 MB) into {FOLDER} on the board\n" in (
+        ctx.host.stdout.getvalue()
+    )
+
+
+@pytest.mark.parametrize(
+    ("sizes", "said"),
+    [
+        ((1_500_000, 2_000_000, 600_000), "3 files (4 MB)"),
+        ((1_500_000, None, 600_000), "3 files (at least 2 MB)"),
+        ((None, None, None), "3 files"),
+    ],
+)
+def test_download_line_counts(tmp_path: Path, sizes, said):
+    """One line says how many files and how big; the names go to setup's log, one per line."""
+    fake = FakeBoard()
+    fake.on(PROBE, stdout="")
+    ctx = no_demo_checkout(tmp_path, fake)
+    pins = [pin(name, size=size) for name, size in zip(CONTENT, sizes, strict=True)]
+    ctx.fetch_to_board(pins)
+    lines = [line for line in ctx.host.stdout.getvalue().splitlines() if "downloading" in line]
+    assert lines == [f"  downloading {said} into {FOLDER} on the board"]
+    log = ctx.log_path("setup").read_text().splitlines()
+    start = log.index(f"downloading into {FOLDER} on the board:")
+    assert log[start + 1 : start + 4] == ["  a.deb", "  b.deb", "  c.deb"]
 
 
 # --- an offline board -----------------------------------------------------------------------------

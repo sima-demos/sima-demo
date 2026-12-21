@@ -776,7 +776,9 @@ its `board_folders`), each verified, with a sidecar `<name>.sha256` (its sum and
 it. A file lies in a folder of its own sha256, `<folder>/<sha256>/<name>`, so two checkouts
 pinning one name with different sums into one absolute folder never replace each other's file
 (the returned path keeps the file's own name, a `.deb` stays `.deb`). A board with internet
-downloads what is missing itself (with curl); for a board marked `offline` the host downloads it
+downloads what is missing itself (with curl), saying `downloading N files (S MB) into <folder> on
+the board` (S from the pinned sizes) and writing their names to `setup.log`; for a board marked
+`offline` the host downloads it
 into `.demo/board-downloads/<sha256>/<name>` (kept for the next board) and copies it over, which
 needs GNU tar on the host.
 
