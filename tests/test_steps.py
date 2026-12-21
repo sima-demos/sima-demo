@@ -926,6 +926,34 @@ def test_hf_models_path_escape_refused(rig: Rig, files):
     assert not (rig.checkout / "models").exists()
 
 
+def test_hf_models_broken_manifest_is_problem(rig: Rig):
+    """The demo's manifest function raising: `setup --check` lists the step's problem and checks
+    the steps after it; `setup` stops there, the fix failing with the same line."""
+
+    def broken(ctx: Context) -> list[ModelFile]:
+        raise ValueError("line 3 is not 'path size sha256'")
+
+    steps = make_demo().steps
+    steps.insert(5, hf_models(broken, HF_REPO, COMMIT, into="models/packages"))
+    demo = Demo("demo-template", "tracker_demo", steps=steps)
+    why = "the demo's list of model files (models): ValueError: line 3 is not 'path size sha256'"
+    checked = rig.run(demo, "setup", "--check")
+    assert checked.code == 1, checked.out + checked.err
+    lines = checked.out.splitlines()
+    assert lines[6:9] == [
+        f"  missing   models: models could not be checked: {why} [README.md, Requirements: Models]",
+        f"  missing   model: {MODEL_FILE} is missing [README.md, Requirements: Model]",
+        "  ok        node",
+    ]
+    fixed = rig.run(demo, "setup")
+    assert fixed.code == 1
+    assert (
+        f"  missing   models: models could not be made ready: {why} (./demo.py logs setup) "
+        "[README.md, Requirements: Models]\nsetup stopped at models: " in fixed.out
+    )
+    assert rig.calls("curl") == []
+
+
 @pytest.mark.parametrize(
     ("files", "nested"),
     [
@@ -1886,6 +1914,25 @@ def test_wrapped_callables_are_demo_code():
         wrapped(inner, check="step.check")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="the fix of the wrapped step 'inner' is a function"):
         wrapped(inner, fix=3)  # type: ignore[arg-type]
+
+
+def test_a_wrapped_check_that_fails_is_the_steps_problem(rig: Rig):
+    """`setup --check` lists a wrapped check's own mistake as the step's problem and checks the
+    step after it."""
+
+    def mistaken(ctx, step):
+        return {}["rate"]
+
+    after = Recorded(readme="After", name="after")
+    steps = [wrapped(Recorded(readme="Inner"), check=mistaken), after]
+    result = rig.run(Demo("demo-template", "tracker_demo", steps=steps), "setup", "--check")
+    assert result.code == 1
+    assert result.out.splitlines()[1:] == [
+        "  missing   inner: inner could not be checked: the demo's check of inner: KeyError: "
+        "'rate' [README.md, Requirements: Inner]",
+        "  ok        after",
+    ]
+    assert after.calls == ["check"]
 
 
 @pytest.mark.parametrize(
