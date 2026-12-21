@@ -21,6 +21,7 @@ from sima_demo.parts import (
 from sima_demo.selftest import Result, Window, selftest_check
 from sima_demo.settings import Setting
 from sima_demo.steps import Problem, StatusPart, Step, StepFailed
+from sima_demo.tools import Tool, ToolContext
 
 __version__ = version("sima-demo")
 
@@ -46,6 +47,8 @@ __all__ = [
     "Step",
     "StepFailed",
     "Stop",
+    "Tool",
+    "ToolContext",
     "Window",
     "selftest_check",
 ]

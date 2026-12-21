@@ -218,6 +218,49 @@ Ctrl-C while `up` waits for a part leaves what it started running and recorded (
 [Settings](#settings)). Only one `setup`, `up`, `down` or `selftest` runs in a checkout at a time;
 a second one is refused (`setup --check`, `status` and `logs` take no lock and run any time).
 
+## Tools
+
+A demo adds its own commands to `./demo.py` with `Demo(..., tools=[Tool(...)])`:
+
+```python
+from sima_demo import Demo, Tool, ToolContext
+
+
+def record(ctx: ToolContext, args: list[str]) -> int:
+    ctx.host.say(f"recording {args} in {ctx.checkout}")
+    return 0
+
+
+demo = Demo(
+    "app",
+    "app",
+    steps=[],
+    tools=[Tool("record", record, "Records a clip.", usage="NAME [--seconds N]")],
+)
+```
+
+`Tool(name, run, summary, usage="")`: `run(context, args)` gets a `ToolContext` (`host` and
+`checkout`) and the tool's arguments, and returns the exit code. `summary` is the line `--help`
+shows, `usage` the arguments after the name. A name is lower case letters and digits with single
+`-` between them, starts with a letter, has at most 32 characters, and is neither one of the
+library's commands (`setup up down status logs selftest`), nor `help`, nor another tool's: else
+`Demo(...)` raises `ValueError`.
+
+The command line is `./demo.py TOOL [ARG]...`. The library takes `--setup SETUP`,
+`--board [ROLE=]BOARD` and `--set KEY=VALUE` (also as `--x=V`) wherever they stand before a `--`;
+every other argument goes to the tool in order, and so does everything after `--`, unchanged (the
+`--` itself is dropped). `-h` and `--help` go to the tool, so it prints its own help.
+`./demo.py --help` prints the library's usage, then `Tools of this demo:` with one entry per tool in
+declaration order (`./demo.py NAME USAGE`, then its summary), and nothing more for a demo without
+tools.
+
+The exit code is the int the tool returns. Anything but an int from 0 to 255 is a bug of the demo:
+`demo.py: the tool NAME returned X, not an exit code 0-255`, exit 1. A tool's errors end as the
+verbs' do, with the message printed as `demo.py: ...`: `UsageError` and `ConfigurationError` exit 2,
+`BoardUnreachable` 4, `NotUp` 5, a missing Docker 6, and `Failed`, `StepFailed` (a tool says a
+failure as a step does), `CommandFailed`, `BoardError`, `StateError`, `UnsafeDelete` and `OSError`
+exit 1. Any other exception is not caught: its traceback shows.
+
 ## Parts
 
 `Demo(name, app)` is a demo of one part, `app`, running the board app on the demo's first role. A

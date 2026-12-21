@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import sys
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from sima_demo.names import NAME
@@ -99,6 +100,7 @@ class Args:
     only: tuple[str, ...] = ()  # setup --only: exactly these steps; empty: all but the optional
     duration: float | None = None  # selftest --duration; None: its default
     stop: bool = False  # setup --stop: stop the demo's long commands on its boards
+    tool_args: tuple[str, ...] = ()  # a tool's arguments: all but the library's own options
 
 
 def _option(arg: str, rest: list[str], name: str) -> str:
@@ -132,13 +134,50 @@ def _duration(text: str) -> float:
     return seconds
 
 
-def parse(argv: list[str]) -> Args | None:
-    """The verb and its options; None when help is asked for."""
+def _parse_tool(tool: str, rest: list[str]) -> Args:
+    """A demo's tool: the library takes `--setup`, `--board` and `--set` before a `--`, wherever
+    they stand; every other argument goes to the tool in order, and so does everything after
+    `--` (which itself is dropped)."""
+    setup, boards, settings, tool_args = None, [], [], []
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--":
+            tool_args.extend(rest)
+            break
+        if arg == "--board" or arg.startswith("--board="):
+            boards.append(_board_arg(_option(arg, rest, "--board")))
+        elif arg == "--setup" or arg.startswith("--setup="):
+            setup = _option(arg, rest, "--setup")
+        elif arg == "--set" or arg.startswith("--set="):
+            settings.append(_setting_arg(_option(arg, rest, "--set")))
+        else:
+            tool_args.append(arg)
+    return Args(
+        tool,
+        setup=setup,
+        boards=tuple(boards),
+        settings=tuple(settings),
+        tool_args=tuple(tool_args),
+    )
+
+
+def _setting_arg(text: str) -> tuple[str, str]:
+    """`--set`'s value as (key, value)."""
+    key, equals, value = text.partition("=")
+    if not equals or not key:
+        raise UsageError("--set needs KEY=VALUE")
+    return key, value
+
+
+def parse(argv: list[str], tools: Collection[str] = ()) -> Args | None:
+    """The verb (or one of the demo's `tools`) and its options; None when help is asked for."""
     if not argv:
         raise UsageError("no command")
     verb, rest = argv[0], list(argv[1:])
     if verb in ("-h", "--help", "help"):
         return None
+    if verb in tools:
+        return _parse_tool(verb, rest)
     if verb not in VERBS:
         raise UsageError(f"unknown command: {verb}")
     check, setup, boards, part, settings, only, duration = False, None, [], None, [], [], None
@@ -156,10 +195,7 @@ def parse(argv: list[str]) -> Args | None:
         elif arg == "--set" or arg.startswith("--set="):
             if verb not in TAKES_SETTINGS:
                 raise UsageError(f"{verb} takes no --set")
-            key, equals, value = _option(arg, rest, "--set").partition("=")
-            if not equals or not key:
-                raise UsageError("--set needs KEY=VALUE")
-            settings.append((key, value))
+            settings.append(_setting_arg(_option(arg, rest, "--set")))
         elif arg == "--only" or arg.startswith("--only="):
             if verb != "setup":
                 raise UsageError("only setup takes --only")

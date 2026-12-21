@@ -152,6 +152,7 @@ from sima_demo.steps import (
 )
 from sima_demo.steps.files import check_board_files
 from sima_demo.steps.trees import check_board_trees, check_build_dependencies
+from sima_demo.tools import Tool, ToolContext, check_tools, help_lines
 
 DEFAULT_PYTHON = "~/pyneat/bin/python"
 # What makes a folder the checkout of a demo without a board app (one with the app has the app).
@@ -244,7 +245,8 @@ class Demo:
     (`page_cert`, a path in the checkout such as `tls/cert.pem`); or its `parts`, in start order,
     with the `page` one of them serves. `checkout=False` keeps the checkout off the boards.
     `selftest` lists the demo's own checks, `fn(ctx, window) -> list[Result]`, which `selftest`
-    runs at once over its window (sima_demo.selftest).
+    runs at once over its window (sima_demo.selftest). `tools` are the demo's own commands
+    (`./demo.py TOOL`, sima_demo.tools).
 
     The library deletes only inside the demo's folders: on a board its board folder (or the
     checkout's `.demo` there in nfs mode) and the folders `board_folders` gives for a context; on
@@ -274,6 +276,7 @@ class Demo:
         roles: Sequence[str] = ("board",),
         selftest: Sequence[Check] = (),
         check_settings: Callable[[Mapping[str, str]], str | None] | None = None,
+        tools: Sequence[Tool] = (),
     ):
         if not DEMO_NAME.fullmatch(name):
             raise ValueError(
@@ -393,6 +396,7 @@ class Demo:
                 f"{check_settings!r}"
             )
         self.check_settings = check_settings
+        self.tools = check_tools(tools)
 
     def _check_parts(self, parts: Sequence[Part], page: Page | None) -> tuple[Part, ...]:
         """`parts`, when each runs where it can and the page is one of theirs."""
@@ -524,9 +528,9 @@ class Demo:
         host = host or Host()
         argv = list(sys.argv[1:] if argv is None else argv)
         try:
-            args = parse(argv)
+            args = parse(argv, [tool.name for tool in self.tools])
             if args is None:
-                print(USAGE, end="", file=host.out)
+                print(USAGE + help_lines(self.tools), end="", file=host.out)
                 return EXIT_OK
             self._check_steps()
             self._check_checkout(host.checkout)
@@ -628,7 +632,20 @@ class _Session:
         if message is not None:
             raise ConfigurationError(f"the settings: {message}")
 
+    def tool(self, tool: Tool) -> int:
+        """Run the demo's tool; its exit code is the int it returns (0-255)."""
+        try:
+            code = tool.run(ToolContext(self.host, self.host.checkout), list(self.args.tool_args))
+        except StepFailed as error:  # the demo's code says a failure as a step does
+            raise Failed(str(error)) from error
+        if isinstance(code, bool) or not isinstance(code, int) or not 0 <= code <= 255:
+            raise Failed(f"the tool {tool.name} returned {code!r}, not an exit code 0-255")
+        return code
+
     def run(self) -> int:
+        for tool in self.demo.tools:
+            if tool.name == self.args.verb:
+                return self.tool(tool)
         verbs = {
             "setup": self.setup,
             "up": self.up,
