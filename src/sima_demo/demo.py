@@ -90,6 +90,7 @@ from sima_demo.parts import (
     Stop,
     check_env,
     library_env,
+    page_host,
     page_port,
     part_fingerprint,
     part_timeout,
@@ -1041,8 +1042,8 @@ class _Session:
         """What this up does, decided before anything changes: each part's env and
         fingerprint, which recorded parts run, and which parts keep running (those whose
         recorded fingerprint is unchanged and that run, wherever they are in the order). Each
-        part's readiness, timeout and the page's port are rendered too, so a mistake in a
-        function of the demo's fails here."""
+        part's readiness, timeout and the page's port and host are rendered too, so a mistake
+        in a function of the demo's fails here."""
         apps = [part for part in self.demo.parts if isinstance(part.run, PythonApp)]
         for role in dict.fromkeys(part.where for part in apps):
             self._python(ctx.for_role(role))
@@ -1082,6 +1083,7 @@ class _Session:
         if self.demo.page is not None:
             try:
                 page_port(ctx)
+                page_host(ctx)
             except StepFailed as error:
                 raise Failed(str(error)) from error
         if unknown:

@@ -130,6 +130,14 @@ def _port(port: object, what: str) -> None:
         raise ValueError(f"{what} is a port from 1 to 65535, not {port!r}")
 
 
+def _address(host: object, what: str) -> str:
+    """`host` checked as a host name or address (`check_address`): ValueError naming `what`."""
+    try:
+        return check_address(host, what)
+    except (BoardError, TypeError) as error:
+        raise ValueError(f"{what} is a host name or address, not {host!r}") from error
+
+
 def _url_path(path: object, what: str) -> None:
     if not (isinstance(path, str) and path.startswith("/")) or any(c.isspace() for c in path):
         raise ValueError(f"{what} is a URL path starting with '/', not {path!r}")
@@ -290,12 +298,7 @@ class Http:
         if not callable(self.port):
             _port(self.port, "Http's port")
         if not callable(self.host):
-            try:
-                check_address(self.host, "Http's host")
-            except (BoardError, TypeError) as error:
-                raise ValueError(f"Http's host is a host name or address, not {self.host!r}") from (
-                    error
-                )
+            _address(self.host, "Http's host")
         _url_path(self.path, "Http's path")
         _tuple(self, "ok")
         if not self.ok or not all(isinstance(code, int) for code in self.ok):
@@ -469,12 +472,7 @@ class Page:
         if not callable(self.port):
             _port(self.port, "the page's port")
         if self.host is not None and not callable(self.host):
-            try:
-                check_address(self.host, "the page's host")
-            except (BoardError, TypeError) as error:
-                raise ValueError(
-                    f"the page's host is a host name or address, not {self.host!r}"
-                ) from error
+            _address(self.host, "the page's host")
         _url_path(self.path, "the page's path")
         if self.cert is not None:
             object.__setattr__(self, "cert", checkout_file(self.cert, "page certificate"))
@@ -544,11 +542,9 @@ def page_host(ctx: Context) -> str | None:
     where = ctx if part.where == HOST else ctx.for_role(part.where)
     host = where.evaluated(page.host, "page's host")
     try:
-        return check_address(host, "the page's host")
-    except (BoardError, TypeError) as error:
-        raise StepFailed(
-            f"the page's host is a host name or address, not {host!r}: fix it in the demo"
-        ) from error
+        return _address(host, "the page's host")
+    except ValueError as error:
+        raise StepFailed(f"{error}: fix it in the demo") from error
 
 
 # --- starting, finding and stopping a part's processes --------------------------------------------

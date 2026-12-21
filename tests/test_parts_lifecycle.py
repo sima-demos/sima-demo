@@ -33,6 +33,7 @@ from sima_demo import (
     LogLines,
     Node,
     Page,
+    PageHealth,
     Part,
     StepFailed,
     Stop,
@@ -952,3 +953,41 @@ def test_a_page_host_function_that_raises_is_one_line(tmp_path: Path):
     ctx = make_context(page_host_demo(lambda ctx: ctx.settings["nope"]), tmp_path / "ctx")
     with pytest.raises(StepFailed, match="the demo's page's host: KeyError"):
         assert ctx.page_url
+
+
+def test_a_failing_page_host_function_fails_up_before_anything_starts(world: World):
+    """up renders the page's host with its port, before it starts or records anything: a
+    mistake in it is one line and exit 1, not a traceback after every part has started."""
+    laptop, stack = stack_demo().parts
+    for host, err in (
+        (lambda ctx: ctx.settings["nope"], "the demo's page's host: KeyError: 'nope'"),
+        (lambda ctx: "a b", "the page's host is a host name or address, not 'a b': fix it in"),
+    ):
+        demo = Demo(
+            "stack-demo", parts=[laptop, stack], page=Page("laptop", 8090, host=host), steps=[]
+        )
+        result = world.run(demo, "up")
+        assert result.code == 1
+        assert result.err.startswith(f"demo.py: {err}") and result.err.count("\n") == 1
+        assert world.events == [] and world.started == [] and not world.up_file.exists()
+
+
+def test_the_page_health_asks_the_parts_own_machine_whatever_its_host(tmp_path: Path):
+    """`host` changes only the page as a person reaches it: the health check of up and status
+    still asks the page's part on its own machine (here the board)."""
+    asked = []
+
+    def fetch(url: str, **options: str) -> str:
+        asked.append(url)
+        return '{"instance": "i", "ready": true}'
+
+    demo = Demo(
+        "web",
+        parts=[Part("web", "board", Command("serve"), ready=(PageHealth(),))],
+        page=Page("web", 8091, path="/ui", host="viewer.example"),
+        steps=[],
+    )
+    ctx = make_context(demo, tmp_path / "web", fetch=fetch)
+    assert ctx.page_url == "http://viewer.example:8091/ui"
+    assert ctx.page_health("i") == "ready"
+    assert asked == ["http://192.0.2.10:8091/api/health"]
