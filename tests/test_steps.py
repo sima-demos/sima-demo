@@ -27,7 +27,11 @@ from fakes import Call, FakeBoard, HostTools
 
 from sima_demo import Command, Context, Demo, Host, Part, StepFailed
 from sima_demo.boards import Board, describe
-from sima_demo.remote import Completed, _make_folder
+from sima_demo.errors import ConfigurationError, DockerUnavailable
+from sima_demo.remote import BoardUnreachable, CommandFailed, Completed, _make_folder
+from sima_demo.safety import UnsafeDelete
+from sima_demo.state import StateError
+from sima_demo.steps import Problem, kind_of, wrapped
 from sima_demo.steps.board import baseline, checkout, key_values, neat, pairing
 from sima_demo.steps.insight import INSIGHT_URL, insight, insight_slot, slot_codec, source
 from sima_demo.steps.models import ModelFile, hf_models, model_browser, release_models
@@ -1731,3 +1735,288 @@ def test_every_step_checks_in_up_with_the_same_rule():
         with pytest.raises(ValueError) as refused:
             make("sometimes")
         assert str(refused.value) == "the step 's': in_up is 'fix' or 'check', not 'sometimes'"
+
+
+# --- wrapped steps: a demo's check or fix around a library step ----------------------------------
+
+TOOLCHAIN = Problem("the host has no toolchain: run ./bootstrap.sh", "Toolchain")
+CTX = object()  # what a wrapped step hands on: a step of these tests never reads it
+
+
+class Recorded:
+    """A step that records its check and fix, the check finding `problem`; `raises` is raised
+    by its fix. It has only what every step has, and `attributes`."""
+
+    def __init__(
+        self, problem: Problem | None = None, raises: Exception | None = None, **attributes
+    ):
+        self.name, self.fixable = "inner", True
+        self.problem, self.raises = problem, raises
+        self.calls: list[str] = []
+        for key, value in attributes.items():
+            setattr(self, key, value)
+
+    def check(self, ctx) -> Problem | None:
+        self.calls.append("check")
+        return self.problem
+
+    def fix(self, ctx) -> None:
+        self.calls.append("fix")
+        if self.raises is not None:
+            raise self.raises
+
+
+def host_check(found: list[Problem]):
+    """The check-before pattern's two callables: the host's problem (the first of `found`, when
+    there is one) refuses the inner step's check and fix."""
+
+    def check(ctx, step):
+        return found[0] if found else step.check(ctx)
+
+    def fix(ctx, step):
+        if found:
+            raise StepFailed(found[0].message)
+        step.fix(ctx)
+
+    return check, fix
+
+
+def test_wrapped_check_before_refuses(rig: Rig):
+    inner = Recorded(Problem("the folder is not on the board", "Inner"), readme="Inner")
+    check, fix = host_check([TOOLCHAIN])
+    step = wrapped(inner, check=check, fix=fix)
+    assert step.check(CTX) is TOOLCHAIN
+    with pytest.raises(StepFailed) as raised:
+        step.fix(CTX)
+    assert str(raised.value) == TOOLCHAIN.message
+    assert inner.calls == []
+    after = Recorded(readme="After", name="after")
+    result = rig.run(Demo("demo-template", "tracker_demo", steps=[step, after]), "setup")
+    assert result.code == 1
+    assert result.out.splitlines()[-3:] == [
+        f"  missing   inner: inner could not be made ready: {TOOLCHAIN.message} "
+        "(./demo.py logs setup) [README.md, Requirements: Toolchain]",
+        "setup stopped at inner: the steps after it did not run",
+        "  NOT RUN   after",
+    ]
+    assert inner.calls == after.calls == []
+    check, fix = host_check([])  # the host is ready: the inner step's own check and fix
+    step = wrapped(inner, check=check, fix=fix)
+    assert step.check(CTX) == inner.problem
+    step.fix(CTX)
+    assert inner.calls == ["check", "fix"]
+
+
+def test_wrapped_check_after():
+    inner = Recorded(readme="Inner")
+    left = Problem("/opt/app/lib is missing: run ./demo.py setup --only inner", "Inner")
+    step = wrapped(inner, check=lambda ctx, step: step.check(ctx) or left)
+    assert step.check(CTX) is left
+    assert inner.calls == ["check"]
+    step.fix(CTX)  # no fix callable: the inner step's own
+    assert inner.calls == ["check", "fix"]
+    inner.problem = Problem("not installed", "Inner")
+    assert step.check(CTX) is inner.problem  # the inner step's problem comes first
+
+
+def test_wrapped_fix_refusal():
+    inner = Recorded(Problem("app is not installed", "Inner"), readme="Inner")
+
+    def offline(ctx, step):
+        raise StepFailed("the board is offline: install app on the board by hand")
+
+    step = wrapped(inner, fix=offline)
+    assert step.check(CTX) is inner.problem  # no check callable: the inner step's own
+    with pytest.raises(StepFailed, match="^the board is offline: install app"):
+        step.fix(CTX)
+    assert inner.calls == ["check"]
+
+
+def test_wrapped_passes_through(rig: Rig):
+    problem = Problem("not ready", "Inner", state="outdated")
+    error = OSError("disk full")
+    inner = Recorded(problem, error, readme="Inner")
+    step = wrapped(inner)
+    assert step.check(CTX) is problem
+    with pytest.raises(OSError) as raised:
+        step.fix(CTX)
+    assert raised.value is error and inner.calls == ["check", "fix"]
+
+    def setup(step, *args: str) -> Result:
+        return rig.run(Demo("demo-template", "tracker_demo", steps=[step]), "setup", *args)
+
+    for args in ((), ("--check",)):
+        bare = setup(Recorded(problem, error, readme="Inner"), *args)
+        assert setup(wrapped(Recorded(problem, error, readme="Inner")), *args) == bare
+
+
+def test_wrapped_callables_are_demo_code():
+    """A callable's own mistake is one line naming it; what a step may raise passes unchanged,
+    also when the inner step raised it in the callable."""
+    inner = Recorded(raises=OSError("disk full"))
+
+    def mistaken(ctx, step):
+        return {}["rate"]
+
+    with pytest.raises(StepFailed) as raised:
+        wrapped(inner, check=mistaken).check(CTX)
+    assert str(raised.value) == "the demo's check of inner: KeyError: 'rate'"
+    with pytest.raises(StepFailed, match="^the demo's fix of inner: KeyError: 'rate'$"):
+        wrapped(inner, fix=mistaken).fix(CTX)
+    with pytest.raises(OSError, match="disk full"):
+        wrapped(inner, fix=lambda ctx, step: step.fix(ctx)).fix(CTX)
+    with pytest.raises(StepFailed) as raised:
+        wrapped(inner, check=lambda ctx, step: "missing").check(CTX)
+    assert str(raised.value) == "the demo's check of inner gave 'missing', not a Problem or None"
+    with pytest.raises(ValueError, match="the check of the wrapped step 'inner' is a function"):
+        wrapped(inner, check="step.check")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="the fix of the wrapped step 'inner' is a function"):
+        wrapped(inner, fix=3)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DockerUnavailable("Docker is not usable on this host"),
+        StateError("the board's clock is no epoch second"),
+        ConfigurationError("no board"),
+        BoardUnreachable("the board does not answer"),
+        CommandFailed("make failed", 2),
+        UnsafeDelete("/ is no folder of the demo"),
+        StepFailed("not ready"),
+    ],
+)
+def test_wrapped_passes_the_librarys_errors(error: Exception):
+    """What a step's check or fix may raise that the verbs know (each its exit code) passes a
+    demo's callable unchanged, also when the inner step raised it there."""
+    inner = Recorded(raises=error)
+    with pytest.raises(type(error)) as raised:
+        wrapped(inner, check=lambda ctx, step: step.fix(ctx)).check(CTX)
+    assert raised.value is error
+    with pytest.raises(type(error)) as raised:
+        wrapped(inner, fix=lambda ctx, step: step.fix(ctx)).fix(CTX)
+    assert raised.value is error
+
+
+def test_wrapped_board_error_in_a_callable_is_exit_4(rig: Rig):
+    inner = Recorded(raises=BoardUnreachable("the board does not answer"), readme="Inner")
+    step = wrapped(inner, check=lambda ctx, step: step.fix(ctx))
+    result = rig.run(Demo("demo-template", "tracker_demo", steps=[step]), "setup", "--check")
+    assert result.code == 4
+    assert "  missing   inner: the board does not answer [README.md, Requirements: Pairing]" in (
+        result.out
+    )
+
+
+def test_wrapped_board_tree_still_a_board_step(tmp_path: Path):
+    from sima_demo.steps.debs import debs_unpacked
+    from sima_demo.steps.files import board_files
+    from sima_demo.steps.ros import colcon_build
+    from sima_demo.steps.trees import BoardFolder, board_tree
+
+    def demo_of(*steps) -> Demo:
+        return Demo("d", parts=[Part("stack", "board", Command("run"))], steps=list(steps))
+
+    def tree(name: str = "one", board_path: str = "maps"):
+        return wrapped(board_tree(name, "data", board_path, readme="Maps"), check=check)
+
+    check, _ = host_check([])
+    assert isinstance(kind_of(tree()), BoardFolder)
+    with pytest.raises(ValueError, match="the board_tree steps 'one' and 'two' use the same"):
+        demo_of(tree(), board_tree("two", "other", "maps/v1", readme="Maps"))
+    with pytest.raises(ValueError, match="the board_tree steps 'one' and 'two' use the same"):
+        demo_of(tree(), tree("two", "maps.new"))
+    with pytest.raises(ValueError, match="the board_files step 'env' and the board_tree step"):
+        demo_of(tree(), wrapped(board_files("env", "maps/env", lambda ctx: {}, readme="Env")))
+    with pytest.raises(ValueError, match="runs a long board command named 'stack'"):
+        demo_of(wrapped(debs_unpacked("stack", lambda ctx: [], "sysroot", readme="Sysroot")))
+
+    def build():
+        ws = colcon_build("ws", "one/src", "ws", sources=[], depends_on=["one"], readme="W")
+        return wrapped(ws)
+
+    demo_of(tree(), build())  # it depends on a board folder step, listed before it
+    with pytest.raises(ValueError, match="depends on 'one', which comes after it"):
+        demo_of(build(), tree())
+
+    step = tree()  # the inner step's own refusal of a checkout the board sees over nfs
+    ctx = make_context(Demo("d", "d_app", steps=[step]), tmp_path / "checkout")
+    assert ctx.mode == "nfs"
+    with pytest.raises(StepFailed, match="^board_tree needs the demo's folder on the board"):
+        step.check(ctx)
+
+
+def test_wrapped_steps_keep_their_detail_status_and_node(rig: Rig):
+    """What the library reads from a step's type (a detail, a status, the page's Node) it reads
+    from a wrapped step's inner one."""
+    rig.set("node-version", "20.19.0")
+    own_node = wrapped(node(NODE_VERSION, {ARCH: node_tarball(rig)}))
+    steps = [pairing(), wrapped(checkout()), wrapped(insight(0)), own_node, page()]
+    demo = Demo("demo-template", "tracker_demo", steps=steps)
+    assert [part.name for part in demo.status_parts] == ["insight"]
+    result = rig.run(demo, "setup")
+    assert result.code == 0, result.out + result.err
+    own = rig.checkout / ".demo" / "tools" / f"node-v{NODE_VERSION}"
+    assert (rig.stub / "npm-path").read_text().splitlines() == [str(own / "bin")] * 2
+    assert "  ok        checkout (nfs)\n" in rig.run(demo, "setup", "--check").out
+
+
+def test_wrapped_function_step_is_still_the_demos_own():
+    from sima_demo.steps import FunctionStep
+
+    inner = FunctionStep("cats", "Cats", True)
+    demo = Demo("d", "d_app", steps=[wrapped(inner)])
+    with pytest.raises(ValueError, match="the step 'cats' has no check"):
+        demo.run(["setup", "--check"], host=Host(environ={}, stdout=io.StringIO()))
+    demo.step("cats").check(lambda ctx: None)
+    assert inner.check_function is not None
+
+
+def test_wrapped_keeps_attributes():
+    from sima_demo.steps.debs import debs_unpacked
+    from sima_demo.steps.trees import board_tree
+
+    tree = board_tree("maps", "data", "maps", readme="Maps", role="car", in_up="check")
+    step = wrapped(tree)
+    assert (step.inner, kind_of(step)) == (tree, tree)
+    names = ("name", "readme", "fixable", "in_up", "optional", "role", "long_command", "gate")
+
+    def seen(step) -> tuple:
+        return tuple(getattr(step, name) for name in names)
+
+    assert seen(step) == ("maps", "Maps", True, "check", False, "car", None, False)
+    debs = debs_unpacked("sysroot", lambda ctx: [], "sysroot", readme="Sysroot")
+    assert seen(wrapped(debs))[names.index("long_command")] == "sysroot"
+    assert wrapped(pairing()).gate is True
+    # A step without the optional attributes: the library's defaults, as it reads them.
+    assert seen(wrapped(Recorded())) == ("inner", None, True, "fix", False, None, None, False)
+    inner = Recorded(optional=True, in_up="check")
+    assert (wrapped(inner).optional, wrapped(inner).in_up) == (True, "check")
+    assert kind_of(inner) is inner
+
+
+def test_wrapped_nested():
+    from sima_demo.steps.trees import board_tree
+
+    tree = board_tree("maps", "data", "maps", readme="Maps")
+    order: list[str] = []
+
+    def around(label: str):
+        def check(ctx, step):
+            order.append(f"{label} {type(step).__name__}")
+            return None
+
+        return check
+
+    middle = wrapped(tree, check=around("middle"))
+    outer = wrapped(middle, check=lambda ctx, step: around("outer")(ctx, step) or step.check(ctx))
+    assert outer.inner is middle and kind_of(outer) is tree
+    assert (outer.name, outer.readme, outer.in_up) == ("maps", "Maps", "fix")
+    assert outer.check(CTX) is None
+    assert order == ["outer _Wrapped", "middle _BoardTree"]
+    with pytest.raises(ValueError, match="the board_tree steps 'maps' and 'two' use the same"):
+        Demo(
+            "d",
+            parts=[Part("stack", "board", Command("run"))],
+            steps=[outer, board_tree("two", "other", "maps", readme="Maps")],
+        )

@@ -33,14 +33,14 @@ from sima_demo.safety import (
     real_folder_test,
     refusal,
 )
-from sima_demo.steps import Problem, Step, StepFailed, in_up_value
+from sima_demo.steps import Problem, Step, StepFailed, in_up_value, kind_of
 from sima_demo.steps._files import SHA256, refuse_nested
 from sima_demo.steps.trees import (
     NAME,
     NFS,
-    BoardFolder,
     _folders_used,
     _normal,
+    board_folders,
     demo_board_path,
     given_board_path,
 )
@@ -316,8 +316,8 @@ def check_board_files(steps: Sequence[Step], first_role: str) -> None:
     role's board meet: one's folder is, lies in or holds the other's (or its `.new` or `.old`),
     so a swap would replace the files, or the files would land in a folder a step fills.
     Relative folders are compared with relative ones, absolute with absolute."""
-    folders = [step for step in steps if isinstance(step, BoardFolder)]
-    for files in (step for step in steps if isinstance(step, _BoardFiles)):
+    folders = board_folders(steps)
+    for files in (kind for kind in map(kind_of, steps) if isinstance(kind, _BoardFiles)):
         for other in folders:
             if (files.role or first_role) != (other.role or first_role):
                 continue

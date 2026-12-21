@@ -4,7 +4,8 @@ A step is anything with a `name`, `fixable`, `check(ctx)` and `fix(ctx)` (`Step`
 ready-made steps live in this package's modules; a demo's own steps are plain functions turned
 into a step with `Demo.step`. A step that can also say how its part is doing right now has a
 `status(ctx)` (`StatusPart`), which `./demo.py status` shows as a line of its own; one whose ok
-line says more in `setup --check` has a `detail(ctx)` (`Detailed`).
+line says more in `setup --check` has a `detail(ctx)` (`Detailed`). `wrapped` puts a demo's own
+check or fix around a step; the library reads a wrapped step's kind with `kind_of`.
 """
 
 from __future__ import annotations
@@ -206,3 +207,76 @@ class StepBuilder:
             raise ValueError(f"the step {self.step.name!r} has a fix already")
         self.step.fix_function = function
         return self.step
+
+
+WrapCheck = Callable[["Context", Step], "Problem | None"]
+WrapFix = Callable[["Context", Step], None]
+
+
+class _Wrapped:
+    """A step with a demo's check or fix around another (`wrapped`)."""
+
+    def __init__(self, inner: Step, check: WrapCheck | None, fix: WrapFix | None):
+        for what, function in (("check", check), ("fix", fix)):
+            if function is not None and not callable(function):
+                raise ValueError(
+                    f"the {what} of the wrapped step {inner.name!r} is a function of the context "
+                    f"and the step, or None, not {function!r}"
+                )
+        self.inner = inner
+        self._check, self._fix = check, fix
+
+    # What the library reads from any step, with the defaults it reads them with.
+    name = property(lambda self: self.inner.name)
+    fixable = property(lambda self: self.inner.fixable)
+    readme = property(lambda self: getattr(self.inner, "readme", None))
+    in_up = property(lambda self: getattr(self.inner, "in_up", "fix"))
+    optional = property(lambda self: getattr(self.inner, "optional", False))
+    role = property(lambda self: getattr(self.inner, "role", None))
+    long_command = property(lambda self: getattr(self.inner, "long_command", None))
+    gate = property(lambda self: getattr(self.inner, "gate", False))
+
+    def check(self, ctx: Context) -> Problem | None:
+        if self._check is None:
+            return self.inner.check(ctx)
+        problem = self._demo_code("check", self._check, ctx)
+        if problem is not None and not isinstance(problem, Problem):
+            raise StepFailed(
+                f"the demo's check of {self.name} gave {problem!r:.80}, not a Problem or None"
+            )
+        return problem
+
+    def fix(self, ctx: Context) -> None:
+        if self._fix is None:
+            self.inner.fix(ctx)
+        else:
+            self._demo_code("fix", self._fix, ctx)
+
+    def _demo_code(self, what: str, function: Callable, ctx: Context):
+        """`function(ctx, inner)` as the demo's code: its own mistake is one line naming it,
+        what a step's check or fix may raise (`demo.STEP_ERRORS`, the inner step's own
+        included) passes unchanged."""
+        from sima_demo.context import demo_code  # context needs this module
+        from sima_demo.demo import STEP_ERRORS  # demo needs this module
+
+        with demo_code(f"{what} of {self.name}", passing=STEP_ERRORS):
+            return function(ctx, self.inner)
+
+
+def wrapped(step: Step, *, check: WrapCheck | None = None, fix: WrapFix | None = None) -> Step:
+    """`step` with the demo's own `check(ctx, step)` or `fix(ctx, step)` in place of its own
+    (None: its own), each given the context and `step`, so it can run code before or after
+    `step.check(ctx)` or `step.fix(ctx)`, or instead of it. The wrapped step has `step`'s name,
+    readme, `fixable`, `in_up`, `optional`, `role`, `long_command` and `gate`; `inner` is `step`,
+    and the library sees its kind through it (`kind_of`): a wrapped `board_tree` is still a
+    board folder step. A callable's own error (a KeyError, say) fails the step in one line
+    naming it; a check that gives anything but a Problem or None fails it too."""
+    return _Wrapped(step, check, fix)
+
+
+def kind_of(step: Step) -> Step:
+    """The step whose type says what `step` is: the innermost one of a wrapped step, else
+    `step`. The library selects what it does by a step's type through it."""
+    while isinstance(step, _Wrapped):
+        step = step.inner
+    return step

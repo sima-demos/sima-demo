@@ -27,7 +27,7 @@ from sima_demo.safety import (
     folder_made,
     refusal,
 )
-from sima_demo.steps import Problem, StepFailed
+from sima_demo.steps import Problem, StepFailed, wrapped
 from sima_demo.steps.debs import debs_installed, debs_unpacked
 from sima_demo.steps.downloads import Pinned
 from sima_demo.steps.ros import colcon_build
@@ -270,6 +270,19 @@ def test_colcon_missing_sources_file_refused(tmp_path: Path, board: Board, monke
     runs = recording(monkeypatch, ctx)
     step.fix(ctx)  # the refusal is part of the board command: colcon is never reached
     assert "is not on the board: run ./demo.py setup --only toolchain" in runs[0][1]
+
+
+def test_colcon_names_a_wrapped_step_that_makes_its_sources(tmp_path: Path, board: Board):
+    """A board folder step a demo wrapped (`steps.wrapped`) is still the one that makes the
+    sources file."""
+    made = f"{board.root}/trees/toolchain/setup.bash"
+    step = nodes(sources=[made])
+    built(board)
+    maker = wrapped(board_tree("toolchain", "devkit", "toolchain", readme="Toolchain"))
+    assert step.check(sources_context(tmp_path, board, step, maker)) == Problem(
+        f"the ROS 2 sources file {made} is not on the board: run ./demo.py setup --only toolchain",
+        "Nodes",
+    )
 
 
 def test_colcon_missing_sources_file_stops_the_board_command(tmp_path: Path):

@@ -12,7 +12,7 @@ from sima_demo import Demo, StepFailed
 from sima_demo.host_parts import image_label
 from sima_demo.remote import Completed
 from sima_demo.safety import remove_host_partial
-from sima_demo.steps import Problem
+from sima_demo.steps import Problem, wrapped
 from sima_demo.steps.docker import docker_image, load_image, save_image
 from sima_demo.testing import BOARD_ADDRESS, FakeDocker, make_context
 
@@ -258,6 +258,15 @@ def test_docker_missing_exits_6_from_setup(tmp_path):
     assert "Docker is not usable on this host" in ctx.host.stderr.getvalue()
 
 
+def test_docker_missing_exits_6_through_a_wrapped_step(tmp_path):
+    """A wrapped docker_image whose check is the demo's: Docker not usable is still exit 6."""
+    step, ctx, _ = make(tmp_path, FakeDocker(missing=True))
+    demo = Demo("d", "d_app", steps=[wrapped(step, check=lambda ctx, step: step.check(ctx))])
+    code = demo.run(["setup", "--check", "--board", f"sima@{BOARD_ADDRESS}"], host=ctx.host)
+    assert code == 6
+    assert "Docker is not usable on this host" in ctx.host.stderr.getvalue()
+
+
 def test_setup_builds_a_missing_image_and_lists_an_outdated_one(tmp_path):
     step, ctx, docker = make(tmp_path)
     arguments = ["--board", f"sima@{BOARD_ADDRESS}"]
@@ -424,6 +433,17 @@ def test_save_load_label_check(tmp_path):
         load_image(third, third_step, saved)
     assert not any(call[0] == "load" for call in third_docker.calls)
     assert third_docker.images[TAG] == before
+
+
+def test_save_and_load_a_wrapped_image_step(tmp_path):
+    """A docker_image step a demo wrapped (`steps.wrapped`) saves and loads as the step."""
+    step, ctx, _ = make(tmp_path)
+    step.fix(ctx)
+    saved = tmp_path / "carry" / "web.tar.gz"
+    save_image(ctx, wrapped(step), saved)
+    assert saved.read_bytes()[:2] == b"\x1f\x8b"
+    load_image(ctx, wrapped(step), saved)
+    assert "already up to date" in ctx.host.stdout.getvalue()
 
 
 def test_a_loaded_image_with_another_label_is_refused(tmp_path):

@@ -147,6 +147,7 @@ from sima_demo.steps import (
     Step,
     StepBuilder,
     StepFailed,
+    kind_of,
     status_lines,
     status_ok,
 )
@@ -167,6 +168,17 @@ UP_ERRORS = (Failed, StateError, BoardError, BoardUnreachable, CommandFailed, OS
 # What a verb fails with for exit 1 (Failed's subclasses have their own codes). OSError: on the
 # host, a read-only or full disk, a .demo that is no folder.
 FAILED_ERRORS = (Failed, BoardError, CommandFailed, StateError, UnsafeDelete, OSError)
+# What a step's check or fix may raise that the library knows: setup reports StepFailed, a verb
+# ends with the exit code of each other one. `steps.wrapped` passes them from a demo's callables
+# unchanged, so a wrapped step fails as the step itself does.
+STEP_ERRORS = (
+    UsageError,
+    ConfigurationError,
+    ExitError,
+    BoardUnreachable,
+    StepFailed,
+    *FAILED_ERRORS,
+)
 # What a record says of a part the demo no longer declares: never started, only stopped.
 GONE_IMAGE = "gone"
 GONE_COMMAND = ":"
@@ -464,7 +476,8 @@ class Demo:
         status."""
         if self._status_parts is not None:
             return list(self._status_parts)
-        return [step for step in self.steps if isinstance(step, StatusPart)]
+        kinds = [kind_of(step) for step in self.steps]
+        return [step for step in kinds if isinstance(step, StatusPart)]
 
     def step(
         self,
@@ -493,9 +506,9 @@ class Demo:
         """
         for known in self.steps:
             if known.name == name:
-                if not isinstance(known, FunctionStep):
+                if not isinstance(own := kind_of(known), FunctionStep):
                     raise ValueError(f"the step {name!r} is not one of the demo's own")
-                return StepBuilder(known)
+                return StepBuilder(own)
         if readme is None:
             raise ValueError(f"the new step {name!r} needs a readme section")
         if role is not None and role != HOST and role not in self.roles:
@@ -507,7 +520,7 @@ class Demo:
     def _check_steps(self) -> None:
         """Every own step has what it needs to run (a demo author's mistake otherwise)."""
         for step in self.steps:
-            if isinstance(step, FunctionStep) and (missing := step.missing()):
+            if isinstance(own := kind_of(step), FunctionStep) and (missing := own.missing()):
                 raise ValueError(missing)
             role = getattr(step, "role", None)
             if role is not None and role != HOST and role not in self.roles:
@@ -890,7 +903,8 @@ class _Session:
                     ctx.log_setup(f"{step.name}: {problem.message} (setup cannot fix this)")
             if problem is None:
                 if not fix:
-                    detail = f" ({step.detail(step_ctx)})" if isinstance(step, Detailed) else ""
+                    kind = kind_of(step)
+                    detail = f" ({kind.detail(step_ctx)})" if isinstance(kind, Detailed) else ""
                     self.host.say(f"  {'ok':<9} {step.name}{detail}")
                 continue
             # v0.2's text for the default state, the other states upper-case

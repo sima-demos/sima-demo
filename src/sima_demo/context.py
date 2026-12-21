@@ -119,13 +119,15 @@ def remove_path(path: str) -> None:
 
 
 @contextmanager
-def demo_code(what: str) -> Iterator[None]:
+def demo_code(what: str, passing: tuple[type[Exception], ...] = ()) -> Iterator[None]:
     """Run the demo's own code (its `python` or `env` function) in the block: an exception of
     the library's own passes with its message, any other raises StepFailed naming `what`, so a
-    mistake in a demo.py is one line, not a traceback."""
+    mistake in a demo.py is one line, not a traceback. `passing` names more exceptions that
+    pass: for demo code in a step's place (`steps.wrapped`), what a step's check or fix may
+    raise."""
     try:
         yield
-    except (BoardError, BoardUnreachable, CommandFailed, StepFailed):
+    except (BoardError, BoardUnreachable, CommandFailed, StepFailed, *passing):
         raise
     except Exception as error:
         raise StepFailed(f"the demo's {what}: {type(error).__name__}: {error}") from error

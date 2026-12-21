@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sima_demo.steps import Problem, StepFailed
+from sima_demo.steps import Problem, StepFailed, kind_of
 from sima_demo.steps._files import SHA256, checkout_file
 from sima_demo.steps.stamp import HostStamp, hash_files, sha256_of
 
@@ -169,7 +169,7 @@ class _Page:
         ui = ctx.checkout / self.build_dir
         if not ui.is_dir():
             raise StepFailed(self._missing())
-        nodes = [step for step in ctx.demo.steps if isinstance(step, _Node)]
+        nodes = [step for step in map(kind_of, ctx.demo.steps) if isinstance(step, _Node)]
         bin = nodes[0].bin(ctx) if nodes else container_node(ctx)
         if bin is None:
             raise StepFailed(f"no {NEEDED_NODE} for the page's build")

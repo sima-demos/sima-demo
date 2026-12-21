@@ -40,6 +40,7 @@ from sima_demo.steps.trees import (
     NAME,
     BoardFolder,
     _inside,
+    board_folders,
     demo_board_path,
     given_board_path,
     root_missing,
@@ -219,8 +220,8 @@ class _ColconBuild(BoardFolder):
         """What is wrong with the sources file `path` and what to do: the steps of the demo that
         make it (board folder steps whose folder is the file or holds it), else plain setup."""
         makers = []
-        for step in ctx.demo.steps:
-            if isinstance(step, BoardFolder) and step is not self:
+        for step in board_folders(ctx.demo.steps):
+            if step is not self:
                 try:
                     folder = demo_board_path(ctx, step.board_path)[0]
                 except UnsafeDelete:

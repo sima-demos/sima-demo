@@ -38,7 +38,7 @@ from sima_demo.safety import (
     remove_host_partial,
 )
 from sima_demo.state import HOST
-from sima_demo.steps import Problem, StepFailed, in_up_value
+from sima_demo.steps import Problem, StepFailed, in_up_value, kind_of
 from sima_demo.steps.stamp import inputs_hash, tree_hash
 from sima_demo.steps.trees import NAME
 
@@ -281,10 +281,11 @@ SMALL_MEMBER = 4 * 1024 * 1024  # an archive's JSON members the label check read
 
 def _current(ctx: Context, step: _DockerImage) -> tuple[str, str, str | None]:
     """The image's tag, the hash its label must carry and the label the host's image carries
-    (None: the host has no such image)."""
+    (None: the host has no such image). A wrapped step is read as its inner one (`kind_of`)."""
     docker_available(ctx)
-    tag = step._rendered(ctx)[0]
-    wanted = step.wanted(ctx)
+    image = kind_of(step)
+    tag = image._rendered(ctx)[0]
+    wanted = image.wanted(ctx)
     return tag, wanted, image_label(ctx, tag, INPUTS_LABEL)
 
 

@@ -46,7 +46,7 @@ from sima_demo.safety import (
     refusal,
     root_present,
 )
-from sima_demo.steps import Problem, Step, StepFailed, in_up_value
+from sima_demo.steps import Problem, Step, StepFailed, in_up_value, kind_of
 from sima_demo.steps._files import checkout_file
 from sima_demo.steps.stamp import (
     BoardStamp,
@@ -436,13 +436,18 @@ def _folders_used(path: str) -> list[str]:
     return [normal, f"{normal}{NEW}", f"{normal}.old"]
 
 
+def board_folders(steps: Sequence[Step]) -> list[BoardFolder]:
+    """The board folder steps among `steps`, a wrapped one as its inner step (`kind_of`)."""
+    return [kind for kind in map(kind_of, steps) if isinstance(kind, BoardFolder)]
+
+
 def check_board_trees(steps: Sequence[Step], first_role: str) -> None:
     """ValueError naming both steps when two board folder steps (`board_tree`,
     `debs_unpacked`, `tarballs_unpacked`, `colcon_build`) for the same role's board would use
     the same folders: one's board path (or its `.new` or `.old`) is, lies in or holds the
     other's. Relative board paths are compared with relative ones (all in the demo's `trees`),
     absolute with absolute (never in the demo's folder)."""
-    trees = [step for step in steps if isinstance(step, BoardFolder)]
+    trees = board_folders(steps)
     for index, first in enumerate(trees):
         for second in trees[index + 1 :]:
             if (first.role or first_role) != (second.role or first_role):
@@ -465,7 +470,7 @@ def check_build_dependencies(steps: Sequence[Step], first_role: str) -> None:
     `tarballs_unpacked`, `colcon_build`), one of another role's board, or one listed after it;
     or when one of its `underlays` is, or lies in, the board folder of a step of its board that
     `depends_on` does not name (its stamp would not count)."""
-    folders = [step for step in steps if isinstance(step, BoardFolder)]
+    folders = board_folders(steps)
     named = {known.name: (where, known) for where, known in enumerate(folders)}
     for index, step in enumerate(folders):
         role = step.role or first_role

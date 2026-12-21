@@ -849,6 +849,85 @@ tags it as the step's `tag`. When the host's image is already as this checkout b
 nothing. Both raise StepFailed and DockerUnavailable as the step does; a demo calls them from a
 command of its own.
 
+### A check or fix around a library step
+
+`steps.wrapped(step, check=None, fix=None)` puts the demo's own check or fix around a step, a
+ready-made one included. Each is a function of the context and `step`; None keeps the step's own.
+It runs code before or after `step.check(ctx)` or `step.fix(ctx)`, or instead of it:
+
+```python
+from pathlib import Path
+
+from sima_demo import Problem, StepFailed
+from sima_demo.steps import wrapped
+from sima_demo.steps.debs import debs_installed
+from sima_demo.steps.downloads import read_pins
+from sima_demo.steps.trees import board_tree
+
+
+def toolchain_missing(ctx):
+    if (ctx.checkout / "toolchain" / "bin").is_dir():
+        return None
+    return Problem("the host has no toolchain: run ./bootstrap.sh", "Toolchain")
+
+
+# A check before the step: its problem refuses the step's own check and fix.
+def check_tree(ctx, step):
+    return toolchain_missing(ctx) or step.check(ctx)
+
+
+def fix_tree(ctx, step):
+    if (problem := toolchain_missing(ctx)) is not None:
+        raise StepFailed(problem.message)
+    step.fix(ctx)
+
+
+# A check after the step: what its own check does not look at.
+def check_app(ctx, step):
+    if (problem := step.check(ctx)) is not None:
+        return problem
+    if ctx.remote.run("test -x /opt/app/bin/app", check=False).returncode != 0:
+        return Problem("/opt/app/bin/app is missing: run ./demo.py setup --only app", "App")
+    return None
+
+
+# A refusal in the fix: the step's own check, a fix that says what to do by hand.
+def fix_app(ctx, step):
+    if ctx.board.offline:
+        raise StepFailed("the board is offline: install app on it by hand, then ./demo.py setup")
+    step.fix(ctx)
+
+
+pins = read_pins(Path(__file__).parent / "debs.txt")  # steps.downloads.read_pins
+steps = [
+    wrapped(board_tree("tools", "tools", "tools", readme="Tools"), check=check_tree, fix=fix_tree),
+    wrapped(
+        debs_installed("app", pins, packages={"app": "1.2"}, readme="App"),
+        check=check_app,
+        fix=fix_app,
+    ),
+]
+```
+
+The wrapper does not keep what its check found: its fix asks again and decides (above, it refuses
+with the check's message). A check gives a `Problem` or None.
+
+The wrapped step has `step`'s `name`, `readme`, `fixable`, `in_up`, `optional`, `role`,
+`long_command` and `gate`, and `inner` is `step`. Whatever the library does by a step's kind it
+does for the wrapped one as for `step`: a wrapped `board_tree` is still a board folder step (the
+checks of meeting folders and of `depends_on` when the Demo is made, the refusal of a checkout seen
+over nfs), a wrapped `checkout()` keeps its `setup --check` detail, a wrapped `insight` its status
+line, and `save_image` and `load_image` take a wrapped `docker_image`. `steps.kind_of(step)` gives
+the step whose type says what a step is (a wrapped one's innermost step): read a ready-made step's
+own attributes or methods (`wanted`, say) through it. Steps may be wrapped more than once; the
+outer function gets the inner wrapped step.
+
+An exception a function raises that the library does not know (a KeyError, say) fails the step
+in one line, `the demo's check of tools: KeyError: 'rate'`. The errors the library knows pass as
+they are (`StepFailed`, a failed board command, a board that does not answer, Docker not usable, an
+`OSError`, a refused delete), so the wrapped step fails as the step itself does: setup reports
+them as it does the step's own, and Docker not usable is still exit 6.
+
 ### Stamped outputs
 
 A step of your own whose output depends on inputs builds it with the helpers of
