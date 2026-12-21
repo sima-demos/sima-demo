@@ -211,23 +211,58 @@ class BoardStamp:
 def swap_in(ctx: Context, built: Path, out: Path, *, rename: Rename = os.rename) -> None:
     """Put `built` (made beside `out`, on the same filesystem) in place of `out`.
 
-    The old `out` moves to `<out>.old` first and is deleted (`ctx.delete_host`: only inside a host
-    root) once `built` is in place, so a swap stopped anywhere leaves `out` or `<out>.old` whole.
-    A `<out>.old` left by a stopped swap is deleted first when `out` is there, and is the output
-    when it is not. A stop between the two renames leaves only `<out>.old`: the next swap, or a
-    manual rename back, restores it. `rename` is the test seam for the two renames.
+    The old `out` moves to `<out>.old` first and is deleted (`remove_leftover_old`: only inside
+    a host root, never a symlink) once `built` is in place, so a swap stopped anywhere leaves
+    `out` or `<out>.old` whole. A `<out>.old` left by a stopped swap is deleted first when `out`
+    is there, and is the output when it is not. A stop between the two renames leaves only
+    `<out>.old`: the next swap, or a manual rename back, restores it. A stop after them leaves
+    `<out>.old` beside the new `out`: the step's check reports it (`leftover_old`) and its fix
+    removes it (`remove_leftover_old`). `rename` is the test seam for the two renames.
 
     For a single file the board may be running, use `os.replace` as `cmake_cross` does: it never
     leaves a moment without the file."""
-    old = out.with_name(f"{out.name}{OLD}")
+    old = _old(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     if os.path.lexists(out):
-        if os.path.lexists(old):
-            ctx.delete_host(old)
+        remove_leftover_old(ctx, out)
         rename(out, old)
     rename(built, out)
-    if os.path.lexists(old):
-        ctx.delete_host(old)
+    remove_leftover_old(ctx, out)
+
+
+def _old(out: Path) -> Path:
+    """Where `swap_in` keeps the output it replaces: `<out>.old` beside `out`."""
+    return out.with_name(f"{out.name}{OLD}")
+
+
+def leftover_old(ctx: Context, out: Path) -> str | None:
+    """What a check of a step that builds `out` with `swap_in` reports when a stopped swap left
+    `<out>.old` (a full copy of the old output) beside a current `out`: `a leftover <out>.old
+    from an interrupted setup (<size>)`, `<out>` relative to the checkout when it lies in it;
+    None when there is none. Only looks (never through a symlink)."""
+    old = _old(out)
+    if not os.path.lexists(old):
+        return None
+    shown = old.relative_to(ctx.checkout) if old.is_relative_to(ctx.checkout) else old
+    return f"a leftover {shown} from an interrupted setup ({_size(old) // 1_000_000} MB)"
+
+
+def remove_leftover_old(ctx: Context, out: Path) -> None:
+    """Delete the `<out>.old` a stopped `swap_in` left, leaving `out` as it is: by
+    `ctx.delete_host_if_present` (only inside `ctx.host_roots`, never a symlink or through one;
+    UnsafeDelete otherwise, also when nothing is there)."""
+    ctx.delete_host_if_present(_old(out))
+
+
+def _size(path: Path) -> int:
+    """The bytes of the files at `path` (a file, or a folder with everything in it), as `lstat`
+    has them: a symlink counts as itself, never followed."""
+    if path.is_symlink() or not path.is_dir():
+        return path.lstat().st_size
+    total = 0
+    for folder, _, files in os.walk(path):
+        total += sum(os.lstat(os.path.join(folder, name)).st_size for name in files)
+    return total
 
 
 def board_swap_command(ctx: Context, new: str, out: str) -> str:

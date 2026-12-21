@@ -15,12 +15,15 @@ from test_safety import SHELLS, run_board_command
 
 from sima_demo import Command, Demo, Part
 from sima_demo.safety import UnsafeBoardPath, UnsafeDelete, swap_command
+from sima_demo.steps import Problem
 from sima_demo.steps.stamp import (
     BoardStamp,
     HostStamp,
     board_swap_command,
     hash_files,
     inputs_hash,
+    leftover_old,
+    remove_leftover_old,
     swap_in,
     tree_hash,
 )
@@ -217,6 +220,105 @@ def test_swap_in_stopped_before_the_old_is_deleted_leaves_the_new_output(
     swap_in(ctx, built, out)  # a left-over .old does not stop the next swap
     assert (out / "v").read_text() == "newer"
     assert not out.with_name("out.old").exists()
+
+
+def interrupted_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A swap stopped after the new output is in place, before `<out>.old` is deleted."""
+    ctx, out, built = swap_rig(tmp_path)
+    (out / "big").write_bytes(b"\0" * 2_500_000)
+
+    def stop(path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ctx, "delete_host", stop)
+    with pytest.raises(KeyboardInterrupt):
+        swap_in(ctx, built, out)
+    monkeypatch.undo()
+    return ctx, out
+
+
+class Swapped:
+    """A demo's own step whose output `out` is built by `swap_in`: ready when its stamp holds
+    WANT, and then a leftover `<out>.old` is its problem and its fix's only work."""
+
+    name, readme, fixable = "outputs", "Outputs", True
+    WANT = "new"
+
+    def __init__(self, out: Path):
+        self.out = out
+
+    def check(self, ctx) -> Problem | None:
+        if (self.out / "v").read_text() != self.WANT:
+            return Problem("the output is not built", self.readme)
+        left = leftover_old(ctx, self.out)
+        return None if left is None else Problem(left, self.readme)
+
+    def fix(self, ctx) -> None:
+        remove_leftover_old(ctx, self.out)
+        if (self.out / "v").read_text() != self.WANT:
+            raise AssertionError("this test's step never builds")
+
+
+def test_leftover_old_reported_and_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ctx, out = interrupted_swap(tmp_path, monkeypatch)
+    step = Swapped(out)
+    built = {path.name: path.read_bytes() for path in out.iterdir()}
+    assert step.check(ctx) == Problem(
+        "a leftover .demo/outputs/out.old from an interrupted setup (2 MB)", "Outputs"
+    )
+    step.fix(ctx)
+    assert ctx.host.remover.removed == [str(out.with_name("out.old"))]
+    assert not os.path.lexists(out.with_name("out.old"))
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == built
+    assert step.check(ctx) is None
+    assert leftover_old(ctx, out) is None
+    remove_leftover_old(ctx, out)  # nothing left: nothing to do
+    assert ctx.host.remover.removed == [str(out.with_name("out.old"))]
+
+
+def test_leftover_old_symlink_refused(tmp_path: Path):
+    """A `<out>.old` that is a symlink (to a folder in another tmp_path folder) is reported, and
+    refused by the fix and by the next swap; its target stays."""
+    ctx, out, built = swap_rig(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "sentinel").write_text("keep")
+    old = out.with_name("out.old")
+    old.symlink_to(elsewhere, target_is_directory=True)
+    assert leftover_old(ctx, out).startswith("a leftover .demo/outputs/out.old from an ")
+    with pytest.raises(UnsafeDelete, match="is a symlink"):
+        remove_leftover_old(ctx, out)
+    with pytest.raises(UnsafeDelete, match="is a symlink"):
+        swap_in(ctx, built, out)
+    assert ctx.host.remover.removed == []
+    assert old.is_symlink() and (elsewhere / "sentinel").read_text() == "keep"
+    assert (out / "v").read_text() == "old" and (built / "v").read_text() == "new"
+
+
+def test_a_leftover_old_outside_the_host_roots_is_refused(tmp_path: Path):
+    ctx = context(tmp_path)
+    out = tmp_path / "elsewhere" / "out"
+    old = out.with_name("out.old")
+    old.mkdir(parents=True)
+    (old / "sentinel").write_text("keep")
+    with pytest.raises(UnsafeDelete, match="not strictly inside"):
+        remove_leftover_old(ctx, out)
+    assert (old / "sentinel").read_text() == "keep"
+    assert leftover_old(ctx, out) == (f"a leftover {old} from an interrupted setup (0 MB)")
+
+
+def test_swap_in_removes_leftover_old(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ctx, out = interrupted_swap(tmp_path, monkeypatch)
+    old = out.with_name("out.old")
+    assert (old / "v").read_text() == "old"
+    built = out.with_name("out.tmp")
+    built.mkdir()
+    (built / "v").write_text("newer")
+    swap_in(ctx, built, out)
+    assert (out / "v").read_text() == "newer"
+    assert not os.path.lexists(old) and not built.exists()
+    # the leftover before `out` moved aside, then the output it replaced
+    assert ctx.host.remover.removed == [str(old), str(old)]
 
 
 def test_a_page_converged_by_the_old_code_does_not_build_again(tmp_path: Path):
