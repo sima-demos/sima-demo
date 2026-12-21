@@ -21,7 +21,7 @@ from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, NoReturn
+from typing import Literal, NoReturn, TypeGuard
 
 from sima_demo.boards import (
     Board,
@@ -634,13 +634,43 @@ class _Session:
 
     def tool(self, tool: Tool) -> int:
         """Run the demo's tool; its exit code is the int it returns (0-255)."""
+        record = load_up(self.up_file)
+        settings = self._settings_over(record)  # a bad setting fails before the tool runs
+        ctx = ToolContext(
+            self.demo,
+            self.host,
+            settings,
+            self.local,
+            is_up=record is not None,
+            verb_args=self.args.tool_options,
+            make_context=lambda: self._tool_context(record, settings),
+        )
         try:
-            code = tool.run(ToolContext(self.host, self.host.checkout), list(self.args.tool_args))
+            code = tool.run(ctx, list(self.args.tool_args))
         except StepFailed as error:  # the demo's code says a failure as a step does
             raise Failed(str(error)) from error
         if isinstance(code, bool) or not isinstance(code, int) or not 0 <= code <= 255:
             raise Failed(f"the tool {tool.name} returned {code!r}, not an exit code 0-255")
         return code
+
+    def _tool_context(self, record: UpRecord | None, settings: Mapping[str, str]) -> Context:
+        """A tool's board context: while up and neither `--setup` nor `--board` is given, the one
+        `up` recorded; else as `up` resolves it, refusing (exit 2) a setup or board other than
+        the running one."""
+        if self._follows(record):
+            return self._recorded(record, settings, self.local)
+        resolved = self._resolve()
+        if record is not None:
+            try:
+                self._refuse_another(record, resolved)
+            except Failed as error:
+                raise ConfigurationError(str(error)) from error
+        return self._context(resolved, settings)
+
+    def _follows(self, record: UpRecord | None) -> TypeGuard[UpRecord]:
+        """Whether this run acts on what the up `record` recorded: the demo is up and neither
+        `--setup` nor `--board` names another setup or board."""
+        return record is not None and self.args.setup is None and not self.args.boards
 
     def run(self) -> int:
         for tool in self.demo.tools:
@@ -694,11 +724,17 @@ class _Session:
             local=self.local,
         )
 
-    def _recorded(self, record: UpRecord) -> Context:
+    def _recorded(
+        self,
+        record: UpRecord,
+        settings: Mapping[str, str] | None = None,
+        local: LocalConfig | None = None,
+    ) -> Context:
         """The context up used: the demo's first role's (the record's first role when the demo
         has other roles now), every role's board and layout, the setup and the settings, as
-        recorded (a later --set or setups.toml changes none)."""
-        settings = {**self.demo.settings, **record.settings}
+        recorded (a later --set or setups.toml changes none), unless `settings` are given."""
+        if settings is None:
+            settings = {**self.demo.settings, **record.settings}
         first = self.demo.roles[0]
         return Context(
             self.demo,
@@ -711,6 +747,7 @@ class _Session:
                 role: Layout.of_record(board, boards=len(record.boards))
                 for role, board in record.boards.items()
             },
+            local=local,
         )
 
     def _forget(self) -> None:
@@ -1541,7 +1578,7 @@ class _Session:
         when the file still has it, else as recorded. Otherwise as `up` resolves them, and `up`
         refuses a setup or board other than the running one."""
         record = load_up(self.up_file)
-        if record is None or self.args.setup is not None or self.args.boards:
+        if not self._follows(record):
             return self._resolve()
         setup = record.setup
         if setup is not None:

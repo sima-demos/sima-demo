@@ -101,6 +101,9 @@ class Args:
     duration: float | None = None  # selftest --duration; None: its default
     stop: bool = False  # setup --stop: stop the demo's long commands on its boards
     tool_args: tuple[str, ...] = ()  # a tool's arguments: all but the library's own options
+    tool_options: tuple[
+        str, ...
+    ] = ()  # a tool's --setup, --board, --set as given: flag, value, ...
 
 
 def _option(arg: str, rest: list[str], name: str) -> str:
@@ -138,18 +141,23 @@ def _parse_tool(tool: str, rest: list[str]) -> Args:
     """A demo's tool: the library takes `--setup`, `--board` and `--set` before a `--`, wherever
     they stand; every other argument goes to the tool in order, and so does everything after
     `--` (which itself is dropped)."""
-    setup, boards, settings, tool_args = None, [], [], []
+    setup, boards, settings, tool_args, options = None, [], [], [], []
     while rest:
         arg = rest.pop(0)
         if arg == "--":
             tool_args.extend(rest)
             break
         if arg == "--board" or arg.startswith("--board="):
-            boards.append(_board_arg(_option(arg, rest, "--board")))
+            value = _option(arg, rest, "--board")
+            boards.append(_board_arg(value))
+            options += ["--board", value]
         elif arg == "--setup" or arg.startswith("--setup="):
             setup = _option(arg, rest, "--setup")
+            options += ["--setup", setup]
         elif arg == "--set" or arg.startswith("--set="):
-            settings.append(_setting_arg(_option(arg, rest, "--set")))
+            value = _option(arg, rest, "--set")
+            settings.append(_setting_arg(value))
+            options += ["--set", value]
         else:
             tool_args.append(arg)
     return Args(
@@ -158,6 +166,7 @@ def _parse_tool(tool: str, rest: list[str]) -> Args:
         boards=tuple(boards),
         settings=tuple(settings),
         tool_args=tuple(tool_args),
+        tool_options=tuple(options),
     )
 
 

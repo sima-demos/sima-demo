@@ -42,7 +42,9 @@ from sima_demo.context import Context, Host
 from sima_demo.demo import CHECKOUT_MARKER, Demo
 from sima_demo.remote import SCRIPT_COMMAND, SCRIPT_END, SCRIPT_START, Completed, run_process
 from sima_demo.safety import UnsafeDelete
-from sima_demo.state import Fetch
+from sima_demo.settings import LocalConfig
+from sima_demo.state import Fetch, UpRecord
+from sima_demo.tools import ToolContext
 
 __all__ = [
     "BOARD_ADDRESS",
@@ -56,6 +58,7 @@ __all__ = [
     "HostTools",
     "OwnerRecorder",
     "make_context",
+    "make_tool_context",
     "stub_executables",
 ]
 
@@ -612,3 +615,31 @@ def make_context(
     )
     settings = {**demo.settings, **(settings or {})}
     return Context(demo, host, {demo.roles[0]: board or Board(host=BOARD_ADDRESS)}, settings)
+
+
+def make_tool_context(
+    demo: Demo,
+    checkout: Path,
+    *,
+    settings: Mapping[str, str] | None = None,
+    local: LocalConfig | None = None,
+    up: UpRecord | None = None,
+    context: Context | None = None,
+) -> ToolContext:
+    """A `ToolContext` for a test of one of `demo`'s tools, in the folder `checkout` (made as
+    `make_context` makes it), with no `--setup`, `--board` or `--set`. `settings` override the
+    demo's, `local` is `demo.local.toml`'s content (none by default), `up` a recorded up
+    (`is_up` is whether there is one). `context` is what `ctx.context()` returns, e.g. one from
+    `make_context` with a `FakeBoard`; by default the one `make_context` makes. Its host is the
+    context's, so output and host tools are the fakes of `make_context`."""
+    if context is None:
+        context = make_context(demo, checkout)
+    return ToolContext(
+        demo,
+        context.host,
+        {**demo.settings, **(settings or {})},
+        local or LocalConfig(None, {}, {}),
+        is_up=up is not None,
+        verb_args=[],
+        make_context=lambda: context,
+    )

@@ -239,8 +239,8 @@ demo = Demo(
 )
 ```
 
-`Tool(name, run, summary, usage="")`: `run(context, args)` gets a `ToolContext` (`host` and
-`checkout`) and the tool's arguments, and returns the exit code. `summary` is the line `--help`
+`Tool(name, run, summary, usage="")`: `run(context, args)` gets a `ToolContext` and the tool's
+arguments, and returns the exit code. `summary` is the line `--help`
 shows, `usage` the arguments after the name. A name is lower case letters and digits with single
 `-` between them, starts with a letter, has at most 32 characters, and is neither one of the
 library's commands (`setup up down status logs selftest`), nor `help`, nor another tool's: else
@@ -253,6 +253,26 @@ every other argument goes to the tool in order, and so does everything after `--
 `./demo.py --help` prints the library's usage, then `Tools of this demo:` with one entry per tool in
 declaration order (`./demo.py NAME USAGE`, then its summary), and nothing more for a demo without
 tools.
+
+A `ToolContext` has `demo`, `host`, `checkout`, `settings` (read-only), `local` (`demo.local.toml`;
+`local.tables` holds the demo's own tables), `is_up` (the checkout has an up record), `say(text)`,
+`warn(text)`, `verb_args()` and `context()`:
+
+- `settings` are what `setup` and `up` run with: the demo's defaults, `demo.local.toml`, the ones
+  `up` recorded while the demo is up, `SIMA_DEMO_<KEY>`, then `--set`, checked together by the
+  demo's `check_settings`. They are resolved when the tool starts: a bad or removed setting is
+  exit 2 before the tool runs.
+- `context()` is the board `Context` the verbs would use, made on the first call and the same
+  object after. While the demo is up and neither `--setup` nor `--board` is given, it is the one
+  `up` recorded (its boards, layouts and setup; the settings as above). Otherwise it is resolved
+  as `up` resolves it (`--setup`, `--board`, `demo.local.toml`, `setups.toml`, the pairing), and
+  while the demo is up a setup or board other than the running one is refused (exit 2, as `up`
+  words it). A tool that never calls `context()` resolves no board: it needs no pairing, no boards
+  file and no answer from a board.
+- A tool takes no checkout lock. A tool that brings the demo up or down runs `./demo.py up` or
+  `./demo.py down` as a process, which takes the lock itself; `verb_args()` gives it the
+  `--setup`, `--board` and `--set` options of this command line, in the order given and in the
+  `--x V` form (`["--board", "r=b", "--set", "k=v"]`), to append to the verb's command line.
 
 The exit code is the int the tool returns. Anything but an int from 0 to 255 is a bug of the demo:
 `demo.py: the tool NAME returned X, not an exit code 0-255`, exit 1. A tool's errors end as the
@@ -1118,6 +1138,14 @@ def test_cats_fix(tmp_path):
     step.fix(ctx)
     assert step.check(ctx) is None
 ```
+
+A tool is tested with `make_tool_context(demo, checkout, *, settings=None, local=None, up=None,
+context=None)`: a `ToolContext` with no `--setup`, `--board` or `--set` (`verb_args()` is empty),
+the demo's settings and `settings` over them, `local` as `demo.local.toml`'s content, `is_up` true
+when `up` (an `UpRecord`) is given, and `context()` returning `context` (a `make_context` context,
+by default a new one on the fake board). Its `host` is that context's, so `say` and `warn` land in
+`ctx.host.stdout` and `.stderr`. `demo.run(["TOOL", ...], host=ctx.host)` runs the whole command
+line instead.
 
 For a demo with `page_cert`, `make_context(..., fetch=...)` gets `fetch(url, cafile=<path>)`;
 `make_context(..., docker=FakeDocker(...))` gives the host's docker, which the test reaches as
