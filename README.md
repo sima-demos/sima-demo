@@ -46,6 +46,32 @@ On the board, the library's own commands need:
 Nothing is installed on the board for the library: the board-side base needs only the board's
 Python.
 
+## What changed in 0.4.1
+
+A `demo.py` written for 0.4.0 keeps working; every name keeps its meaning. New names only add.
+
+- **Tools:** `Demo(..., tools=[Tool(...)])` adds the demo's own commands to `./demo.py`, with the
+  library's `--setup`, `--board` and `--set`; a `ToolContext` gives a tool the settings, and the
+  board `Context` the verbs would use when it asks (see "Tools"). `make_tool_context` is its test
+  helper.
+- `setup --check` lists a board error in one step's check as that step's problem and goes on with
+  the next steps (it stopped before), and a demo callable that fails in a check is listed the same
+  way.
+- A `Page` can name the host it is reached at (`host=`, a value or a function of the context);
+  `container_name(demo, part)` is public.
+- `Context.step_stamp(name)` reads another step's stamp without knowing the board layout.
+- `ros.colcon_build` says which `setup` to run when its sources or dependencies are missing.
+- `steps.wrapped(step, check=, fix=)` puts the demo's own check or fix around a library step and
+  keeps its kind; `steps.kind_of` finds the library step inside.
+- `safety.write_replacing` writes a host file whole through an exclusive partial; `HostStamp`,
+  `cmake_cross`'s program and `save_image` use it, and `HostStamp.clear(ctx)` removes a stamp and its
+  partial. A stale partial a killed setup left is taken over, but a symlink or hardlinked partial
+  is refused (`cmake_cross` also refuses a symlink at the program path, where 0.4.0 replaced it).
+- A `<out>.old` left by an interrupted `swap_in` is reported by `leftover_old` and removed by
+  `remove_leftover_old` (and by the next `swap_in`), never by a check.
+- A download on the board says how many files and how big (`downloading N files (S MB) into ...`);
+  the names go to `setup.log`.
+
 ## What changed in 0.4
 
 A `demo.py` written for 0.3.1 keeps working; every name keeps its meaning except where the first
@@ -138,7 +164,7 @@ A patch release; everything 0.3.0 exports keeps its name and meaning.
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.0"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.1"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
