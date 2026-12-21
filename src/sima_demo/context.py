@@ -411,19 +411,31 @@ class Context:
         certificate of its own."""
         from sima_demo.parts import page_port  # parts needs this module
 
+        return self._origin(self._part_machine(), page_port(self))
+
+    def _part_machine(self) -> str:
+        """Where the page's part runs: `localhost` for a host part, else its board's address."""
         page = self.demo.page
-        scheme = "https" if page.cert is not None else "http"
         part = next(part for part in self.demo.parts if part.name == page.part)
-        where = "localhost" if part.where == HOST else self.for_role(part.where).board.address
-        return f"{scheme}://{url_host(where)}:{page_port(self)}"
+        return "localhost" if part.where == HOST else self.for_role(part.where).board.address
+
+    def _origin(self, where: str, port: int) -> str:
+        scheme = "https" if self.demo.page.cert is not None else "http"
+        return f"{scheme}://{url_host(where)}:{port}"
 
     @property
     def page_url(self) -> str | None:
-        """The demo's page (its path when that is not `/`); None for a demo without one."""
+        """The demo's page as a person reaches it (its path when that is not `/`; the page's
+        `host` when it names one); None for a demo without one. The checks of `up` and `status`
+        use `_page_origin`, the part's own machine."""
+        from sima_demo.parts import page_host, page_port  # parts needs this module
+
         if self.demo.page is None:
             return None
         path = self.demo.page.path
-        return self._page_origin + ("" if path == "/" else path)
+        host = page_host(self)
+        origin = self._page_origin if host is None else self._origin(host, page_port(self))
+        return origin + ("" if path == "/" else path)
 
     def page_health(self, instance: str) -> Health | Failing | Starting:
         """What the page's health (`<origin>/api/health`, `state.health`) says to the part

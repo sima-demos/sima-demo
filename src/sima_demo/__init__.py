@@ -4,6 +4,7 @@ from importlib.metadata import version
 
 from sima_demo.context import Context, Host
 from sima_demo.demo import Demo
+from sima_demo.host_parts import container_name
 from sima_demo.parts import (
     HOST,
     Command,
@@ -50,5 +51,6 @@ __all__ = [
     "Tool",
     "ToolContext",
     "Window",
+    "container_name",
     "selftest_check",
 ]

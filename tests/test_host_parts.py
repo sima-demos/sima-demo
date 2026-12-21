@@ -555,3 +555,11 @@ def test_a_part_that_is_no_container_is_refused(tmp_path):
 
     with pytest.raises(ValueError, match="not a container"):
         start_container(ctx, demo.parts[0], INSTANCE, "fp", {})
+
+
+def test_container_name_public():
+    import sima_demo
+
+    assert "container_name" in sima_demo.__all__
+    assert sima_demo.container_name is container_name
+    assert sima_demo.container_name("cats", "web") == "cats-web"

@@ -453,16 +453,28 @@ class Part:
 class Page:
     """The demo's page: served by the part `part` on `port` (a number, or a function of the
     context giving it: `page_port`), at `path`; over HTTPS checked against `cert` (a path in the
-    checkout) when the demo has a certificate of its own."""
+    checkout) when the demo has a certificate of its own. `host` is the host name or address the
+    page is reached at, as `status` and `up` print it, for a page bound to another address than
+    the part's own machine (a function of the context: `0.0.0.0` is reached at
+    `ctx.host_address`); None keeps `localhost` for a host part and the board's address for a
+    board part."""
 
     part: str
     port: int | Callable[[Context], int]
     cert: str | None = None
     path: str = "/"
+    host: str | Callable[[Context], str] | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.port):
             _port(self.port, "the page's port")
+        if self.host is not None and not callable(self.host):
+            try:
+                check_address(self.host, "the page's host")
+            except (BoardError, TypeError) as error:
+                raise ValueError(
+                    f"the page's host is a host name or address, not {self.host!r}"
+                ) from error
         _url_path(self.path, "the page's path")
         if self.cert is not None:
             object.__setattr__(self, "cert", checkout_file(self.cert, "page certificate"))
@@ -519,6 +531,24 @@ def page_port(ctx: Context) -> int:
     except ValueError as error:
         raise StepFailed(str(error)) from error
     return port
+
+
+def page_host(ctx: Context) -> str | None:
+    """The host the demo's page is reached at: its `host`, called when it is a function with the
+    context of the page's part (as for `page_port`), once per context; None when the page names
+    none. What it gives is checked as a value is: StepFailed."""
+    page = ctx.demo.page
+    if page.host is None:
+        return None
+    part = next(part for part in ctx.demo.parts if part.name == page.part)
+    where = ctx if part.where == HOST else ctx.for_role(part.where)
+    host = where.evaluated(page.host, "page's host")
+    try:
+        return check_address(host, "the page's host")
+    except (BoardError, TypeError) as error:
+        raise StepFailed(
+            f"the page's host is a host name or address, not {host!r}: fix it in the demo"
+        ) from error
 
 
 # --- starting, finding and stopping a part's processes --------------------------------------------

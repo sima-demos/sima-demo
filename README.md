@@ -355,7 +355,7 @@ with the signals of its `stop` (`Stop(signals=(("TERM", 30),))`, each a signal a
 then `KILL`; a container with `docker stop -t` of the waits' sum, then it is removed.
 
 A part's `timeout_s`, an `Http`'s `port` and `host`, a `LogLines`' `nodes` and the `Page`'s `port`
-may be functions of the context instead of values, for what the settings decide
+and `host` may be functions of the context instead of values, for what the settings decide
 (`Http(lambda ctx: int(ctx.settings["port"]))`, a node list that leaves out the nodes a setting
 turns off). Each is called once per context, its result checked as a value is; a mistake in it is
 one line naming it (`the demo's part gateway's Http port: KeyError: 'port'`), and `up` meets it
@@ -376,8 +376,13 @@ the up's mark. When a part fails to start or to get ready, or a kept one is not 
 the parts it started in that run, the last first; the kept parts run on and stay recorded. The
 record (`.demo/up.json`) has each part before it starts, so `down` finds whatever did.
 
-The page of a host part is `http://localhost:<port>`; of a board part, the board's address. `status`
-prints, for example:
+The page of a host part is `http://localhost:<port>`; of a board part, the board's address. A page
+that is reached at another name or address (it is bound to `0.0.0.0`, say) says so with
+`Page(part, port, host="viewer.example")`, or `host=` a function of the context
+(`lambda ctx: "localhost" if ctx.settings["bind"] == "127.0.0.1" else ctx.host_address`), checked
+as the other functions of the context are; `status` and `up` print that host, while the checks
+keep asking the part's own machine. A container's name is `sima_demo.container_name(demo, part)`
+(`<demo>-<part>`), for a demo that runs `docker` on it itself. `status` prints, for example:
 
 ```text
 board      sima@192.0.2.68:22

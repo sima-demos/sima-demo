@@ -34,6 +34,7 @@ from sima_demo import (
     Node,
     Page,
     Part,
+    StepFailed,
     Stop,
     lifecycle,
 )
@@ -898,3 +899,56 @@ def test_the_page_and_http_checks_of_an_ipv6_board_put_its_address_in_brackets(t
     [check] = on_board.parts[0].ready
     placed = lifecycle.Placed(on_board.parts[0], ctx, "instance")
     assert placed.http_url(check) == "http://[fe80::2%25eth0]:8091/health"
+
+
+def page_host_demo(host) -> Demo:
+    return Demo(
+        "web",
+        parts=[Part("web", HOST, Command("serve"))],
+        page=Page("web", 8091, path="/ui", host=host),
+        settings={"bind": "127.0.0.1"},
+        steps=[],
+    )
+
+
+def test_page_host_fixed(tmp_path: Path):
+    ctx = make_context(page_host_demo("viewer.example"), tmp_path / "ctx")
+    assert ctx.page_url == "http://viewer.example:8091/ui"
+    v6 = make_context(page_host_demo("fe80::1"), tmp_path / "v6")
+    assert v6.page_url == "http://[fe80::1]:8091/ui"
+
+
+def test_page_host_from_context(tmp_path: Path):
+    def reached_at(ctx):
+        return "localhost" if ctx.settings["bind"] == "127.0.0.1" else ctx.host_address
+
+    demo = page_host_demo(reached_at)
+    loopback = make_context(demo, tmp_path / "loopback")
+    assert loopback.page_url == "http://localhost:8091/ui"
+    everywhere = make_context(demo, tmp_path / "all", settings={"bind": "0.0.0.0"})
+    everywhere.__dict__["host_address"] = HOST_IP  # what the pairing would say
+    assert everywhere.page_url == f"http://{HOST_IP}:8091/ui"
+
+
+def test_page_host_default_unchanged(tmp_path: Path):
+    ctx = make_context(page_host_demo(None), tmp_path / "ctx")
+    assert ctx.page_url == "http://localhost:8091/ui"
+
+
+@pytest.mark.parametrize("host", ["a b", "", 8, "http://x"])
+def test_a_page_host_that_is_no_address_is_refused(host):
+    with pytest.raises(ValueError, match="the page's host"):
+        Page("web", 8091, host=host)
+
+
+@pytest.mark.parametrize("gives", ["", 8, "a b"])
+def test_a_page_host_function_giving_no_address_is_a_demo_bug(tmp_path: Path, gives):
+    ctx = make_context(page_host_demo(lambda ctx: gives), tmp_path / "ctx")
+    with pytest.raises(StepFailed, match="the page's host is a host name or address"):
+        assert ctx.page_url
+
+
+def test_a_page_host_function_that_raises_is_one_line(tmp_path: Path):
+    ctx = make_context(page_host_demo(lambda ctx: ctx.settings["nope"]), tmp_path / "ctx")
+    with pytest.raises(StepFailed, match="the demo's page's host: KeyError"):
+        assert ctx.page_url
