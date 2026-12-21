@@ -341,6 +341,16 @@ class Context:
 
         return HostShell(self.host)
 
+    def step_stamp(self, name: str) -> str | None:
+        """The stamp (a sha256 in hex) that the demo's step `name` last wrote on this role's
+        board, None when the board has none. ValueError for a name no step of the demo has."""
+        from sima_demo.steps.trees import step_stamp  # trees imports this module
+
+        names = [step.name for step in self.demo.steps]
+        if name not in names:
+            raise ValueError(f"the demo has no step {name!r} (steps: {', '.join(names)})")
+        return step_stamp(self, name).read()
+
     @cached_property
     def layout(self) -> Layout:
         """The demo's layout on this role's board: without its checkout there (`checkout=False`)

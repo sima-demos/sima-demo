@@ -867,6 +867,10 @@ old one and swaps it in, so an interrupted build leaves the old output usable.
 | `swap_in(ctx, built, out)` | Puts `built`, made beside `out` on the host, in place of `out` by way of `<out>.old`, which is deleted after (only inside `ctx.host_roots`). |
 | `board_swap_command(ctx, new, out)` | The board command that does the same on the board, inside one of `ctx.board_roots`. |
 
+`ctx.step_stamp(name)` is the stamp the demo's step `name` last wrote on the context's board (None
+when the board has none; `ValueError` for a name the demo has no step of), for a step that puts
+another step's stamp into its own inputs.
+
 For a Docker image of your own, `sima_demo.host_parts.image_label(ctx, image, label)` is the value
 of an image's label on the host (`""` when it has no such label, None when the host does not have
 the image), as `docker_image` reads its stamp.

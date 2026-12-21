@@ -679,3 +679,32 @@ def test_board_trees_of_two_roles_may_use_the_same_path():
     demo_of(a, b, roles=("board", "car"))
     with pytest.raises(ValueError, match="'one' and 'two'"):
         demo_of(a, board_tree("two", "b", "maps", readme="M", role="board"), roles=("board", "car"))
+
+
+def test_ctx_step_stamp_reads_written(tmp_path: Path):
+    step = board_tree("tree", "data/maps", "maps", readme="Maps")
+    make_tree(tmp_path / "checkout" / "data" / "maps")
+    fake = FakeBoard()
+    ctx = context(tmp_path, step, fake)
+    step.fix(ctx)
+    stamp = f"{ROOT}/.stamps/tree.sha256"
+    written = (
+        [c for c in fake.calls if c.input is not None and stamp in c.text][-1]
+        .input.decode()
+        .strip()
+    )
+    fake.on(f"cat -- {stamp}", stdout=written + "\n")
+    assert ctx.step_stamp("tree") == written
+
+
+def test_ctx_step_stamp_missing_none(tmp_path: Path):
+    step = board_tree("tree", "data/maps", "maps", readme="Maps")
+    ctx = context(tmp_path, step)
+    assert ctx.step_stamp("tree") is None
+
+
+def test_ctx_step_stamp_unknown_name(tmp_path: Path):
+    step = board_tree("tree", "data/maps", "maps", readme="Maps")
+    ctx = context(tmp_path, step)
+    with pytest.raises(ValueError, match="other"):
+        ctx.step_stamp("other")
