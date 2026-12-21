@@ -307,6 +307,39 @@ def test_a_leftover_old_outside_the_host_roots_is_refused(tmp_path: Path):
     assert leftover_old(ctx, out) == (f"a leftover {old} from an interrupted setup (0 MB)")
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_swap_in_outside_the_host_roots_moves_nothing(tmp_path: Path, first: bool):
+    """An `out` whose `<out>.old` the host may not delete is refused before any rename, also
+    on a first swap (no `out` yet)."""
+    ctx, _, built = swap_rig(tmp_path)
+    out = tmp_path / "elsewhere" / "out"
+    if not first:
+        out.mkdir(parents=True)
+        (out / "v").write_text("old")
+    renames = []
+    with pytest.raises(UnsafeDelete, match="not strictly inside"):
+        swap_in(ctx, built, out, rename=lambda source, target: renames.append(source))
+    assert renames == [] and (built / "v").read_text() == "new"
+    assert not os.path.lexists(out.with_name("out.old"))
+    assert os.path.lexists(out) is not first
+
+
+def test_a_first_swap_beside_a_symlinked_old_moves_nothing(tmp_path: Path):
+    """No `out` yet, and `<out>.old` a symlink (to a folder in another tmp_path folder): refused
+    before the new output is moved in; the link's target stays."""
+    ctx, out, built = swap_rig(tmp_path)
+    ctx.delete_host(out)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "sentinel").write_text("keep")
+    out.with_name("out.old").symlink_to(elsewhere, target_is_directory=True)
+    renames = []
+    with pytest.raises(UnsafeDelete, match="is a symlink"):
+        swap_in(ctx, built, out, rename=lambda source, target: renames.append(source))
+    assert renames == [] and not os.path.lexists(out) and (built / "v").read_text() == "new"
+    assert (elsewhere / "sentinel").read_text() == "keep"
+
+
 def test_swap_in_removes_leftover_old(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ctx, out = interrupted_swap(tmp_path, monkeypatch)
     old = out.with_name("out.old")

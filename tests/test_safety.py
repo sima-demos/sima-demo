@@ -1,6 +1,7 @@
 """The guarded delete. No test here deletes anything: refusals run on plain strings or against a
 stub remover that only records its calls, and the symlink cases call `check_delete_path` alone."""
 
+import fcntl
 import io
 import os
 import re
@@ -8,6 +9,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -37,6 +39,7 @@ from sima_demo.safety import (
     create_host_partial,
     folders_below,
     guarded_delete,
+    host_file_replacing,
     host_partial,
     remove_host_partial,
     swap_command,
@@ -2097,6 +2100,110 @@ def test_write_replacing_takes_over_a_stale_partial(tmp_path):
     assert target.read_bytes() == b"new"
     assert stat.S_IMODE(target.stat().st_mode) == 0o755 & ~_umask()
     assert [path.name for path in tmp_path.iterdir()] == ["out.bin"]
+
+
+def _in_progress(target: Path) -> str:
+    partial = f"{target}.partial"
+    return re.escape(
+        f"refusing to write {target}: another write to it is in progress (its partial file "
+        f"{partial} is locked): wait for it, or remove {partial} once nothing writes it"
+    )
+
+
+def test_a_second_write_of_the_same_file_is_refused_and_the_first_one_finishes(tmp_path):
+    """Two writes of one file at once (two open file descriptions, as two processes have): the
+    second finds the first one's partial locked and is refused before it empties or writes it;
+    the first one's result is whole."""
+    target = tmp_path / "out.bin"
+    partial = tmp_path / "out.bin.partial"
+    target.write_bytes(b"before")
+    with host_file_replacing(str(target)) as first:
+        first.write(b"the first write's")
+        first.flush()
+        with pytest.raises(UnsafeDelete, match=_in_progress(target)):
+            write_replacing(target, b"second")
+        assert partial.read_bytes() == b"the first write's"
+        assert target.read_bytes() == b"before"
+    assert target.read_bytes() == b"the first write's"
+    assert [path.name for path in tmp_path.iterdir()] == ["out.bin"]
+
+
+WRITE_IN_A_PROCESS = (
+    "import sys; from pathlib import Path; from sima_demo.safety import write_replacing; "
+    "write_replacing(Path(sys.argv[1]), b'second')"
+)
+
+
+def test_a_write_in_another_process_is_refused_while_one_is_in_progress(tmp_path):
+    target = tmp_path / "out.bin"
+    partial = tmp_path / "out.bin.partial"
+    with host_file_replacing(str(target)) as first:
+        first.write(b"the first write's")
+        first.flush()
+        second = subprocess.run(
+            [sys.executable, "-c", WRITE_IN_A_PROCESS, str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert second.returncode == 1
+        assert re.search(_in_progress(target), second.stderr), second.stderr
+        assert partial.read_bytes() == b"the first write's"
+    assert target.read_bytes() == b"the first write's"
+    assert [path.name for path in tmp_path.iterdir()] == ["out.bin"]
+
+
+def test_a_killed_write_leaves_its_partial_free_to_take_over(tmp_path):
+    """A write whose process was killed holds no lock any more (the kernel let go of it): the
+    next write takes its partial over."""
+    target = tmp_path / "out.bin"
+    killed = (
+        "import os, sys; from sima_demo.safety import create_host_partial; "
+        "fd, _ = create_host_partial(sys.argv[1]); os.write(fd, b'cut off, longer than new'); "
+        "os.kill(os.getpid(), 9)"
+    )
+    cut = subprocess.run([sys.executable, "-c", killed, str(target)], check=False)
+    assert cut.returncode == -9
+    assert (tmp_path / "out.bin.partial").read_bytes() == b"cut off, longer than new"
+    write_replacing(target, b"new")
+    assert target.read_bytes() == b"new"
+    assert [path.name for path in tmp_path.iterdir()] == ["out.bin"]
+
+
+def test_a_new_partial_another_write_holds_first_is_refused_and_left(tmp_path, monkeypatch):
+    """Another write takes the new partial over between its creation and this write's lock: this
+    write no longer holds it alone, so it is refused and leaves the file (it is the other's)."""
+    target = tmp_path / "out.bin"
+    partial = tmp_path / "out.bin.partial"
+    target.write_bytes(b"before")
+    real_flock, other = fcntl.flock, []
+
+    def another_write_first(fd: int, operation: int) -> None:
+        if not other:
+            other.append(os.open(partial, os.O_WRONLY))
+            real_flock(other[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", another_write_first)
+    try:
+        with pytest.raises(UnsafeDelete, match=_in_progress(target)):
+            write_replacing(target, b"new")
+        assert partial.exists() and target.read_bytes() == b"before"
+    finally:
+        os.close(other[0])
+
+
+def test_a_partial_whose_lock_came_free_by_its_move_is_not_written(tmp_path):
+    """A write that opened the partial while another write held it gets the lock once that one
+    has moved it over the file: the name no longer holds that file, so it is refused, and the
+    finished file is neither emptied nor written."""
+    target = tmp_path / "out.bin"
+    with host_file_replacing(str(target)) as first:
+        first.write(b"the first write's")
+        late = os.open(f"{target}.partial", os.O_WRONLY)
+    with pytest.raises(UnsafeDelete, match="another write moved or removed its partial file"):
+        safety._claim_partial(late, str(target), 0o644)
+    assert target.read_bytes() == b"the first write's"
 
 
 def test_write_replacing_refuses_a_hardlinked_partial(tmp_path):

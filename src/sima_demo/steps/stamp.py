@@ -136,8 +136,8 @@ class HostStamp:
 
     def write(self, value: str) -> None:
         """Replace the stamp (atomically: a reader sees the old or the new), by `write_replacing`:
-        never through a symlink at the stamp or at its partial file, never over a partial file
-        that is there (`clear` removes one)."""
+        never through a symlink at the stamp or at its partial file. A partial file a cut-off
+        write left is taken over (`clear` removes one too); one another write holds is refused."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_replacing(self.path, (value + "\n").encode())
 
@@ -219,9 +219,13 @@ def swap_in(ctx: Context, built: Path, out: Path, *, rename: Rename = os.rename)
     `<out>.old` beside the new `out`: the step's check reports it (`leftover_old`) and its fix
     removes it (`remove_leftover_old`). `rename` is the test seam for the two renames.
 
+    `<out>.old` must be a path the host may delete (inside `ctx.host_roots`, not a symlink or
+    through one), also on a first swap: else UnsafeDelete before anything is moved.
+
     For a single file the board may be running, use `os.replace` as `cmake_cross` does: it never
     leaves a moment without the file."""
     old = _old(out)
+    ctx._host_delete_path(old)  # refused before the first rename, not after it
     out.parent.mkdir(parents=True, exist_ok=True)
     if os.path.lexists(out):
         remove_leftover_old(ctx, out)
