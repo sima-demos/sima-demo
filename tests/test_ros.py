@@ -35,7 +35,7 @@ from sima_demo.steps.stamp import inputs_hash
 from sima_demo.steps.trees import board_tree
 from sima_demo.testing import Call, FakeBoard, make_context, stub_executables
 
-ROS = "/usr/local/ros2/setup.bash"
+ROS = "/bin/sh"  # a file every test board (a bash on this host) has, as the sources file must exist
 FILES, MSGS, EXTRA = "1" * 64, "2" * 64, "pyneat 2.0.1"
 PROGRESS = "^(Starting >>>|Finished <<<|Failed +<<<|Aborted +<<<) "
 
@@ -239,6 +239,65 @@ def test_depends_on_stamp_change_is_outdated(tmp_path: Path, board: Board):
     assert nodes(depends_on=["msgs", "files"]).check(ctx) is None
 
 
+def sources_context(tmp_path: Path, board: Board, step, *others):
+    demo = Demo(
+        "d",
+        parts=[Part("stack", "board", Command("run"))],
+        steps=[*others, *made_before(), step],
+        checkout=False,
+    )
+    return make_context(demo, tmp_path / "checkout", fake=board.fake)
+
+
+def test_colcon_missing_sources_file_refused(tmp_path: Path, board: Board, monkeypatch):
+    """The sources file is not on the board: a Problem from the check naming the step that
+    makes it (a board folder step whose folder holds it), else plain `setup`; the fix does not
+    start colcon."""
+    made = f"{board.root}/trees/toolchain/setup.bash"
+    step = nodes(sources=[made])
+    built(board)
+    maker = board_tree("toolchain", "devkit", "toolchain", readme="Toolchain")
+    ctx = sources_context(tmp_path, board, step, maker)
+    assert step.check(ctx) == Problem(
+        f"the ROS 2 sources file {made} is not on the board: run ./demo.py setup --only toolchain",
+        "Nodes",
+    )
+    other = nodes(sources=["/nowhere/setup.bash"])
+    assert other.check(sources_context(tmp_path, board, other, maker)) == Problem(
+        "the ROS 2 sources file /nowhere/setup.bash is not on the board: run ./demo.py setup",
+        "Nodes",
+    )
+    runs = recording(monkeypatch, ctx)
+    step.fix(ctx)  # the refusal is part of the board command: colcon is never reached
+    assert "is not on the board: run ./demo.py setup --only toolchain" in runs[0][1]
+
+
+def test_colcon_missing_sources_file_stops_the_board_command(tmp_path: Path):
+    status, calls, stderr, board = board_run(tmp_path, sourced=False)
+    assert status != 0
+    assert "sima-demo: the ROS 2 sources file " in stderr and "run ./demo.py setup" in stderr
+    assert not (Path(board.ws) / "colcon-call").exists() and stamp_on(board) is None
+
+
+def test_colcon_missing_dependency_names_steps(tmp_path: Path, board: Board, monkeypatch):
+    step = nodes()
+    board.stamp("files", FILES)
+    ctx = context(tmp_path, step, board.fake)
+    runs = recording(monkeypatch, ctx)
+    with pytest.raises(StepFailed) as raised:
+        step.fix(ctx)
+    assert str(raised.value) == (
+        "nodes needs msgs, which is not made: run ./demo.py setup --only msgs,nodes"
+    )
+    assert runs == []
+    board.stamps.joinpath("files.sha256").unlink()  # both stamps absent
+    with pytest.raises(StepFailed) as raised:
+        step.fix(ctx)
+    assert str(raised.value) == (
+        "nodes needs files, msgs, which are not made: run ./demo.py setup --only files,msgs,nodes"
+    )
+
+
 def test_a_dependency_without_a_stamp_is_missing_and_stops_the_fix(
     tmp_path: Path, board: Board, monkeypatch
 ):
@@ -253,8 +312,7 @@ def test_a_dependency_without_a_stamp_is_missing_and_stops_the_fix(
     with pytest.raises(StepFailed) as raised:
         step.fix(ctx)
     assert str(raised.value) == (
-        "nodes depends on msgs, which has no stamp on the board: list the step that makes it "
-        "before nodes, then ./demo.py setup again"
+        "nodes needs msgs, which is not made: run ./demo.py setup --only msgs,nodes"
     )
     assert runs == []
 
@@ -587,6 +645,7 @@ def board_run(
     src: bool = True,
     old: bool = False,
     fails: bool = False,
+    sourced: bool = True,
     before: str | None = None,
     during: str | None = None,
 ) -> tuple[int, list[str], str, Board]:
@@ -602,7 +661,8 @@ def board_run(
         Path(board.src).mkdir(parents=True)
     ros = tmp_path / "ros" / "setup.bash"
     ros.parent.mkdir()
-    ros.write_text('SOURCED="${SOURCED}ros "\n')
+    if sourced:
+        ros.write_text('SOURCED="${SOURCED}ros "\n')
     underlay = Path(board.msgs) / "install" / "local_setup.bash"
     underlay.parent.mkdir(parents=True)
     underlay.write_text('SOURCED="${SOURCED}msgs"; export SOURCED\n')

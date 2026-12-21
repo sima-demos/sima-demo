@@ -39,6 +39,7 @@ from sima_demo.steps.stamp import board_path, inputs_hash
 from sima_demo.steps.trees import (
     NAME,
     BoardFolder,
+    _inside,
     demo_board_path,
     given_board_path,
     root_missing,
@@ -53,6 +54,7 @@ PROGRESS = "^(Starting >>>|Finished <<<|Failed +<<<|Aborted +<<<) "  # colcon's 
 SETUP = "install/local_setup.bash"  # in a workspace: what makes its packages usable
 STAMP = "stamp:"  # the key of a stamp's line in the check's read: `stamp:<name>=<value>`
 INSTALLED = "installed"  # its key for the workspace's install
+SOURCE = "source:"  # the key of a sources file that is there: `source:<index>=yes`
 NOT_ONE_LINE = "\n\r\0"  # what a comment line of the script cannot hold
 
 
@@ -192,9 +194,9 @@ class _ColconBuild(BoardFolder):
 
     def _read(
         self, ctx: Context, names: Sequence[str], out: str | None = None
-    ) -> tuple[dict[str, str | None], bool]:
+    ) -> tuple[dict[str, str | None], bool, list[str]]:
         """The stamps of the steps `names` (None for one that is not there) and, with `out`,
-        whether its install is there: one ssh call."""
+        whether its install is there and which of the `sources` files are not: one ssh call."""
         q = shlex.quote
         read = [
             f"printf '{STAMP}%s=%s\\n' {q(name)} {_first_line(_stamp_file(ctx, name))}"
@@ -202,9 +204,41 @@ class _ColconBuild(BoardFolder):
         ]
         if out is not None:
             read.append(f"if [ -f {q(f'{out}/{SETUP}')} ]; then echo {INSTALLED}=yes; fi")
+            read += [
+                f"if [ -f {q(path)} ]; then echo {SOURCE}{index}=yes; fi"
+                for index, path in enumerate(self.sources)
+            ]
         found = key_values(ctx.remote.run("; ".join(read)).stdout)
         stamps = {name: found.get(f"{STAMP}{name}") or None for name in names}
-        return stamps, found.get(INSTALLED) == "yes"
+        absent = [
+            path for index, path in enumerate(self.sources) if f"{SOURCE}{index}" not in found
+        ]
+        return stamps, found.get(INSTALLED) == "yes", absent if out is not None else []
+
+    def _sources_missing(self, ctx: Context, path: str) -> str:
+        """What is wrong with the sources file `path` and what to do: the steps of the demo that
+        make it (board folder steps whose folder is the file or holds it), else plain setup."""
+        makers = []
+        for step in ctx.demo.steps:
+            if isinstance(step, BoardFolder) and step is not self:
+                try:
+                    folder = demo_board_path(ctx, step.board_path)[0]
+                except UnsafeDelete:
+                    continue
+                if _inside(path, folder):
+                    makers.append(step.name)
+        only = f" --only {','.join(makers)}" if makers else ""
+        return f"the ROS 2 sources file {path} is not on the board: run ./demo.py setup{only}"
+
+    def _needs(self, ctx: Context, missing: Sequence[str]) -> str:
+        """The message of a build that lacks the stamps of `missing`, steps of its `depends_on`."""
+        are = "is" if len(missing) == 1 else "are"
+        wanted = {*missing, self.name}
+        only = ",".join(step.name for step in ctx.demo.steps if step.name in wanted)
+        return (
+            f"{self.name} needs {', '.join(missing)}, which {are} not made: "
+            f"run ./demo.py setup --only {only}"
+        )
 
     def _value(self, stamps: Mapping[str, str | None], extra: str | None, build: str) -> str:
         inputs = {
@@ -231,9 +265,11 @@ class _ColconBuild(BoardFolder):
         try:
             out, _, _, build = self._build(ctx)
             extra = self._extra(ctx)
-            stamps, installed = self._read(ctx, (self.name, *self.depends_on), out)
+            stamps, installed, absent = self._read(ctx, (self.name, *self.depends_on), out)
         except UnsafeDelete as error:
             raise StepFailed(str(error)) from error
+        if absent:
+            return Problem(self._sources_missing(ctx, absent[0]), self.readme)
         if missing := self._missing(stamps):
             names, has, _ = _some(missing)
             return Problem(
@@ -258,12 +294,7 @@ class _ColconBuild(BoardFolder):
         extra = self._extra(ctx)
         stamps = self._read(ctx, self.depends_on)[0] if self.depends_on else {}
         if missing := self._missing(stamps):
-            names, has, them = _some(missing)
-            steps = "step that makes it" if them == "it" else "steps that make them"
-            raise StepFailed(
-                f"{self.name} depends on {names}, which {has} no stamp on the board: list the "
-                f"{steps} before {self.name}, then ./demo.py setup again"
-            )
+            raise StepFailed(self._needs(ctx, missing))
         value = self._value(stamps, extra, build)
         stamp = self._stamp(ctx)
         unchanged = [self._unchanged(ctx, name, stamps[name]) for name in self.depends_on]
@@ -271,11 +302,17 @@ class _ColconBuild(BoardFolder):
             f"sima-demo: {src} is not on the board: copy the sources there in a step before "
             f"{self.name}"
         )
+        present = [
+            f"{{ [ -f {shlex.quote(path)} ] || {{ "
+            f"{refusal('sima-demo: ' + self._sources_missing(ctx, path))}; }}; }}"
+            for path in self.sources
+        ]
         chain = [
             stamp.remove_command(),  # a run stopped anywhere builds again
             *root_present(root, root_missing(ctx, root)),
             *folders_below(root, out),
             f"{{ [ -d {shlex.quote(src)} ] || {{ {absent}; }}; }}",
+            *present,
             *unchanged,
             build,
             *unchanged,  # a dependency rebuilt meanwhile: this build is of neither
