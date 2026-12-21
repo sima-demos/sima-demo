@@ -55,20 +55,28 @@ A `demo.py` written for 0.4.0 keeps working; every name keeps its meaning. New n
   board `Context` the verbs would use when it asks (see "Tools"). `make_tool_context` is its test
   helper.
 - `setup --check` lists a board error in one step's check as that step's problem and goes on with
-  the next steps (it stopped before), and a demo callable that fails in a check is listed the same
-  way.
-- A `Page` can name the host it is reached at (`host=`, a value or a function of the context);
-  `container_name(demo, part)` is public.
+  the next steps (it stopped before), as 0.4.0 already did for a ready-made step's demo callable
+  that fails in its check.
+- A `Page` can name the host it is reached at (`host=`, a value or a function of the context,
+  which `up` calls before it starts anything, as it does the port's); `container_name(demo, part)`
+  is public.
 - `Context.step_stamp(name)` reads another step's stamp without knowing the board layout.
-- `ros.colcon_build` says which `setup` to run when its sources or dependencies are missing.
+- `ros.colcon_build` says which `setup` to run when its sources or dependencies are missing, in its
+  check as in its fix.
 - `steps.wrapped(step, check=, fix=)` puts the demo's own check or fix around a library step and
-  keeps its kind; `steps.kind_of` finds the library step inside.
-- `safety.write_replacing` writes a host file whole through an exclusive partial; `HostStamp`,
-  `cmake_cross`'s program and `save_image` use it, and `HostStamp.clear(ctx)` removes a stamp and its
-  partial. A stale partial a killed setup left is taken over, but a symlink or hardlinked partial
-  is refused (`cmake_cross` also refuses a symlink at the program path, where 0.4.0 replaced it).
+  keeps its kind (in `status_parts` too); `steps.kind_of` finds the library step inside. A `fix`
+  around a step that only reports is refused.
+- `safety.write_replacing` writes a host file whole through `<file>.partial`, which the write holds
+  alone (an exclusive `flock`): a second write of the same file at the same time is refused, and
+  the first one finishes. `HostStamp` and `cmake_cross`'s program are written with it, and
+  `HostStamp.clear(ctx)` removes a stamp and its partial. A partial a killed setup left is taken
+  over, but a symlink or hardlinked partial is refused (`cmake_cross` also refuses a symlink at the
+  program path, where 0.4.0 replaced it). `save_image` writes through the same partial and refuses
+  any partial that is there already beside the file you named.
 - A `<out>.old` left by an interrupted `swap_in` is reported by `leftover_old` and removed by
-  `remove_leftover_old` (and by the next `swap_in`), never by a check.
+  `remove_leftover_old` (and by the next `swap_in`), never by a check. `swap_in` refuses a
+  symlinked `<out>.old`, and an `out` outside `ctx.host_roots`, before it moves anything, a first
+  swap included.
 - A download on the board says how many files and how big (`downloading N files (S MB) into ...`);
   the names go to `setup.log`.
 
@@ -800,16 +808,16 @@ The `ctx` a step gets has:
 (`steps.downloads.Pinned(url, sha256, size=None, name=None)`, `https://` only, or
 `steps.downloads.read_pins(path)` for a file of lines `url sha256 [size]`; a name is letters,
 digits, `.`, `_`, `+`, `~` and `-`, the URL's `%2b` and `%7e` decoded, so quote a returned path
-in a command) and returns each file's
-name with its path on the board, in `folder` (relative to the demo's board folder, or in one of
-its `board_folders`), each verified, with a sidecar `<name>.sha256` (its sum and size) beside
-it. A file lies in a folder of its own sha256, `<folder>/<sha256>/<name>`, so two checkouts
-pinning one name with different sums into one absolute folder never replace each other's file
-(the returned path keeps the file's own name, a `.deb` stays `.deb`). A board with internet
-downloads what is missing itself (with curl), saying `downloading N files (S MB) into <folder> on
-the board` (S from the pinned sizes) and writing their names to `setup.log`; for a board marked
-`offline` the host downloads it
-into `.demo/board-downloads/<sha256>/<name>` (kept for the next board) and copies it over, which
+in a command) and returns each file's name with its path on the board, in `folder` (relative to
+the demo's board folder, or in one of its `board_folders`), each verified, with a sidecar
+`<name>.sha256` (its sum and size) beside it. A file lies in a folder of its own sha256,
+`<folder>/<sha256>/<name>`, so two checkouts pinning one name with different sums into one
+absolute folder never replace each other's file (the returned path keeps the file's own name, a
+`.deb` stays `.deb`). A board with internet downloads what is missing itself (with curl), saying
+`downloading N files (S MB) into <folder> on the board` and writing their names to `setup.log`.
+S is the sum of the pinned sizes: `at least S MB` when some files have no size, and no size at
+all when none has one. For a board marked `offline` the host downloads them into
+`.demo/board-downloads/<sha256>/<name>` (kept for the next board) and copies them over, which
 needs GNU tar on the host.
 
 `ctx.run_long(name, script, progress=None, poll_s=10, unreachable_s=600)` runs a bash text on the
@@ -862,7 +870,7 @@ Ready-made steps, in `sima_demo.steps`:
 | `debs.debs_installed(name, debs, packages=, hold=(), archive=(), readme=, role=None, in_up="check")` | Pinned `.deb` files (a list of `downloads.Pinned`, or a function of the context giving one) are installed with apt: each package of `packages` in exactly its version (held or not), each one of `hold` held (`apt-mark showhold`). The fix fetches the files (`ctx.fetch_to_board`) and runs `sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades --allow-change-held-packages -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o DPkg::Lock::Timeout=300 <files>` and `sudo -n apt-mark hold <hold>` as a long board command named after the step (`ctx.run_long`; no part may have that name). apt takes what the files depend on from the board's package sources, and `--allow-change-held-packages` lets it change any held package, not only the step's own. `archive` names packages (Debian package names, not in `packages`) installed from the board's Debian archive in any version: each must be installed (`dpkg-query` status `ii` or `hi`), else the check reports it missing; the fix, for the missing ones only, adds `sudo -n apt-get update` and `sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends <the same three -o options> <names>` after the files. An offline board (`offline = true` in the boards file) with archive packages missing fails with the names to install by hand. When the board user has no sudo without a password, it fails with the commands to run on the board by hand. `up` only checks it unless `in_up="fix"`. |
 | `debs.debs_unpacked(name, debs, into, readme=, board_links=False, cmake_paths=False, board_libs=None, role=None, in_up="check")` | Pinned `.deb` files are unpacked into the board folder `into` without sudo (a sysroot), in their order, by a long board command named after the step that makes `<into>.new` afresh, fills it, swaps it in and writes the stamp last (so a run the next setup collects is finished whole): `dpkg-deb --fsys-tarfile` into the tarfile of the board's `python3`, which must have `os.path.ALLOW_MISSING` (3.12.11, 3.13.4 or later), absolute symlinks made relative to the same path in the folder, setuid and setgid bits and device files left out, the absolute variables of pkg-config files (`prefix=/usr`, `libdir = /usr/lib/...`) rewritten to `into`. For building on the board itself, three options lay the folder out in `.new` before the swap: `board_links=True` points a symlink whose target the folder lacks (not even as a link) but the board's `/` has at the board's file (a -dev package's `libfoo.so -> libfoo.so.1`, whose runtime package the board has installed); `cmake_paths=True` rewrites an absolute `/usr` path in its CMake files (`*.cmake`) to lie in `into` where the folder has that path (paths only the board has, and relative ones, stay); `board_libs="/usr/lib/aarch64-linux-gnu"` (an absolute board folder) links each file there (its subfolders too, its `cmake/` not) the folder lacks into the same place in it (configs that look for their files next to themselves). The links they make point into the folder or at the board's files, never elsewhere. Stamped by one hash of the files' sorted sha256s, of the unpacking script and of the options (so changing one unpacks again). A sima-demo release that changes the unpacking script unpacks every such folder again once: upgrading to 0.4 does. `into` is a board path as `board_tree` takes it. A package that would write out of the folder (through a symlink, a hard link, its names or a path too long to resolve), or at a path that is a symlink already, is refused. `up` only checks it unless `in_up="fix"`. |
 | `tarballs.tarballs_unpacked(name, pins, into, folder_of=<name up to .tar>, strip=1, readme=, role=None, in_up="check")` | Pinned source tarballs (a list of `downloads.Pinned`, or a function of the context giving one; a GitHub archive of a commit, say) are unpacked on the board, each into its own folder `<into>/<folder_of(pin)>` (one folder name or several joined by `/`; no two meeting; default: the file's name up to `.tar`, the commit of `<commit>.tar.gz`), the first `strip` parts of each member's name dropped (with the default 1, a GitHub archive's top folder `<repository>-<commit>/`; a member with nothing left is left out). The fix fetches them (`ctx.fetch_to_board`) and runs a long board command named after the step that makes `<into>.new` afresh with each tarball's folder, unpacks each (tarfile in the board's `python3`, through the filter `debs_unpacked` uses: nothing written out of its folder, through a symlink, a hard link, its names or a path too long to resolve, nor at a path that is a symlink already; absolute symlinks made relative to the same path in its folder; setuid and setgid bits and device files left out), swaps it in and writes the stamp last. Stamped by one hash of each tarball's sha256 with its folder (their order does not count) and of `strip`, not of the unpacking script: a later sima-demo whose extraction differs leaves folders already unpacked as they are until a pin, folder or `strip` changes (so a change to it never unpacks every source tree again). `into` is a board path as `board_tree` takes it. A `colcon_build` names it in `depends_on` to build the sources again when they change. `up` only checks it unless `in_up="fix"`. |
-| `ros.colcon_build(name, src, ws, sources=, underlays=(), depends_on=(), packages_up_to=(), workers=None, cmake_args=(), extra_stamp=None, readme=, role=None, in_up="check")` | The ROS 2 packages in the board folder `src` (usually a `board_tree`'s or a `tarballs_unpacked`'s) are built with `colcon build` into the workspace `ws` on the board, in place (colcon keeps what it built before). Stamped by one hash of the stamps of the steps in `depends_on` (the source tree's `board_tree` or `tarballs_unpacked`, the steps that build the `underlays`: board folder steps of the same board listed before it), of `extra_stamp(ctx)` (a value of the host's, such as a library version the build depends on) and of the build command. The fix is a long board command named after the step that sources `sources` (absolute setup files on the board, such as ROS 2's own `setup.bash`; required, as where ROS 2 lies differs between boards) and each underlay's `install/local_setup.bash`, runs colcon (`--packages-up-to`, `--parallel-workers` and, last, `--cmake-args <cmake_args>` when given, such as `-DBUILD_TESTING=OFF`; the arguments are part of the build command, so changing them builds again; none may start with `--`, which colcon would read as its own) and writes the stamp only when colcon succeeded and the stamps it depends on did not change meanwhile; setup prints colcon's `Starting`, `Finished`, `Failed` and `Aborted` lines. `src`, `ws` and the underlays are board paths as `board_tree` takes them; the workspace may not meet another board folder step's folder. A `sources` file that is not on the board is a problem (and the fix refuses before colcon starts) naming the step of the demo whose board folder holds it (`run ./demo.py setup --only <step>`), else `run ./demo.py setup`; a dependency without a stamp stops the fix with `<step> needs <dependency>, which is not made: run ./demo.py setup --only <dependency>,<step>`. `up` only checks it unless `in_up="fix"`. |
+| `ros.colcon_build(name, src, ws, sources=, underlays=(), depends_on=(), packages_up_to=(), workers=None, cmake_args=(), extra_stamp=None, readme=, role=None, in_up="check")` | The ROS 2 packages in the board folder `src` (usually a `board_tree`'s or a `tarballs_unpacked`'s) are built with `colcon build` into the workspace `ws` on the board, in place (colcon keeps what it built before). Stamped by one hash of the stamps of the steps in `depends_on` (the source tree's `board_tree` or `tarballs_unpacked`, the steps that build the `underlays`: board folder steps of the same board listed before it), of `extra_stamp(ctx)` (a value of the host's, such as a library version the build depends on) and of the build command. The fix is a long board command named after the step that sources `sources` (absolute setup files on the board, such as ROS 2's own `setup.bash`; required, as where ROS 2 lies differs between boards) and each underlay's `install/local_setup.bash`, runs colcon (`--packages-up-to`, `--parallel-workers` and, last, `--cmake-args <cmake_args>` when given, such as `-DBUILD_TESTING=OFF`; the arguments are part of the build command, so changing them builds again; none may start with `--`, which colcon would read as its own) and writes the stamp only when colcon succeeded and the stamps it depends on did not change meanwhile; setup prints colcon's `Starting`, `Finished`, `Failed` and `Aborted` lines. `src`, `ws` and the underlays are board paths as `board_tree` takes them; the workspace may not meet another board folder step's folder. A `sources` file that is not on the board is a problem (and the fix refuses before colcon starts) naming the step of the demo whose board folder holds it (`run ./demo.py setup --only <step>`), else `run ./demo.py setup`; a dependency without a stamp is a problem of the check (`<ws> cannot be built yet: <dependency>, which it depends on, has no stamp on the board: run ./demo.py setup --only <dependency>,<step>`) and stops the fix with `<step> needs <dependency>, which is not made: run ./demo.py setup --only <dependency>,<step>`. `up` only checks it unless `in_up="fix"`. |
 | `docker.docker_image(name, tag, dockerfile=, context=".", inputs=, build_args=None, unhashed_args=(), skip=("node_modules", "dist", ".angular", "__pycache__"), readme=, optional=False, in_up="check", progress=None)` | The Docker image `tag` is on the host, built from `dockerfile` with the build context `context` (paths in the checkout, which they may not leave), and built again when the hash of its inputs differs from the image's label `sima-demo.inputs`: the Dockerfile, `inputs` (files and folders; `skip` names are left out of folders) and `build_args` but those `unhashed_args` names (each must be one of them: a number of parallel jobs, say, which is passed to the build but changing it alone builds nothing again). `tag` and `build_args` may be functions of the context. `progress` (a regex) prints the build's output lines it matches as they come (BuildKit's steps: `progress=r"^#\d+ \["`); one that is not a regex is refused when the step is made. `step.wanted(ctx)` is the hash the image's label must carry (StepFailed when the checkout lacks an input). The context's contents count only through `inputs`, so they must cover everything the Dockerfile copies. A step of the host; without Docker it fails with exit 6. Build arguments show in `ps` and in setup.log: settings, never secrets. `up` only checks it unless `in_up="fix"`. `docker.save_image(ctx, step, path)` and `docker.load_image(ctx, step, path)` carry the image to a machine that cannot build it (below). |
 
 `docker.save_image(ctx, step, path)` writes the image of the `docker_image` step `step` to the
@@ -885,7 +893,9 @@ command of its own.
 
 `steps.wrapped(step, check=None, fix=None)` puts the demo's own check or fix around a step, a
 ready-made one included. Each is a function of the context and `step`; None keeps the step's own.
-It runs code before or after `step.check(ctx)` or `step.fix(ctx)`, or instead of it:
+It runs code before or after `step.check(ctx)` or `step.fix(ctx)`, or instead of it. A `fix` for a
+step that only reports (`fixable` False, such as `pairing()`) is refused with `ValueError`, as
+setup never fixes one:
 
 ```python
 from pathlib import Path
@@ -949,10 +959,10 @@ The wrapped step has `step`'s `name`, `readme`, `fixable`, `in_up`, `optional`, 
 does for the wrapped one as for `step`: a wrapped `board_tree` is still a board folder step (the
 checks of meeting folders and of `depends_on` when the Demo is made, the refusal of a checkout seen
 over nfs), a wrapped `checkout()` keeps its `setup --check` detail, a wrapped `insight` its status
-line, and `save_image` and `load_image` take a wrapped `docker_image`. `steps.kind_of(step)` gives
-the step whose type says what a step is (a wrapped one's innermost step): read a ready-made step's
-own attributes or methods (`wanted`, say) through it. Steps may be wrapped more than once; the
-outer function gets the inner wrapped step.
+line (also when it is given in `status_parts`), and `save_image` and `load_image` take a wrapped
+`docker_image`. `steps.kind_of(step)` gives the step whose type says what a step is (a wrapped
+one's innermost step): read a ready-made step's own attributes or methods (`wanted`, say) through
+it. Steps may be wrapped more than once; the outer function gets the inner wrapped step.
 
 An exception a function raises that the library does not know (a KeyError, say) fails the step
 in one line, `the demo's check of tools: KeyError: 'rate'`. The errors the library knows pass as
@@ -974,9 +984,9 @@ old one and swaps it in, so an interrupted build leaves the old output usable.
 | `tree_hash(root, skip=("__pycache__",))` | A tree's hash: its paths, modes, contents and symlinks by target, without the `skip` names. |
 | `hash_files(folder, paths)`, `sha256_of(path)` | A set of files' hash (paths relative to `folder`, missing files left out), one file's sha256. |
 | `HostStamp(path)` | A stamp file on the host: `read()` (None when there is none), `write(value)` (atomic, by `write_replacing`), and `clear(ctx)`, which deletes the stamp and a partial file a cut-off write left (only inside `ctx.host_roots`, never through a symlink): call it in a fix before building, so a failed or killed build builds again. |
-| `sima_demo.safety.write_replacing(path, data, mode=0o644)` | Writes `data` (bytes, or a binary stream read to its end) to the host file `path` whole: into `<path>.partial`, a new file (created with `mode` less the umask), flushed to disk and moved over `path`, so a reader sees the old file or the new one. A failed write leaves `path` as it was, removes the partial file only if it is still the one this write made, and raises its own error (a failed cleanup is a note on it). A partial file that is there already (one a killed write left) is taken over when it is a regular file of this user with no other hard link: emptied and written anew. A symlink at `path` or at its partial file is refused (`UnsafeDelete`, naming it), as is any other partial file (a folder, a hard-linked file, another user's). |
+| `sima_demo.safety.write_replacing(path, data, mode=0o644)` | Writes `data` (bytes, or a binary stream read to its end) to the host file `path` whole: into `<path>.partial`, a new file (created with `mode` less the umask) that the write holds alone (an exclusive `flock`, until it is moved or removed), flushed to disk and moved over `path`, so a reader sees the old file or the new one. A failed write leaves `path` as it was, removes the partial file only if it is still the one this write holds, and raises its own error (a failed cleanup is a note on it). A partial file that is there already (one a killed write left: the kernel let go of its lock) is taken over when no other write holds it and it is a regular file of this user with no other hard link: emptied and written anew. One that another write holds is refused (`UnsafeDelete`: `another write to it is in progress`), so of two writes of one file at the same time the second fails and the first one finishes. A symlink at `path` or at its partial file is refused (`UnsafeDelete`, naming it), as is any other partial file (a folder, a hard-linked file, another user's). |
 | `BoardStamp(ctx, path)` | A stamp file on the board, in a folder inside one of `ctx.board_roots` (not in the root itself): `read()`, `write(value)`, and `write_command(value)` and `remove_command()` for a board script that writes it itself. A write removes a stale partial file first and never writes through a symlink. |
-| `swap_in(ctx, built, out)` | Puts `built`, made beside `out` on the host, in place of `out` by way of `<out>.old`, which is deleted after (only inside `ctx.host_roots`, never a symlink); a `<out>.old` an interrupted swap left is deleted first. |
+| `swap_in(ctx, built, out)` | Puts `built`, made beside `out` on the host, in place of `out` by way of `<out>.old`, which is deleted after (only inside `ctx.host_roots`, never a symlink); a `<out>.old` an interrupted swap left is deleted first. An `out` whose `<out>.old` the host may not delete (outside `ctx.host_roots`, a symlink) is refused (`UnsafeDelete`) before anything moves, also on a first swap. |
 | `leftover_old(ctx, out)`, `remove_leftover_old(ctx, out)` | For a step that builds `out` with `swap_in`: a swap stopped after `out` was in place leaves `<out>.old`, a whole copy of the old output. While `out` is current, its check returns `leftover_old`'s message as its problem (`a leftover data/record.old from an interrupted setup (2048 MB)`; None when there is none), and its fix calls `remove_leftover_old`, which deletes only `<out>.old` (only inside `ctx.host_roots`, never a symlink: `UnsafeDelete` otherwise) and leaves `out` as it is. |
 | `board_swap_command(ctx, new, out)` | The board command that does the same on the board, inside one of `ctx.board_roots`. |
 
@@ -1025,10 +1035,9 @@ fresh build tree in `.demo/cmake/trees/<target>` (CMake keeps the environment of
 configure), with as many jobs as the host has CPUs, and replaces the program only once it is
 built, so a failed build leaves the last one and builds again next time. The program is written
 by `write_replacing` (through `<program>.partial`, with the built file's mode), so a symlink at
-either name is refused, and a partial file a killed setup left is taken over. `build_dir` is a folder of the checkout outside `.demo` and outside the
-source folder.
-The CMakeLists.txt leaves the program's output folder to the step (no
-`RUNTIME_OUTPUT_DIRECTORY` of its own):
+either name is refused, and a partial file a killed setup left is taken over. `build_dir` is a
+folder of the checkout outside `.demo` and outside the source folder. The CMakeLists.txt leaves the
+program's output folder to the step (no `RUNTIME_OUTPUT_DIRECTORY` of its own):
 
 ```cmake
 cmake_minimum_required(VERSION 3.16)
