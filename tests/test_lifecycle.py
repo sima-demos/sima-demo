@@ -745,6 +745,32 @@ def test_a_check_that_fails_is_listed_as_a_problem(world: World):
     ]
 
 
+def test_check_board_error_is_the_steps_problem(world: World):
+    demo, _ = make_demo(world)
+    seen: list[str] = []
+
+    def passes(name: str):
+        def check(ctx: Context) -> None:
+            seen.append(name)
+
+        return check
+
+    def no_host_address(ctx: Context) -> None:
+        raise BoardError("no host address")
+
+    demo.step("a", readme="Odd", fixable=False).check(passes("a"))
+    demo.step("b", readme="Odd", fixable=False).check(no_host_address)
+    demo.step("c", readme="Odd", fixable=False).check(passes("c"))
+    result = world.run(demo, "setup", "--check")
+    assert result.code == 1
+    assert seen == ["a", "c"]
+    assert result.lines[-3:] == [
+        "  ok        a",
+        "  missing   b: b could not be checked: no host address [README.md, Requirements: Odd]",
+        "  ok        c",
+    ]
+
+
 def test_setup_log_has_each_run_and_what_its_fixes_did(world: World):
     demo, parts = make_demo(world)
     parts.download_fails = True

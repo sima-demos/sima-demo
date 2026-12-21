@@ -957,7 +957,7 @@ class _Session:
             if str(error) == NOT_CHECKED:
                 return _NotChecked(NOT_CHECKED, "Pairing")
             return _Unanswered(str(error), "Pairing")
-        except (CommandFailed, StepFailed, OSError) as error:
+        except (BoardError, CommandFailed, StepFailed, OSError) as error:
             readme = getattr(step, "readme", None) or step.name
             return Problem(f"{step.name} could not be checked: {error}", readme)
 
