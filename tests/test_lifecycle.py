@@ -7,6 +7,7 @@ the code sleeps) and deletes go to a stub that only records them.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import io
 import json
@@ -2631,6 +2632,30 @@ def test_logs_app_does_not_follow_a_symlink_in_the_app_s_folder(world: World, li
     result = world.run(demo, "logs", "app")
     assert result.code == 1 and "root's secret" not in result.out
     assert "cannot read the app log" in result.err
+
+
+def test_logs_app_reads_a_log_under_an_nfs_lease(world: World, monkeypatch: pytest.MonkeyPatch):
+    """In nfs mode the board writes the log over NFS, and the host's NFS server may hold a lease
+    on it: a non-blocking open then fails with EAGAIN (2026-12-22, the first `logs` after `up`),
+    where a blocking one waits the moment the recall takes."""
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    logs = app_folder(world) / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "app.log").write_text("started\n")
+    real_open = os.open
+
+    def leased(path, flags, *args, **kwargs):
+        if str(path).endswith("app.log") or str(path).startswith("/proc/self/fd/"):
+            if flags & os.O_NONBLOCK:
+                raise BlockingIOError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", leased)
+    result = world.run(demo, "logs", "app")
+    assert result.code == 0, result.err
+    assert result.out == "started\n"
 
 
 def test_status_logs_and_down_of_an_up_before_the_app_s_folder_use_its_record(world: World):

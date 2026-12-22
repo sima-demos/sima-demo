@@ -449,12 +449,17 @@ def _ended(placed: Placed) -> None:
 def tail(path: Path, lines: int, part: str) -> str:
     """The last `lines` lines of the log `path`, a plain file read without following a symlink
     at it or its folder and without waiting on a pipe: the app's folder may belong to the board
-    user."""
+    user.
+
+    The log is first opened as a path only (`O_PATH`), which follows no symlink, opens no pipe and
+    reads nothing, and it is read only once that says it is a plain file, through that very file
+    (`/proc/self/fd`). The read open does not use `O_NONBLOCK`: in nfs mode the board writes the
+    log over NFS, and the host's NFS server may hold a delegation on it, a lease, which makes a
+    non-blocking open fail with EAGAIN instead of waiting the moment it takes to recall it."""
     try:
         folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            log = os.open(path.name, flags, dir_fd=folder)
+            handle = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
         finally:
             os.close(folder)
     except FileNotFoundError:
@@ -463,7 +468,14 @@ def tail(path: Path, lines: int, part: str) -> str:
         raise Failed(
             f"cannot read the {part} log {path}: {os_reason(error)} (a symlink is not followed)"
         ) from None
-    with open(log, errors="replace") as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
             raise Failed(f"cannot read the {part} log {path}: it is no plain file")
+        try:
+            log = os.open(f"/proc/self/fd/{handle}", os.O_RDONLY | os.O_NOCTTY)
+        except OSError as error:
+            raise Failed(f"cannot read the {part} log {path}: {os_reason(error)}") from None
+    finally:
+        os.close(handle)
+    with open(log, errors="replace") as file:
         return "".join(deque(file, maxlen=lines))
