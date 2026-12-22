@@ -46,6 +46,14 @@ On the board, the library's own commands need:
 Nothing is installed on the board for the library: the board-side base needs only the board's
 Python.
 
+## What changed in 0.4.3
+
+- A board that refuses this machine's ssh key says so in every verb, not only in the pairing
+  step: `status`, `logs`, `down`, a copy that breaks off and every step after pairing add "this
+  machine's ssh key is not on the board: ./demo.py setup --install-key-with-default-login installs
+  it with the board's factory login". Only ssh's own refusal of the key adds it; a board that does
+  not answer at all, or whose host key changed, does not.
+
 ## What changed in 0.4.2
 
 A `demo.py` written for 0.4.1 keeps working; every name keeps its meaning. New names only add.
@@ -189,7 +197,7 @@ A patch release; everything 0.3.0 exports keeps its name and meaning.
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.2"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.3"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
