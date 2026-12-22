@@ -46,6 +46,23 @@ On the board, the library's own commands need:
 Nothing is installed on the board for the library: the board-side base needs only the board's
 Python.
 
+## What changed in 0.4.2
+
+A `demo.py` written for 0.4.1 keeps working; every name keeps its meaning. New names only add.
+
+- **`--install-key-with-default-login`** (`setup`, `up`): a board that does not take this
+  machine's ssh key (a new DevKit, a customer's) gets it, with one login as its factory user and
+  password; see [Boards](#boards). Every other ssh call still uses the key alone.
+- The `node` step unpacks Node's `.tar.xz` with Python's own `tarfile`, so the host needs no `xz`
+  program (the Neat SDK container has none, and setup stopped there); members that would land
+  outside the folder or link out of it are refused.
+- `logs` reads a log the board writes over NFS (nfs mode) on the first try: it read it with
+  `O_NONBLOCK`, which an NFS server's lease on the file failed with "Resource temporarily
+  unavailable" until the next call. Symlinks and pipes are still refused.
+- A step may carry `fixable_for(ctx)` (whether setup fixes it in this run) and
+  `answers_the_board` (its fix can make a board that did not answer answer); see
+  [Writing a step](#writing-a-step).
+
 ## What changed in 0.4.1
 
 A `demo.py` written for 0.4.0 keeps working; every name keeps its meaning. New names only add.
@@ -172,7 +189,7 @@ A patch release; everything 0.3.0 exports keeps its name and meaning.
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.1"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.2"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
@@ -547,6 +564,16 @@ Any other key in a board entry is refused, naming the file.
 
 Up on another board or setup than the running one is refused: `down` first.
 
+The library reaches every board over ssh with a key (`BatchMode=yes`) and never with a password. A
+board that does not take this machine's key answers "Permission denied", and the pairing step
+says so. `setup` or `up` with `--install-key-with-default-login` then logs in once as the DevKit's
+factory user (`sima`) with its factory password and appends this machine's public key (the first
+of `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`; ssh-keygen makes an ed25519 key when there is none)
+to the board user's `authorized_keys`, as `ssh-copy-id` does. The password goes to ssh through
+`SSH_ASKPASS`, never to setup.log; a board seen for the first time is accepted, one whose host key
+changed is refused. A board whose user is not `sima`, or whose password was changed, says so: put
+the key there yourself (`ssh-copy-id`).
+
 ## Setups
 
 A demo whose boards come in fixed combinations (a DevKit, or two PCIe cards) commits them in a
@@ -769,7 +796,11 @@ class Camera(ReportOnly):
 
 Setup reports such a problem and goes on with the steps after it. A report step that must block
 them (one the later steps are built on) says `gate = True`: setup then stops there and lists the
-later steps as `NOT RUN`. The library's `baseline` and `pairing` are gates.
+later steps as `NOT RUN`. The library's `baseline` and `pairing` are gates. A step whose fixing depends on
+the command line says so with `fixable_for(ctx)`, read in place of `fixable` for that run (the
+`pairing` step is fixable only with `--install-key-with-default-login`); one whose fix can make a
+board that does not answer answer says `answers_the_board = True`, and setup runs its fix even
+then (every other step is left as `not checked`).
 
 A step with a line of its own in `./demo.py status` needs a class: one with a `name` and a
 `status(ctx)` that returns `OK` or what is wrong in a few words (a `StatusPart`), given in `steps`
