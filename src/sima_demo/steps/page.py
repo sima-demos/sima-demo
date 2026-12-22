@@ -11,6 +11,7 @@ import os
 import platform
 import re
 import shutil
+import tarfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -48,6 +49,17 @@ def container_node(ctx: Context) -> Path | None:
     if result.returncode == 0 and new_enough(result.stdout):
         return Path(found).parent
     return None
+
+
+def unpack_xz(tarball: Path, into: Path) -> None:
+    """Unpack the .tar.xz `tarball` into the folder `into` with Python's own xz support, so the
+    host needs no `xz` program (the SDK container has none). tarfile's `data` filter refuses a
+    member that would land outside `into` or link out of it, and device files."""
+    try:
+        with tarfile.open(tarball, "r:xz") as archive:
+            archive.extractall(into, filter="data")
+    except (OSError, EOFError, tarfile.TarError) as error:
+        raise StepFailed(f"{tarball.name} could not be unpacked: {error}") from None
 
 
 class _Node:
@@ -113,7 +125,7 @@ class _Node:
                     f"the download {tarball.name} does not have the sha256 the demo pins"
                 )
             unpacked.mkdir()
-            ctx.run_logged(["tar", "-xJf", str(tarball), "-C", str(unpacked)])
+            unpack_xz(tarball, unpacked)
             if not (unpacked / stem).is_dir():
                 raise StepFailed(f"{tarball.name} has no {stem}")
             os.rename(unpacked / stem, own)

@@ -125,19 +125,11 @@ printf 'node %s\n' "$*" >>"$STUB/calls"
 [ -f "$STUB/node-version" ] || exit 1
 cat "$STUB/node-version"
 """,
-    "tar": r"""#!/usr/bin/env python3
-# Unpacks a Node tarball (by its name) into a folder with an executable bin/node.
-import os, sys
-stub = os.environ["STUB"]
-args = sys.argv[1:]
-with open(f"{stub}/calls", "a") as calls:
-    calls.write("tar " + " ".join(args) + "\n")
-archive, into = args[args.index("-xJf") + 1], args[args.index("-C") + 1]
-stem = os.path.basename(archive).removesuffix(".tar.xz")
-os.makedirs(f"{into}/{stem}/bin")
-with open(f"{into}/{stem}/bin/node", "w") as node:
-    node.write("#!/bin/sh\necho " + stem.split("-")[1][1:] + "\n")
-os.chmod(f"{into}/{stem}/bin/node", 0o755)
+    "tar": r"""#!/usr/bin/env bash
+# The SDK container's tar has no xz to call: the library must not need it.
+printf 'tar %s\n' "$*" >>"$STUB/calls"
+echo "tar (child): xz: Cannot exec: No such file or directory" >&2
+exit 2
 """,
 }
 
@@ -252,9 +244,22 @@ class Rig:
         return path.read_text() if path.exists() else ""
 
 
-def node_tarball(rig: Rig) -> str:
-    """Serve a Node tarball for this machine; returns its sha256."""
-    data = b"a node tarball"
+def node_tarball(rig: Rig, extra: tuple[tarfile.TarInfo, ...] = ()) -> str:
+    """Serve a Node tarball for this machine, a real .tar.xz with an executable bin/node (and
+    `extra` members); returns its sha256."""
+    script = f"#!/bin/sh\necho {NODE_VERSION}\n".encode()
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:xz") as archive:
+        for folder in (NODE_STEM, f"{NODE_STEM}/bin"):
+            info = tarfile.TarInfo(folder)
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(info)
+        info = tarfile.TarInfo(f"{NODE_STEM}/bin/node")
+        info.size, info.mode = len(script), 0o755
+        archive.addfile(info, io.BytesIO(script))
+        for member in extra:
+            archive.addfile(member, io.BytesIO(b"x" * member.size) if member.isfile() else None)
+    data = buffer.getvalue()
     rig.set(f"nodejs/{NODE_STEM}.tar.xz", data)
     return hashlib.sha256(data).hexdigest()
 
@@ -1084,6 +1089,32 @@ def test_an_old_node_is_replaced_by_the_demos_own_and_builds_the_page(rig: Rig):
     rig.clear_calls()
     assert rig.run(demo, "setup", "--check").out.endswith("ready\n")
     assert rig.calls("node") == []  # its own Node is there: the container's is not asked
+
+
+def test_node_is_unpacked_without_the_hosts_tar_or_xz(rig: Rig):
+    rig.set("node-version", "20.19.0")
+    node(NODE_VERSION, {ARCH: node_tarball(rig)}).fix(rig.ctx())
+    own = rig.checkout / ".demo" / "tools" / f"node-v{NODE_VERSION}"
+    assert os.access(own / "bin" / "node", os.X_OK)
+    assert rig.calls("tar") == []
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        (tarfile.REGTYPE, "../outside", ""),
+        (tarfile.SYMTYPE, f"{NODE_STEM}/bin/escape", "/etc/passwd"),
+    ],
+    ids=["a member outside the folder", "a link out of it"],
+)
+def test_a_node_tarball_that_would_write_outside_its_folder_is_refused(rig: Rig, member):
+    kind, name, target = member
+    info = tarfile.TarInfo(name)
+    info.type, info.linkname, info.size = kind, target, 1 if kind == tarfile.REGTYPE else 0
+    step = node(NODE_VERSION, {ARCH: node_tarball(rig, (info,))})
+    with pytest.raises(StepFailed, match=f"{NODE_STEM}.tar.xz could not be unpacked"):
+        step.fix(rig.ctx())
+    assert tree(rig.checkout / ".demo" / "tools") == []  # nothing unpacked, inside or out
 
 
 def test_a_node_download_with_another_checksum_is_refused(rig: Rig):
