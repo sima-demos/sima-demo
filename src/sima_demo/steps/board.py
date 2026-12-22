@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from sima_demo.boards import BoardError, describe
 from sima_demo.context import demo_code
+from sima_demo.keys import FLAG, install_key
 from sima_demo.remote import (
     board_folder_state,
     check_python,
@@ -33,19 +34,31 @@ BUILDINFO = "/etc/buildinfo"
 STRIP_QUOTES = shlex.quote("'\"")  # tr's set: both quote characters
 
 
-class _Pairing(ReportOnly):
+class _Pairing:
+    """The board answers over ssh. Setup fixes it only with `--install-key-with-default-login`:
+    it logs in once with the factory login and installs this machine's key (`keys.py`)."""
+
     name = "pairing"
     readme = "Pairing"
     gate = True
+    fixable = False
+    answers_the_board = True  # its fix makes a board that did not answer answer
+
+    def fixable_for(self, ctx: Context) -> bool:
+        return ctx.install_key
 
     def check(self, ctx: Context) -> Problem | None:
         if ctx.remote.answers():
             return None
         return Problem(
             f"the board does not answer at {describe(ctx.board)}: pair the SDK "
-            "with it (sima-cli sdk setup --devkit <address>) or name another board with --board",
+            "with it (sima-cli sdk setup --devkit <address>), name another board with --board, "
+            f"or install this machine's key with its factory login ({FLAG})",
             self.readme,
         )
+
+    def fix(self, ctx: Context) -> None:
+        install_key(ctx)
 
 
 def pairing():

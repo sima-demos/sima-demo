@@ -292,6 +292,7 @@ class Context:
         setup: Setup | None = None,
         layouts: Mapping[str, Layout] | None = None,
         local: LocalConfig | None = None,
+        install_key: bool = False,
     ):
         self.demo = demo
         self.host = host
@@ -302,6 +303,8 @@ class Context:
         self.board = self.boards[self.role]
         self.settings = dict(settings)
         self.setup = setup
+        # --install-key-with-default-login: the pairing step may log in once with the factory login
+        self.install_key = install_key
         # demo.local.toml, for the demo's own tables (empty where the verb does not read it)
         self.local = local or LocalConfig(None, {}, {})
         self.remote = Remote(self.board, host.runner)
@@ -327,6 +330,7 @@ class Context:
                 setup=self.setup,
                 layouts=self._layouts,
                 local=self.local,
+                install_key=self.install_key,
             )
             other._roles = self._roles
             self._roles[role] = other

@@ -51,7 +51,10 @@ class Step(Protocol):
     named in `--only`), `role` (None: the demo's first role; a role's name; or `HOST` for a
     step that only works on the host, whose context is the first role's) and `long_command`
     (None; the name of the long board command its fix runs with `ctx.run_long`, which no part
-    of the demo may have)."""
+    of the demo may have), `fixable_for(ctx)` (a step's `fixable` for this run, where an option
+    of the command line decides it: the pairing step's `--install-key-with-default-login`) and
+    `answers_the_board` (False; True: its fix can make a board that does not answer answer, so
+    setup runs it even then, the pairing step's)."""
 
     name: str
     fixable: bool  # False: the step only reports, setup cannot fix what it finds
@@ -134,6 +137,13 @@ class Detailed(Protocol):
         """What `setup --check` adds to the step's ok line, in a few words (`copy to <folder>`).
         Called only after the step's check found it ready."""
         ...
+
+
+def fixable_now(step: Step, ctx: Context) -> bool:
+    """Whether setup fixes `step` in this run: its `fixable_for(ctx)` where it has one, else its
+    `fixable`."""
+    decide = getattr(step, "fixable_for", None)
+    return bool(decide(ctx)) if decide is not None else bool(step.fixable)
 
 
 Check = Callable[["Context"], "Problem | str | None"]
@@ -237,6 +247,9 @@ class _Wrapped:
     role = property(lambda self: getattr(self.inner, "role", None))
     long_command = property(lambda self: getattr(self.inner, "long_command", None))
     gate = property(lambda self: getattr(self.inner, "gate", False))
+
+    def fixable_for(self, ctx: Context) -> bool:
+        return fixable_now(self.inner, ctx)
 
     def check(self, ctx: Context) -> Problem | None:
         if self._check is None:

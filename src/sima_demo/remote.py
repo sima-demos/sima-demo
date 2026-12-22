@@ -296,6 +296,11 @@ class Remote:
         result = self._runner([*self.ssh_argv, command], input=stdin)
         return self.checked(result, f"`{_short(what)}` on {self.board.ssh_target}", check=check)
 
+    def ask_again(self) -> None:
+        """Ask the board again after `answers` gave up on it: something was done that lets it
+        answer now (`--install-key-with-default-login` installed this machine's key)."""
+        self._gave_up = False
+
     @property
     def gave_up(self) -> bool:
         """Whether `answers` found the board not answering, so this Remote asks it no more."""

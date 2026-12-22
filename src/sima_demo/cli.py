@@ -14,9 +14,10 @@ from sima_demo.names import NAME
 
 USAGE = """\
 Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [ROLE=]BOARD]...
-                       [--set KEY=VALUE]...
+                       [--set KEY=VALUE]... [--install-key-with-default-login]
        ./demo.py setup --stop [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
        ./demo.py up    [--setup SETUP] [--board [ROLE=]BOARD]... [--set KEY=VALUE]...
+                       [--install-key-with-default-login]
        ./demo.py down
        ./demo.py status
        ./demo.py logs  [PART|setup]
@@ -67,6 +68,11 @@ Usage: ./demo.py setup [--check] [--only STEP[,STEP]] [--setup SETUP] [--board [
                    while the demo is up.
   --set KEY=VALUE  Overrides one of the demo's settings for this run (as SIMA_DEMO_<KEY> does).
   --duration S     selftest: how long it measures, in seconds.
+  --install-key-with-default-login
+                   setup and up: a board that does not take this machine's ssh key (a new
+                   DevKit) gets it, with one login as its factory user (sima) and factory
+                   password; ssh-keygen makes a key first when this machine has none. Every other
+                   ssh call uses the key alone, never a password.
 
 Exit codes: 0 done, 1 failed or not ready (the message says why and what to do), 2 usage or
 configuration error, 4 a board does not answer, 5 the demo did not come up, 6 Docker is not usable.
@@ -100,6 +106,7 @@ class Args:
     only: tuple[str, ...] = ()  # setup --only: exactly these steps; empty: all but the optional
     duration: float | None = None  # selftest --duration; None: its default
     stop: bool = False  # setup --stop: stop the demo's long commands on its boards
+    install_key: bool = False  # --install-key-with-default-login (setup, up)
     tool_args: tuple[str, ...] = ()  # a tool's arguments: all but the library's own options
     tool_options: tuple[
         str, ...
@@ -190,7 +197,7 @@ def parse(argv: list[str], tools: Collection[str] = ()) -> Args | None:
     if verb not in VERBS:
         raise UsageError(f"unknown command: {verb}")
     check, setup, boards, part, settings, only, duration = False, None, [], None, [], [], None
-    stop = False
+    stop = install_key = False
     while rest:
         arg = rest.pop(0)
         if arg == "--board" or arg.startswith("--board="):
@@ -224,12 +231,20 @@ def parse(argv: list[str], tools: Collection[str] = ()) -> Args | None:
             if verb != "setup":
                 raise UsageError("only setup takes --stop")
             stop = True
+        elif arg == "--install-key-with-default-login":
+            if verb not in ("setup", "up"):
+                raise UsageError("only setup and up take --install-key-with-default-login")
+            install_key = True
         elif verb == "logs" and part is None and not arg.startswith("-"):
             part = arg  # the demo knows its parts: it checks the name
         else:
             raise UsageError(f"unknown argument: {arg}")
     if stop and (check or only):
         raise UsageError("setup --stop takes no --check or --only: it runs no step")
+    if install_key and (check or stop):
+        raise UsageError(
+            "setup --check and --stop take no --install-key-with-default-login: they fix nothing"
+        )
     return Args(
         verb,
         check=check,
@@ -240,6 +255,7 @@ def parse(argv: list[str], tools: Collection[str] = ()) -> Args | None:
         only=tuple(only),
         duration=duration,
         stop=stop,
+        install_key=install_key,
     )
 
 

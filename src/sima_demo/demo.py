@@ -148,6 +148,7 @@ from sima_demo.steps import (
     Step,
     StepBuilder,
     StepFailed,
+    fixable_now,
     kind_of,
     status_lines,
     status_ok,
@@ -736,6 +737,7 @@ class _Session:
             settings,
             setup=resolved.setup,
             local=self.local,
+            install_key=self.args.install_key,
         )
 
     def _recorded(
@@ -888,18 +890,24 @@ class _Session:
             if not_ready and not check_only:
                 continue  # up fails: nothing more is fixed, only the check-only steps are asked
             step_ctx = self._step_context(ctx, step)
+            silent = self.board_silent
             problem = self._check(step_ctx, step)
+            fixable = fixable_now(step, step_ctx)
             if problem is not None and fix:
-                if isinstance(problem, _Unanswered):
+                if isinstance(problem, _Unanswered) and not (
+                    fixable and getattr(step, "answers_the_board", False)
+                ):
                     ctx.log_setup(f"{step.name}: {problem.message}")
                 elif check_only:
                     not_ready.append(f"{step.name} is not ready ({problem.message})")
                     ctx.log_setup(f"{step.name}: {problem.message} (up only checks this step)")
                     continue
-                elif step.fixable:
+                elif fixable:
                     ctx.log_setup(f"{step.name}: {problem.message}: fixing")
                     problem = self._fix(step_ctx, step, problem)
                     ctx.log_setup(f"{step.name}: {problem.message if problem else 'fixed'}")
+                    if problem is None:
+                        self.board_silent = silent  # the fix made the board answer (pairing)
                 else:
                     ctx.log_setup(f"{step.name}: {problem.message} (setup cannot fix this)")
             if problem is None:
@@ -919,7 +927,7 @@ class _Session:
                 fix
                 and not isinstance(problem, _Unanswered)
                 and not check_only
-                and (step.fixable or getattr(step, "gate", False))
+                and (fixable or getattr(step, "gate", False))
             ):
                 later = [s for s in self.demo.steps[index + 1 :] if self._selected(s)]
                 self._say_stopped(ctx, step, later)

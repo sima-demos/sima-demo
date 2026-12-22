@@ -391,7 +391,8 @@ def test_setup_reports_what_it_cannot_fix(rig: Rig):
     assert result.code == 4
     assert (
         f"  missing   pairing: the board does not answer at sima@{BOARD_IP}:22: pair the SDK "
-        "with it (sima-cli sdk setup --devkit <address>) or name another board with --board "
+        "with it (sima-cli sdk setup --devkit <address>), name another board with --board, or "
+        "install this machine's key with its factory login (--install-key-with-default-login) "
         "[README.md, Requirements: Pairing]" in result.out
     )
     assert (
@@ -2119,3 +2120,101 @@ def test_wrapped_nested():
             parts=[Part("stack", "board", Command("run"))],
             steps=[outer, board_tree("two", "other", "maps", readme="Maps")],
         )
+
+
+# --- --install-key-with-default-login ------------------------------------------------------------
+
+DENIED = Completed(255, "", "sima@board: Permission denied (publickey,password).\n")
+PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0test sima-demo-test"
+
+
+def keyless_board(rig: Rig, *, password_works: bool = True) -> list[Call]:
+    """A board that takes no key until the factory login appends this machine's: `true` (the
+    pairing check) is denied before; the factory login (its call) succeeds unless told not to."""
+    logins: list[Call] = []
+
+    def login(call: Call) -> Completed:
+        logins.append(call)
+        return Completed(0, "", "") if password_works else DENIED
+
+    def key_login(call: Call) -> Completed:
+        return Completed(0, "", "") if logins and password_works else DENIED
+
+    rig.fake.on("true", respond=key_login)
+    rig.fake.on("authorized_keys", respond=login)
+    return logins
+
+
+def with_key(rig: Rig) -> None:
+    ssh = rig.home / ".ssh"
+    ssh.mkdir(exist_ok=True)
+    (ssh / "id_ed25519").write_text("private\n")
+    (ssh / "id_ed25519.pub").write_text(PUBLIC_KEY + "\n")
+
+
+def test_install_key_with_default_login_installs_the_key_once(rig: Rig):
+    with_key(rig)
+    logins = keyless_board(rig)
+    result = rig.run(make_demo(), "setup", "--only", "pairing", "--install-key-with-default-login")
+    assert result.code == 0, result.out + result.err
+    assert f"installed this machine's ssh key on sima@{BOARD_IP} with the factory login" in (
+        result.out
+    )
+    [login] = logins
+    assert login.input == (PUBLIC_KEY + "\n").encode()
+    for option in ("BatchMode=no", "PubkeyAuthentication=no", "StrictHostKeyChecking=accept-new"):
+        assert option in login.argv
+    assert login.env["SSH_ASKPASS_REQUIRE"] == "force"
+    assert login.env["SIMA_DEMO_FACTORY_PASSWORD"] == "edgeai"
+    assert "edgeai" not in rig.setup_log()
+    assert not list((rig.checkout / ".demo").glob("askpass-*"))  # the script went again
+
+
+def test_without_the_flag_a_board_without_the_key_is_not_logged_in_to(rig: Rig):
+    with_key(rig)
+    logins = keyless_board(rig)
+    result = rig.run(make_demo(), "setup", "--only", "pairing")
+    assert result.code == 4
+    assert "(--install-key-with-default-login)" in result.out
+    assert logins == []
+
+
+def test_a_factory_login_that_is_refused_says_so(rig: Rig):
+    with_key(rig)
+    keyless_board(rig, password_works=False)
+    result = rig.run(make_demo(), "setup", "--only", "pairing", "--install-key-with-default-login")
+    assert result.code != 0
+    assert f"the factory login to sima@{BOARD_IP} failed (sima@board: Permission denied" in (
+        result.out
+    )
+    assert "ssh-copy-id" in result.out
+
+
+def test_the_factory_login_is_only_sima_s(rig: Rig):
+    with_key(rig)
+    ctx = Context(make_demo(), rig.host(), {"board": Board(host=BOARD_IP, user="root")}, {})
+    with pytest.raises(
+        StepFailed, match="logs in as sima, the factory user, but the board's user is root"
+    ):
+        pairing().fix(ctx)
+
+
+def test_a_machine_without_a_key_gets_one(rig: Rig):
+    logins = keyless_board(rig)
+    result = rig.run(make_demo(), "setup", "--only", "pairing", "--install-key-with-default-login")
+    assert result.code == 0, result.out + result.err
+    made = (rig.home / ".ssh" / "id_ed25519.pub").read_text().strip()
+    assert made.startswith("ssh-ed25519 ") and logins[0].input == (made + "\n").encode()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["logs", "--install-key-with-default-login"],
+        ["status", "--install-key-with-default-login"],
+        ["setup", "--check", "--install-key-with-default-login"],
+        ["setup", "--stop", "--install-key-with-default-login"],
+    ],
+)
+def test_install_key_with_default_login_is_setup_s_and_up_s(rig: Rig, argv: list[str]):
+    assert rig.run(make_demo(), *argv).code == 2
