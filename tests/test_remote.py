@@ -98,6 +98,25 @@ def test_exit_255_with_one_of_ssh_s_own_messages_is_an_unreachable_board(stderr)
         remote_with(fake).run("work", check=False)
 
 
+@pytest.mark.parametrize(
+    ("stderr", "hinted"),
+    [
+        ("sima@board.local: Permission denied (publickey,password).", True),
+        ("sima@board.local: Permission denied (publickey).", True),
+        ("ssh: connect to host board.local port 2222: Connection refused", False),
+        ("Host key verification failed.", False),
+    ],
+)
+def test_a_refused_key_names_the_flag_that_installs_one(stderr, hinted):
+    fake = FakeBoard()
+    fake.on("work", returncode=255, stderr=stderr + "\n")
+    with pytest.raises(BoardUnreachable) as raised:
+        remote_with(fake).run("work", check=False)
+    assert (
+        "./demo.py setup --install-key-with-default-login installs it" in str(raised.value)
+    ) == (hinted)
+
+
 def test_exit_255_from_the_command_itself_is_the_command_s_failure():
     fake = FakeBoard()
     fake.on("work", returncode=255, stderr="work: gave up\n")

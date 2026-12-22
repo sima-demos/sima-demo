@@ -47,6 +47,13 @@ SSH_OPTIONS = (
     "ServerAliveCountMax=3",
 )
 SSH_FAILED = 255  # ssh's exit status when it fails, which a board command can also exit with
+INSTALL_KEY_FLAG = "--install-key-with-default-login"
+# ssh's refusal when the board takes none of this machine's keys: the hint names the flag.
+KEY_REFUSED = re.compile(r"Permission denied \([^)]*publickey")
+KEY_HINT = (
+    f"; this machine's ssh key is not on the board: ./demo.py setup {INSTALL_KEY_FLAG} "
+    "installs it with the board's factory login"
+)
 # The lines OpenSSH itself prints when it cannot reach the board, log in or keep the connection.
 SSH_FAILURE = re.compile(
     r"ssh: |(\S+: )?Permission denied \(|Host key verification failed"
@@ -264,8 +271,9 @@ class Remote:
         if result.returncode == SSH_FAILED and any(
             SSH_FAILURE.match(line) for line in result.stderr.splitlines()
         ):
+            hint = KEY_HINT if KEY_REFUSED.search(result.stderr) else ""
             raise BoardUnreachable(
-                f"the board {self.board.ssh_target} does not answer ({_tail(result.stderr)})"
+                f"the board {self.board.ssh_target} does not answer ({_tail(result.stderr)}){hint}"
             )
         if check and result.returncode != 0:
             raise CommandFailed(

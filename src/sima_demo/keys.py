@@ -18,12 +18,12 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from sima_demo.remote import INSTALL_KEY_FLAG as FLAG
 from sima_demo.steps import StepFailed
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
 
-FLAG = "--install-key-with-default-login"
 FACTORY_USER = "sima"
 FACTORY_PASSWORD = "edgeai"  # the DevKit's factory password for `sima`, as SiMa documents it
 KEY_NAMES = ("id_ed25519", "id_ecdsa", "id_rsa")  # ssh's default keys, the first one found
