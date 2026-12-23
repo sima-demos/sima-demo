@@ -12,7 +12,7 @@ The library has two parts:
   boards and setups, setup steps, the checkout's transfer to the board, the parts on the host and
   the boards, the state of a running demo.
 - `sima_demo_board` runs on the board, standard library only (Python 3.13): the base of the demo's
-  page server.
+  page server, and the workers it keeps running beside it (a GenAI model server).
 
 The library is a prototype: its interface can still change between versions, so pin a tag.
 
@@ -45,6 +45,27 @@ On the board, the library's own commands need:
 
 Nothing is installed on the board for the library: the board-side base needs only the board's
 Python.
+
+## What changed in 0.5.0
+
+A `demo.py` written for 0.4.3 keeps working; every name keeps its meaning. New names only add.
+The new parts come from genai-studio, which had them as its own, so that every demo with a
+language or speech model uses the same ones.
+
+- **Workers** (board side, `sima_demo_board.worker`): a `Supervisor` starts a process of the app's
+  beside its page server, follows the status lines it writes, starts it again with growing waits
+  when it ends or fails, and stops it with the app; the worker side is `status_pipe`, `emit` and
+  `stop_event`. See [Workers](#workers).
+- **A GenAI worker** (`sima_demo_board.genai_worker`): pyneat's `GenAIServer` on 127.0.0.1 with
+  the LLiMa models a JSON manifest names, each loaded and warmed, as such a worker. See
+  [A GenAI worker](#a-genai-worker).
+- **`steps.llima.llima_models(manifest)`**: the manifest's models in the board's llima store,
+  pulled by the board's `llima` as a long board command; `llima_store(ctx)` is where they are.
+- **`steps.tls.page_certificate()`**: the page's self-signed certificate (at `page_cert`) and its
+  key, made with the host's openssl for the board's address; `sima_demo_board.server.page_tls`
+  loads them on the board. See [An HTTPS page](#an-https-page).
+- **`workers.worker_status(name, key)`**: a worker's line in `./demo.py status`, from the page's
+  health; `ctx.fetch_page(path)` asks the page as `up` and `status` do.
 
 ## What changed in 0.4.3
 
@@ -197,7 +218,7 @@ A patch release; everything 0.3.0 exports keeps its name and meaning.
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.3"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.5.0"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
@@ -813,7 +834,8 @@ then (every other step is left as `not checked`).
 A step with a line of its own in `./demo.py status` needs a class: one with a `name` and a
 `status(ctx)` that returns `OK` or what is wrong in a few words (a `StatusPart`), given in `steps`
 (with `fixable`, `check` and `fix`) or in `status_parts`. The function steps of `demo.step` have
-no status.
+no status. A worker of the board app has a ready-made one, `workers.worker_status(name, key)`
+(see [Workers](#workers)).
 
 `status` may also return several lines (a list of text, shown in order, each with the part's
 name). A part passes when its state, the first word of its status line, is exactly `OK` (case-sensitive): `OK detections: 10.1 Hz`
@@ -836,6 +858,7 @@ The `ctx` a step gets has:
 | `ctx.host_address` | The host's address as the board reaches it (see [The app's environment](#the-apps-environment)). |
 | `ctx.board_data_dir` | Where big data goes on the board (see [The board's data folder](#the-boards-data-folder)). |
 | `ctx.page_url` | The page's address. |
+| `ctx.fetch_page(path)` | The body of the page's `path` (`/api/health`) whatever its status, asked as `up` and `status` ask its health: at its part's own machine, against exactly its own certificate when it has one (PageCertificateError when it does not show it); OSError or `http.client.HTTPException` when it does not answer. |
 | `ctx.say(text)`, `ctx.log_setup(text)`, `ctx.log_path(part)` | A line for the user, a line in `setup.log`, the host's log of a part (or `setup`). |
 | `ctx.run_logged(argv, progress=None)` | A host tool, its output in `setup.log`; StepFailed when it fails. With `progress` (a regex), each line of its output that matches is also printed, indented, as it comes (a build's steps, say); a `progress` that is not a regex is a ValueError before the tool runs. `stdout=` (a binary file) gets its standard output as it comes, for output too big to hold (it is then neither returned nor logged). |
 | `ctx.delete_host(path)`, `ctx.delete_board(path)`, `ctx.host_roots`, `ctx.board_roots` | The guarded deletes, strictly inside the demo's folders (see [Checkout modes](#checkout-modes)). |
@@ -901,8 +924,10 @@ Ready-made steps, in `sima_demo.steps`:
 | `models.model_browser(id, variant, file)` | A model package from the Model Browser (`sima-cli models download`). |
 | `models.release_models(manifest, repo, tag)` | The packages a manifest pins, from a GitHub release. |
 | `models.hf_models(manifest, repo, revision, into=None)` | The files a manifest pins, from a commit (its full id) of a public Hugging Face model repository, each at its path there: beside the manifest, or in the checkout's folder `into`. `manifest` may instead be a function of the context giving a list of `models.ModelFile(path, size, sha256)`, read from a manifest of the demo's own format; then `into` is required, and a `path` may hold folders (`detector/model.tar.gz`: names of letters, digits, `.`, `_` and `-`, each starting with a letter or digit, joined by `/`; never absolute, never `..`). A path that leads out of `into` through a symlink, or a function that fails or gives anything but distinct `ModelFile`s (one whose path is the folder of another's, `a` and `a/b`, included), fails the step in one line before anything is downloaded. |
+| `llima.llima_models(manifest, in_up="check")` | The LLiMa models `manifest` (a path in the checkout: the GenAI worker's JSON manifest, see [A GenAI worker](#a-genai-worker)) names are in the board's llima store, `llima.llima_store(ctx)`: llima's own on the NVMe drive (`/media/nvme/llima/models`, which the demos share), else `<home>/<demo>/models`. One `llima list` on the board says which are there; the fix pulls the others with the board's `llima pull` (internet on the board, several GB each) as a long board command named `llima` (`ctx.run_long`), printing `pulling <id>` as each starts. It never removes a model. A manifest that is missing or damaged, or a `llima` that does not answer, is its problem. The demo's `env` passes the store to the app (`"DEMO_LLIMA_STORE": llima_store(ctx)`). `up` only checks it unless `in_up="fix"`. |
 | `page.node(version, sha256)` | A Node for the page's build (the container's, or a checked download). |
 | `page.page(build_dir="ui")` | The page is built (`npm ci`, `npm run build`) when its inputs changed. |
+| `tls.page_certificate()` | The page's certificate, at the demo's `page_cert`, and its key beside it (`key.pem`), self-signed by the fix with the host's `openssl` (P-256, 825 days, named after the demo) for the board's address (`ctx.board.address`, an IPv6 address without its scope id). Made again when the certificate does not name the board's address (it changed since setup). Over nfs the board's user must be able to read the key: as root in the SDK container the fix gives both files to it (`ctx.give_to_board`). A Demo with the step but no `page_cert`, or with one named `key.pem` or ending in `.partial` (the step's own files), is refused when it is made. A failed fix leaves no partial file behind; the key and the certificate are replaced one after the other. See [An HTTPS page](#an-https-page). |
 | `cmake.cmake_cross(source, target, build_dir="board/build", toolchain=None)` | A C++ program is built for the board with CMake when its inputs changed (see [A C++ program](#a-c-program)). |
 | `trees.board_tree(name, sources, board_path, readme=, role=None, skip=("__pycache__",), in_up="fix")` | A folder of the checkout (or `{subfolder: checkout or host folder}`) is on the board at `board_path` as it is now: stamped by a hash of paths, modes and contents, copied again as a tar stream when that changed, and swapped in. A relative `board_path` lies in the demo's board folder's `trees/`, an absolute one in one of the demo's `board_folders`. Needs the demo's folder on the board: not with a checkout the board sees over nfs (use `checkout=False` or a copy); that folder (made by `board.checkout()`) or the declared one must exist. Two board trees (or a board tree and a `debs_unpacked` or `tarballs_unpacked` folder) whose folders meet are refused. `up` fixes it too unless `in_up="check"`. |
 | `files.board_files(name, folder, files, readme=, role=None, in_up="fix")` | The files the demo renders (env files, configs) are in the board folder `folder` exactly as rendered: `files(ctx)` maps paths relative to `folder` (file names joined by `/`; no `..`, none starting with `-`, none ending in `.partial`) to each file's text, or to None for a file that must not exist (one an option turned off). One board command reads every file's sha256; the problem names each missing, outdated and left-over file. The fix writes only the files that differ, each whole (a partial file moved in place, its folders made below the root), and removes the left-over ones (`rm -f`: never a folder). `folder` is a board path as `board_tree` takes it (a relative one needs the demo's folder on the board: not with a checkout the board sees over nfs); a folder of it that is a symlink, or lies in one, is refused, and a `folder` that meets a board folder step's (`board_tree`, `debs_unpacked`, `tarballs_unpacked`, `colcon_build`) is refused when the Demo is made. A path the step cannot write fails the step before the board is asked anything. `up` fixes it too unless `in_up="check"`. |
@@ -1164,17 +1189,36 @@ in their environment, never on a command line, and is never logged.
 
 A page that needs a secure context in the browser (the microphone, the camera) is served over
 HTTPS, usually with a certificate the demo makes itself for the board's address
-(`ctx.board.address`), in a step of its own. `Demo(..., page_port=8443,
-page_cert="tls/cert.pem")` tells the library: `ctx.page_url` is `https://<board>:8443`, and
-`up` and `status` check the page's health against exactly that certificate (and the board's
-address in it), not against the host's certificate authorities and not without a check. A page
-that shows another certificate fails `up` and `status` with a message (another app answers, or the
-certificate changed since `up`: `./demo.py down`, then `./demo.py up`); a missing certificate file
-fails them too.
+(`ctx.board.address`): the ready-made step `tls.page_certificate()` does. `Demo(...,
+page_port=8443, page_cert="tls/cert.pem")` tells the library: `ctx.page_url` is
+`https://<board>:8443`, and `up` and `status` check the page's health against exactly that
+certificate (and the board's address in it), not against the host's certificate authorities and
+not without a check. A page that shows another certificate fails `up` and `status` with a message
+(another app answers, or the certificate changed since `up`: `./demo.py down`, then `./demo.py
+up`); a missing certificate file fails them too.
 
 The app serves it with the base's `PageServer(..., ssl_context=...)` and the key beside the
 certificate. In copy mode the checkout's `.demo` is not copied: a certificate and key the app
 reads on the board then live in the checkout outside `.demo`, git-ignored.
+
+```python
+# demo.py
+from sima_demo.steps.tls import page_certificate
+
+demo = Demo(..., steps=[..., page_certificate()], page_port=8443, page_cert="tls/cert.pem")
+```
+
+```python
+# board/my_app/__main__.py
+from sima_demo_board.server import PageServer, page_tls
+
+CHECKOUT = Path(__file__).resolve().parents[2]
+server = PageServer(settings["port"], ..., ssl_context=page_tls(CHECKOUT / "tls" / "cert.pem"))
+```
+
+`page_tls(cert)` loads the certificate and the `key.pem` beside it, and ends the app with a
+message saying that `./demo.py setup` makes them when they are missing. The demo's `.gitignore`
+names `tls/`: the key is never committed.
 
 ## The board's data folder
 
@@ -1281,6 +1325,126 @@ state = {"ready": False, "waiting": "loading Llama-3.2-3B (2 of 3 models)"}
 # PageServer(..., health=lambda: dict(state)); change state["waiting"] as loading goes on,
 # set state["ready"] = True (and "waiting" to None) at the end
 ```
+
+### Workers
+
+A part of the app that must run in a process of its own (pyneat 0.6 cannot hold a GenAI model
+and the app's own Neat models in one process) is a worker: `sima_demo_board.worker.Supervisor`
+starts it from the app, follows how it is doing, starts it again when it ends, and stops it with
+the app.
+
+```python
+import os
+import sys
+
+from sima_demo_board.worker import Supervisor
+
+
+def on_change(snapshot):  # at each change: from the supervisor's thread, `stopped` from stop()
+    print(f"worker: {snapshot.state}", flush=True)  # the app's log
+    server.publish({"type": "worker", "worker": snapshot.view()})
+
+
+worker = Supervisor(
+    "model worker", [sys.executable, "-u", "-m", "my_app.worker"], os.environ, on_change
+).start()
+
+
+def health():  # PageServer(..., health=health)
+    snapshot = worker.snapshot()
+    return {
+        "ready": snapshot.state == "ready",
+        "waiting": snapshot.waiting,  # what up and status show while it loads
+        "worker": snapshot.view(),  # what worker_status reads
+    }
+
+
+worker.stop()  # when the app stops: closes its stdin, SIGTERM, SIGKILL after stop_timeout_s
+```
+
+The worker writes JSON lines on the file descriptor in `DEMO_STATUS_FD`: `waiting` (what it does
+while it starts, any number), `ready`, and `error` (why it is about to exit). Its stdout and stderr
+are the app's, so its own output lands in the app's log.
+
+```python
+# board/my_app/worker.py
+from sima_demo_board.worker import emit, status_pipe, stop_event
+
+status, stop = status_pipe(), stop_event()  # stop: SIGTERM, SIGINT, SIGHUP, or stdin ended
+emit(status, "waiting", message="loading the model")
+...
+emit(status, "ready")
+stop.wait()
+```
+
+`worker.snapshot()` is a `WorkerSnapshot`: `state` (`starting`, `ready`, `restarting`, `failed`,
+`stopped`), `detail` (why it is not ready: its error, or how it exited), `waiting` (its last
+`waiting` line while it starts, else None: as the health's `waiting`, see [Saying what the app waits
+for](#saying-what-the-app-waits-for)) and `restarts`; `view()` gives it as JSON-able data for the
+app's health and events. A worker that ends, fails or cannot be started is started again after each
+of `delays_s` (2, 5, 10 and 30 s) in turn, the last repeating; one that stayed ready for
+`stable_after_s` (60 s) starts the waits over. Its stdin is a pipe the supervisor holds: it ends
+when the app does, even when the app is killed, so a worker that watches it (`stop_event`) never
+outlives the app.
+
+`workers.worker_status(name, key)` in `demo.py` shows a worker in `./demo.py status`, from the
+view the app's health holds under `key` (default: `name`): `OK` while it is ready, else
+`FAILED (m: out of memory)`, `STARTING (loading m (1 of 2 models))` and the like, `DOWN` when the
+page does not answer. Given `status_parts` replace the steps' own lines (Insight's, say): list
+those too.
+
+### A GenAI worker
+
+`sima_demo_board.genai_worker` is a ready-made worker: pyneat's `GenAIServer` on 127.0.0.1 with
+the LLiMa models a manifest names, each loaded from the board's llima store and warmed with a first
+request. The manifest is JSON, the models in load order:
+
+```json
+{"models": [
+  {"id": "Qwen3-VL-2B-Instruct-GPTQ-a16w4", "served": "qwen3-vl-2b", "kind": "chat"},
+  {"id": "whisper-small-a16w8", "served": "whisper-small", "kind": "speech"}
+]}
+```
+
+`id` is the model's llima id (its folder in the store), `served` the name GenAIServer serves it
+under, `kind` `chat` (warmed with a short chat) or `speech` (warmed with a second of silence to
+transcribe). An entry may hold fields of the demo's own (a label for the page, a licence): the
+worker ignores them, and `genai_worker.load_manifest(path)` gives them as each `Model`'s `extra`.
+A manifest that is not one fails with a ValueError naming what is wrong (a missing field, an
+unknown kind, an id or served name twice).
+
+```python
+# demo.py
+from sima_demo.steps.llima import llima_models, llima_store
+from sima_demo.workers import worker_status
+
+demo = Demo(
+    ...,
+    steps=[..., llima_models("models/manifest.json")],
+    env=lambda ctx: {"DEMO_LLIMA_STORE": llima_store(ctx)},
+    status_parts=[worker_status("models", "worker")],
+    up_timeout_s=240,  # loading and warming models cold takes minutes
+)
+```
+
+```python
+# board/my_app/__main__.py
+from sima_demo_board import genai_worker
+
+manifest = Path(__file__).resolve().parents[2] / "models" / "manifest.json"
+worker = genai_worker.supervisor(manifest, 8092, on_change).start()
+# while worker.snapshot().state == "ready": http://127.0.0.1:8092/v1/chat/completions,
+# /v1/audio/transcriptions
+```
+
+`genai_worker.supervisor(manifest, port, on_change, name="model worker", env=os.environ,
+**options)` is a `Supervisor` (not started) of `python -u -m sima_demo_board.genai_worker` in the
+app's Python (which must import pyneat: the default, `~/pyneat/bin/python`, does), with the app's
+environment (which has `DEMO_LLIMA_STORE`) and `DEMO_LLIMA_MANIFEST` and `DEMO_GENAI_PORT`;
+`options` go to the Supervisor. While it loads, its `waiting` is `loading <served> (<n> of <count>
+models)`, and each load's time goes to the app's log. A model that fails to load or warm up (the
+MLA's memory is full, say) ends the worker with an error naming the model; so do a missing
+setting, a manifest that is not one and a Python without pyneat.
 
 ## Testing a step
 
