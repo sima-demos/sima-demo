@@ -89,6 +89,14 @@ def _is_ipv6(address: str) -> bool:
     return True
 
 
+def without_scope_id(address: str) -> str:
+    """`address` as a certificate names it: an IPv6 address without its scope id (`fe80::2%eth0`
+    is `fe80::2`), anything else as it is. The scope only picks the interface the connection
+    goes out on."""
+    literal, percent, _ = address.partition("%")
+    return literal if percent and ":" in literal else address
+
+
 def url_host(address: str) -> str:
     """`address` as a URL's host: an IPv6 literal in brackets, its scope id's `%` as `%25`
     (RFC 6874), anything else as it is."""

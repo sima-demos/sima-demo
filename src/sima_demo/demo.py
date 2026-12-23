@@ -154,6 +154,7 @@ from sima_demo.steps import (
     status_ok,
 )
 from sima_demo.steps.files import check_board_files
+from sima_demo.steps.tls import check_page_certificate
 from sima_demo.steps.trees import check_board_trees, check_build_dependencies
 from sima_demo.tools import Tool, ToolContext, check_tools, help_lines
 
@@ -373,6 +374,7 @@ class Demo:
         check_board_trees(self.steps, self.roles[0])
         check_board_files(self.steps, self.roles[0])
         check_build_dependencies(self.steps, self.roles[0])
+        check_page_certificate(self.steps, self.page)
         self._check_long_commands()
         self.setting_specs = {
             key: spec if isinstance(spec, Setting) else Setting(spec)

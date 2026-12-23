@@ -10,7 +10,7 @@ import urllib.request
 import pytest
 from helpers import error_code, get, has_ipv6_loopback, start
 
-from sima_demo_board.server import ApiError, PageServer
+from sima_demo_board.server import ApiError, PageServer, page_tls
 
 
 def test_config_is_a_dict_or_a_callable(page_dir):
@@ -413,6 +413,30 @@ def test_it_can_serve_https(page_dir, certificate, capfd):
     finally:
         server.stop()
     assert capfd.readouterr().err == ""
+
+
+def test_page_tls_is_the_certificate_and_the_key_beside_it(page_dir, certificate):
+    server, url = start(page_dir, ssl_context=page_tls(certificate[0]))
+    try:
+        client = ssl.create_default_context(cafile=str(certificate[0]))
+        assert get(url + "/api/config", context=client)[0] == 200
+    finally:
+        server.stop()
+
+
+def test_page_tls_without_its_files_says_that_setup_makes_them(tmp_path, certificate):
+    folder = tmp_path / "tls"
+    with pytest.raises(SystemExit) as stopped:
+        page_tls(folder / "cert.pem")
+    assert str(stopped.value) == (
+        f"no certificate and key for the page at {folder}/cert.pem and key.pem: "
+        "./demo.py setup makes them"
+    )
+    folder.mkdir()
+    (folder / "cert.pem").write_text("not a certificate")
+    (folder / "key.pem").write_bytes(certificate[1].read_bytes())
+    with pytest.raises(SystemExit, match=f"^the page's certificate {folder}/cert.pem or its key "):
+        page_tls(folder / "cert.pem")
 
 
 def test_every_publishes_while_a_page_listens_and_greets_a_new_page(page_dir):

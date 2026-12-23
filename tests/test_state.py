@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from sima_demo.boards import Board, url_host
+from sima_demo.boards import Board, url_host, without_scope_id
 from sima_demo.context import Layout
 from sima_demo.setups import Setup
 from sima_demo.state import (
@@ -25,7 +25,6 @@ from sima_demo.state import (
     StateError,
     UpRecord,
     _pinned_context,
-    _verified_name,
     checkout_lock,
     health,
     http_status,
@@ -745,8 +744,8 @@ def test_a_pinned_page_at_a_scoped_ipv6_address_is_checked_without_the_scope(
 
 
 def test_the_name_a_pinned_certificate_is_checked_against_drops_the_scope(tmp_path: Path):
-    assert _verified_name("fe80::2%eth0") == "fe80::2"
-    assert [_verified_name(host) for host in ("::1", "devkit", "192.0.2.10")] == [
+    assert without_scope_id("fe80::2%eth0") == "fe80::2"
+    assert [without_scope_id(host) for host in ("::1", "devkit", "192.0.2.10")] == [
         "::1",
         "devkit",
         "192.0.2.10",

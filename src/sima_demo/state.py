@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal, Protocol, TextIO
 
-from sima_demo.boards import Board, BoardError, check_address, check_board
+from sima_demo.boards import Board, BoardError, check_address, check_board, without_scope_id
 from sima_demo.errors import os_reason
 from sima_demo.names import NAME, PART_NAME
 from sima_demo.safety import UnsafeDelete, check_delete_root
@@ -409,21 +409,13 @@ def checkout_lock(state_dir: Path) -> Iterator[None]:
         yield  # closing the file releases the lock
 
 
-def _verified_name(host: str) -> str:
-    """The name a server's certificate is checked against for `host`: an IPv6 address without
-    its scope id (`fe80::2%eth0` is checked as `fe80::2`), anything else as it is. The scope
-    only picks the interface the connection goes out on; a certificate names the address."""
-    address, percent, _ = host.partition("%")
-    return address if percent and ":" in address else host
-
-
 class _PinnedContext(ssl.SSLContext):
     """A client context whose certificate check names the address without its scope id; the
     connection itself keeps the scope."""
 
     def wrap_socket(self, sock, *args, server_hostname=None, **kwargs):
         if server_hostname is not None:
-            server_hostname = _verified_name(server_hostname)
+            server_hostname = without_scope_id(server_hostname)
         return super().wrap_socket(sock, *args, server_hostname=server_hostname, **kwargs)
 
 

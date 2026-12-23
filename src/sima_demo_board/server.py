@@ -22,7 +22,8 @@ matches everything under it (`request.rest` is the remainder). A handler gets a 
 returns `(status, body bytes, content type)` or a JSON-able value (answered with 200); it raises
 `ApiError` for an error the page should see, or answers itself with `request.stream(...)`.
 
-With an `ssl_context` the server speaks HTTPS (each handshake in its connection's own thread).
+With an `ssl_context` the server speaks HTTPS (each handshake in its connection's own thread);
+`page_tls(cert)` is the one for the certificate and key the demo's `page_certificate` step makes.
 It listens on every IPv4 and, where the board has IPv6, every IPv6 address, so the page answers
 whichever address the board was given by.
 """
@@ -62,12 +63,34 @@ CONTENT_TYPES = {
     ".txt": "text/plain; charset=utf-8",
 }
 MAX_OFFER_BYTES = 64 * 1024  # Insight's own limit
+KEY_FILE = "key.pem"  # the page's key, beside its certificate
 BUILT_IN = (
     ("GET", "/api/config"),
     ("GET", "/api/health"),
     ("GET", "/api/events"),
     ("POST", "/api/offer"),
 )
+
+
+def page_tls(cert: Path) -> ssl.SSLContext:
+    """The server TLS context of the page's certificate `cert` and the key beside it
+    (`key.pem`), as `sima_demo.steps.tls.page_certificate` makes them; SystemExit saying so when
+    they are missing or cannot be loaded."""
+    key = cert.parent / KEY_FILE
+    if not (cert.is_file() and key.is_file()):
+        raise SystemExit(
+            f"no certificate and key for the page at {cert} and {KEY_FILE}: "
+            "./demo.py setup makes them"
+        )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.load_cert_chain(cert, key)
+    except (OSError, ssl.SSLError) as error:
+        raise SystemExit(
+            f"the page's certificate {cert} or its key cannot be loaded ({error}): remove "
+            "both, then ./demo.py setup makes them again"
+        ) from None
+    return context
 
 
 def api_error(code: str, message: str) -> dict:
