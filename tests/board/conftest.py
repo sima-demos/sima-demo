@@ -1,5 +1,9 @@
+import sys
+
 import pytest
-from helpers import FakeInsight, start
+from helpers import FAKE_PYNEAT, FakeInsight, start
+
+sys.path.insert(0, str(FAKE_PYNEAT))  # the GenAI worker's tests import the fake pyneat
 
 
 @pytest.fixture

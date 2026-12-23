@@ -5,11 +5,11 @@ import io
 import json
 import os
 import signal
-import subprocess
 import sys
 import time
 
 import pytest
+from helpers import launch_worker, wait_for
 
 from sima_demo_board.worker import Supervisor, WorkerSnapshot, emit
 
@@ -63,15 +63,6 @@ def worker(tmp_path):
     yield make
     for supervisor in made:
         supervisor.stop()
-
-
-def wait_for(condition, timeout=5.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if condition():
-            return
-        time.sleep(0.02)
-    raise AssertionError("condition not met in time")
 
 
 def test_ready_after_status_lines(worker):
@@ -191,16 +182,8 @@ emit(status, "error", message="stopped")
 """
 
 
-def start_worker_side():
-    read, write = os.pipe()
-    process = subprocess.Popen(
-        [sys.executable, "-c", WORKER_SIDE],
-        env=dict(os.environ, DEMO_STATUS_FD=str(write)),
-        pass_fds=(write,),
-        stdin=subprocess.PIPE,
-    )
-    os.close(write)
-    lines = os.fdopen(read)
+def start_worker_side(script: str = WORKER_SIDE):
+    process, lines = launch_worker([sys.executable, "-c", script], os.environ)
     assert json.loads(lines.readline()) == {"event": "ready"}
     return process, lines
 
@@ -221,3 +204,30 @@ def test_a_worker_stops_on_a_signal(signal_name):
         assert process.wait(timeout=5) == 0
         assert json.loads(lines.readline()) == {"event": "error", "message": "stopped"}
         process.stdin.close()
+
+
+def test_a_worker_whose_stdin_cannot_be_read_stops():
+    process, lines = start_worker_side("import os; os.close(0)\n" + WORKER_SIDE)
+    with lines:
+        assert process.wait(timeout=5) == 0
+        assert json.loads(lines.readline()) == {"event": "error", "message": "stopped"}
+        process.stdin.close()
+
+
+# Exits 3 at its first start and makes itself unexecutable, so the next start fails.
+SELF_DISABLING = f"""#!{sys.executable}
+import os, sys
+os.chmod(__file__, 0o644)
+sys.exit(3)
+"""
+
+
+def test_no_exit_code_once_a_worker_could_not_be_started(worker, tmp_path):
+    script = tmp_path / "once"
+    script.write_text(SELF_DISABLING)
+    script.chmod(0o755)
+    supervisor = worker("ready", argv=[str(script)])
+    supervisor.start()
+    wait_for(lambda: supervisor.snapshot().state == "failed")
+    assert supervisor.snapshot().detail.startswith("the model worker could not start: ")
+    assert supervisor.process_exit_code() is None  # not the first run's 3

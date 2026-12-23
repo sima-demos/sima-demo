@@ -32,6 +32,12 @@ def test_missing_variables_are_named_together():
     )
 
 
+def test_the_message_says_who_sets_them():
+    with pytest.raises(SystemExit) as stopped:
+        env_settings({"port": int}, {}, set_by="the supervisor sets it")
+    assert str(stopped.value) == "not set: DEMO_PORT (the supervisor sets it)"
+
+
 def test_defaults_make_a_variable_optional():
     env = {"DEMO_PORT": "9"}
     spec = {"port": int, "channel": int}

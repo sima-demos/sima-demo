@@ -1,13 +1,22 @@
-"""What the board tests share: a fake Insight, a page server on a free port, a plain GET."""
+"""What the board tests share: a fake Insight, a page server on a free port, a plain GET, the
+fake pyneat's folder, a worker launched as a supervisor launches one, a wait for a condition."""
 
 import json
+import os
 import socket
+import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import TextIO
 
 from sima_demo_board.server import PageServer
+from sima_demo_board.worker import STATUS_FD
+
+FAKE_PYNEAT = Path(__file__).parent / "fake"  # holds the fake `pyneat` package
 
 
 class FakeInsight(ThreadingHTTPServer):
@@ -71,3 +80,29 @@ def has_ipv6_loopback() -> bool:
     except OSError:
         return False
     return True
+
+
+def launch_worker(argv, env) -> tuple[subprocess.Popen, TextIO]:
+    """`argv` started with `env` as a supervisor starts a worker (its status pipe in
+    DEMO_STATUS_FD, its stdin a pipe; its stdout dropped): the process and the reading end of
+    its status pipe."""
+    read, write = os.pipe()
+    process = subprocess.Popen(
+        argv,
+        env={**env, STATUS_FD: str(write)},
+        pass_fds=(write,),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+    )
+    os.close(write)
+    return process, os.fdopen(read)
+
+
+def wait_for(condition, timeout: float = 10.0) -> None:
+    """Returns once `condition()` is true; AssertionError after `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.02)
+    raise AssertionError("condition not met in time")
