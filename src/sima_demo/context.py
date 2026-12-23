@@ -453,15 +453,28 @@ class Context:
         origin = self._page_origin if host is None else self._origin(host, page_port(self))
         return origin + ("" if path == "/" else path)
 
+    @property
+    def _page_fetch(self) -> Fetch:
+        """The host's fetch for the page: against exactly the page's certificate (as `cafile`)
+        when it has one of its own."""
+        if self.demo.page.cert is None:
+            return self.host.fetch
+        return partial(self.host.fetch, cafile=str(self.checkout / self.demo.page.cert))
+
     def page_health(self, instance: str) -> Health | Failing | Starting:
         """What the page's health (`<origin>/api/health`, `state.health`) says to the part
         `instance` started; a page with a certificate of its own is checked against exactly that
         certificate (the host's fetch gets it as `cafile`), and one that does not show it raises
         PageCertificateError."""
-        fetch = self.host.fetch
-        if self.demo.page.cert is not None:
-            fetch = partial(fetch, cafile=str(self.checkout / self.demo.page.cert))
-        return health(self._page_origin, instance, fetch)
+        return health(self._page_origin, instance, self._page_fetch)
+
+    def fetch_page(self, path: str) -> str:
+        """The body of the page's `path` (`/api/health`) whatever its status, for a demo with a
+        page, asked as `up` and `status` ask the page's health: at its part's own machine, and
+        against exactly its certificate when it has one of its own (a page that does not show it
+        raises PageCertificateError). OSError or http.client.HTTPException when it does not
+        answer."""
+        return self._page_fetch(self._page_origin + path)
 
     @cached_property
     def host_address(self) -> str:
