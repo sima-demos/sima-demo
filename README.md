@@ -46,6 +46,17 @@ On the board, the library's own commands need:
 Nothing is installed on the board for the library: the board-side base needs only the board's
 Python.
 
+## What changed in 0.4.4
+
+- A step may say `in_up="present"`: `up` needs it present but not current. `up` only checks it,
+  as with `"check"`, but runs with it when its problem is `outdated`, saying so in one line
+  (`OUTDATED  <step>: <message> [README.md, Requirements: <section>]; up runs with it, ./demo.py
+  setup brings it up to date`, also in setup.log); any other problem fails `up` as a `"check"`
+  step does. See [Writing a step](#writing-a-step). `"fix"` and `"check"` keep their meaning.
+- An unknown `in_up` of a step class of the demo's own (a typo, `None`), which 0.4.3 ran as
+  `"fix"`, now fails every verb in one line (`the step 'X': in_up is 'fix', 'check' or 'present',
+  not ...`, exit 1); the library's steps and `Demo.step` refused it already.
+
 ## What changed in 0.4.3
 
 - A board that refuses this machine's ssh key says so in every verb, not only in the pairing
@@ -197,7 +208,7 @@ A patch release; everything 0.3.0 exports keeps its name and meaning.
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.3"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.4.4"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
