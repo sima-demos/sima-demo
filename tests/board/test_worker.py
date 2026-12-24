@@ -5,6 +5,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -231,3 +232,85 @@ def test_no_exit_code_once_a_worker_could_not_be_started(worker, tmp_path):
     wait_for(lambda: supervisor.snapshot().state == "failed")
     assert supervisor.snapshot().detail.startswith("the model worker could not start: ")
     assert supervisor.process_exit_code() is None  # not the first run's 3
+
+
+def test_a_stop_leaves_no_detail_of_an_earlier_exit(worker):
+    supervisor = worker("exit", delays_s=(30,))
+    supervisor.start()
+    wait_for(lambda: supervisor.snapshot().state == "restarting")
+    supervisor.stop()
+    assert supervisor.snapshot() == WorkerSnapshot("stopped", restarts=1)
+
+
+def test_a_requested_stop_starts_no_worker_again_and_does_not_wait(worker, tmp_path):
+    supervisor = worker("exit")  # exits 0.1 s after it is ready; restarted after 0.05 s
+    supervisor.start()
+    wait_for(lambda: supervisor.snapshot().state == "ready")
+    started = time.monotonic()
+    supervisor.request_stop()
+    assert time.monotonic() - started < 0.05
+    time.sleep(0.5)  # the worker has exited by now, and would have been started again
+    assert (tmp_path / "count").read_text() == "1"
+    supervisor.stop()
+    assert supervisor.snapshot() == WorkerSnapshot("stopped")
+
+
+# An app as a demo's is, with two supervised workers: it stops them with stop_all when it gets
+# SIGTERM. Its workers stop on the same SIGTERM, the first one slowly (a model server that takes
+# a while to stop); each snapshot it goes through is logged as a JSON line.
+APP = r"""
+import json, os, signal, sys, threading
+from sima_demo_board.worker import Supervisor, stop_all
+stop = threading.Event()
+signal.signal(signal.SIGTERM, lambda *_: stop.set())
+log = open(sys.argv[2], "a", buffering=1)
+def logged(name):
+    return lambda snapshot: log.write(json.dumps({"worker": name, **snapshot.view()}) + "\n")
+supervisors = [
+    Supervisor(name, [sys.executable, sys.argv[1]], dict(os.environ, STOP_S=stop_s),
+               logged(name), delays_s=(0.05,))
+    for name, stop_s in (("slow", "0.5"), ("quick", "0"))
+]
+for supervisor in supervisors:
+    supervisor.start()
+stop.wait()
+stop_all(supervisors)
+"""
+APP_WORKER = r"""
+import os, time
+from sima_demo_board.worker import emit, status_pipe, stop_event
+stop = stop_event()
+status = status_pipe()
+emit(status, "ready")
+stop.wait()
+time.sleep(float(os.environ["STOP_S"]))
+"""
+
+
+def test_down_signalling_the_app_and_its_workers_together_restarts_none(tmp_path):
+    """`./demo.py down` sends SIGTERM to the app's whole process group at once."""
+    (tmp_path / "app.py").write_text(APP)
+    (tmp_path / "worker.py").write_text(APP_WORKER)
+    log = tmp_path / "log"
+    log.touch()
+    app = subprocess.Popen(
+        [sys.executable, str(tmp_path / "app.py"), str(tmp_path / "worker.py"), str(log)],
+        start_new_session=True,
+    )
+
+    def snapshots():
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+    try:
+        wait_for(lambda: sum(s["state"] == "ready" for s in snapshots()) == 2)
+        os.killpg(app.pid, signal.SIGTERM)
+        assert app.wait(timeout=10) == 0
+    finally:
+        if app.poll() is None:
+            os.killpg(app.pid, signal.SIGKILL)
+    after_ready = [s for s in snapshots() if s["state"] != "ready"]
+    assert sorted(after_ready, key=lambda s: s["worker"]) == [
+        {"worker": name, "state": "stopped", "detail": None, "waiting": None, "restarts": 0}
+        for name in ("quick", "slow")
+    ]
+    assert sum(s["state"] == "ready" for s in snapshots()) == 2  # no worker started again

@@ -26,7 +26,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Literal, TextIO
 
@@ -95,8 +95,12 @@ class WorkerSnapshot:
 class Supervisor:
     """Keeps the worker `argv` (run with the environment `env`, `DEMO_STATUS_FD` added) running
     once started; `on_change(snapshot)` is called at each change, from the supervisor's thread
-    (the last, `stopped`, from `stop`'s caller). `name` names it in its details (`model worker
-    exited with code 1`)."""
+    (the last, `stopped`, from the thread that stops it). `name` names it in its details (`model
+    worker exited with code 1`).
+
+    An app that stops tells every supervisor at once (`stop_all`): `./demo.py down` signals the
+    app and its workers together, and a supervisor not told yet would take its worker's exit for
+    a crash and start it again."""
 
     def __init__(
         self,
@@ -140,10 +144,16 @@ class Supervisor:
         self._thread.start()
         return self
 
-    def stop(self) -> None:
-        """Closes the worker's stdin and sends SIGTERM, SIGKILL after `stop_timeout_s`; no
-        restart after it."""
+    def request_stop(self) -> None:
+        """Says that the app stops, without waiting: from now on the worker is not started
+        again, and its exit is no crash. `stop` then ends it."""
         self._stopping.set()
+
+    def stop(self) -> None:
+        """Stops the worker for good (`request_stop`) and waits for it: closes its stdin and
+        sends SIGTERM, SIGKILL after `stop_timeout_s`. The snapshot is then `stopped`, without
+        a detail."""
+        self.request_stop()
         with self._lock:
             process = self._process
         if process and process.poll() is None:
@@ -159,7 +169,7 @@ class Supervisor:
                 process.wait()
         if self._thread:
             self._thread.join()
-        self._set(state="stopped", waiting=None)
+        self._set(state="stopped", detail=None, waiting=None)
 
     def _set(self, **changes) -> None:
         with self._lock:
@@ -245,3 +255,21 @@ class Supervisor:
                 elif kind == "error":
                     error = str(event.get("message") or "unknown error")
         return error, ready_at
+
+
+def stop_all(supervisors: Iterable[Supervisor]) -> None:
+    """Stops every supervisor's worker: tells them all first (`request_stop`), so that none
+    takes its worker's exit for a crash while another is still stopping, then stops them in
+    parallel and returns once all are `stopped`. An app calls it as soon as it is told to stop,
+    before the rest of its teardown."""
+    supervisors = list(supervisors)
+    for supervisor in supervisors:
+        supervisor.request_stop()
+    threads = [
+        threading.Thread(target=supervisor.stop, name=f"stop {supervisor.name}")
+        for supervisor in supervisors
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()

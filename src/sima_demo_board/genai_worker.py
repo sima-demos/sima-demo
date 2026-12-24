@@ -4,9 +4,10 @@ supervises (`worker.py`). The app starts it with
 
     worker = genai_worker.supervisor(manifest, port, on_change).start()
 
-and, while it is ready, reaches the models at `http://127.0.0.1:<port>` (GenAIServer's
-`/v1/chat/completions`, `/v1/audio/transcriptions`). It runs in the app's Python, which must
-import pyneat, as `python -u -m sima_demo_board.genai_worker` with the app's environment and:
+stops it, with its other workers' supervisors, through `worker.stop_all`, and while it is ready
+reaches the models at `http://127.0.0.1:<port>` (GenAIServer's `/v1/chat/completions`,
+`/v1/audio/transcriptions`). It runs in the app's Python, which must import pyneat, as
+`python -u -m sima_demo_board.genai_worker` with the app's environment and:
 
 - `DEMO_LLIMA_MANIFEST`, `DEMO_GENAI_PORT`: the manifest and the port (`supervisor` sets them);
 - `DEMO_LLIMA_STORE`: the llima store the models are in (the demo's `env` passes it to the app:

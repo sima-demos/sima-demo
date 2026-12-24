@@ -54,8 +54,10 @@ language or speech model uses the same ones.
 
 - **Workers** (board side, `sima_demo_board.worker`): a `Supervisor` starts a process of the app's
   beside its page server, follows the status lines it writes, starts it again with growing waits
-  when it ends or fails, and stops it with the app; the worker side is `status_pipe`, `emit` and
-  `stop_event`. See [Workers](#workers).
+  when it ends or fails, and stops it with the app: `stop_all(supervisors)` tells every
+  supervisor first (`request_stop`), then stops them together, so that none takes its worker's
+  exit for a crash when `./demo.py down` signals the app and its workers at once. The worker side
+  is `status_pipe`, `emit` and `stop_event`. See [Workers](#workers).
 - **A GenAI worker** (`sima_demo_board.genai_worker`): pyneat's `GenAIServer` on 127.0.0.1 with
   the LLiMa models a JSON manifest names, each loaded and warmed, as such a worker. See
   [A GenAI worker](#a-genai-worker).
@@ -1337,7 +1339,7 @@ the app.
 import os
 import sys
 
-from sima_demo_board.worker import Supervisor
+from sima_demo_board.worker import Supervisor, stop_all
 
 
 def on_change(snapshot):  # at each change: from the supervisor's thread, `stopped` from stop()
@@ -1359,8 +1361,19 @@ def health():  # PageServer(..., health=health)
     }
 
 
-worker.stop()  # when the app stops: closes its stdin, SIGTERM, SIGKILL after stop_timeout_s
+stop.wait()  # the app's own stop: an event its SIGTERM handler sets
+stop_all([worker])  # first, before the rest of the app's teardown
+server.stop()
 ```
+
+Call `stop_all(supervisors)` right after the app's stop signal, before any other teardown, with
+every supervisor of the app. `./demo.py down` sends SIGTERM to the app and its workers at the same
+moment, so each worker ends by itself; a supervisor that was not told the app stops yet takes
+that for a crash (`restarting`) and starts the worker again, a model load during shutdown.
+`stop_all` tells every supervisor first (`supervisor.request_stop()`, which does not wait), then
+stops them in parallel (each `supervisor.stop()`: closes the worker's stdin, SIGTERM, SIGKILL
+after `stop_timeout_s`) and returns once each is `stopped`, without a `detail`. Stopping the
+supervisors one by one with `stop()` leaves that window open for all but the first.
 
 The worker writes JSON lines on the file descriptor in `DEMO_STATUS_FD`: `waiting` (what it does
 while it starts, any number), `ready`, and `error` (why it is about to exit). Its stdout and stderr
@@ -1435,6 +1448,8 @@ manifest = Path(__file__).resolve().parents[2] / "models" / "manifest.json"
 worker = genai_worker.supervisor(manifest, 8092, on_change).start()
 # while worker.snapshot().state == "ready": http://127.0.0.1:8092/v1/chat/completions,
 # /v1/audio/transcriptions
+...
+stop_all([worker])  # sima_demo_board.worker.stop_all, as soon as the app stops
 ```
 
 `genai_worker.supervisor(manifest, port, on_change, name="model worker", env=os.environ,
