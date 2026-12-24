@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, get_args, runtime_checkable
 
 from sima_demo.names import PART_NAME
 
@@ -22,7 +22,9 @@ if TYPE_CHECKING:
 
 DEFAULT_STATE = "missing"
 STATES = (DEFAULT_STATE, "outdated", "badsum")
-IN_UP = ("fix", "check")
+# What `up` does with a step (`Step.in_up`).
+InUp = Literal["fix", "check", "present"]
+IN_UP: tuple[str, ...] = get_args(InUp)
 
 
 @dataclass(frozen=True)
@@ -46,8 +48,9 @@ class StepFailed(Exception):
 
 class Step(Protocol):
     """A step may also carry these, which the library reads with defaults (a step without them
-    behaves as before): `in_up` (`"fix"`, or `"check"`: `up` only checks the step and says
-    `run ./demo.py setup` when it is not ready), `optional` (False; True: setup runs it only when
+    behaves as before): `in_up` (`"fix"`; `"check"`: `up` only checks the step and says
+    `run ./demo.py setup` when it is not ready; `"present"`: as `"check"`, but `up` runs with
+    the step OUTDATED and says so), `optional` (False; True: setup runs it only when
     named in `--only`), `role` (None: the demo's first role; a role's name; or `HOST` for a
     step that only works on the host, whose context is the first role's) and `long_command`
     (None; the name of the long board command its fix runs with `ctx.run_long`, which no part
@@ -69,9 +72,10 @@ class Step(Protocol):
 
 
 def in_up_value(name: str, in_up: object) -> str:
-    """`in_up`, when it is `"fix"` or `"check"`: what `up` does with the step `name`."""
+    """`in_up`, when it is one of `IN_UP`: what `up` does with the step `name`."""
     if in_up not in IN_UP:
-        raise ValueError(f"the step {name!r}: in_up is 'fix' or 'check', not {in_up!r}")
+        *first, last = (repr(value) for value in IN_UP)
+        raise ValueError(f"the step {name!r}: in_up is {', '.join(first)} or {last}, not {in_up!r}")
     return in_up
 
 
@@ -162,7 +166,7 @@ class FunctionStep:
         readme: str,
         fixable: bool,
         *,
-        in_up: Literal["fix", "check"] = "fix",
+        in_up: InUp = "fix",
         optional: bool = False,
         role: str | None = None,
     ):

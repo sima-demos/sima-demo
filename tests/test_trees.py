@@ -86,7 +86,7 @@ def test_the_steps_flags(tmp_path: Path):
     assert (step.in_up, step.optional, step.role) == ("fix", False, "car")
     assert board_tree("maps", "data/maps", "maps", readme="Maps").role is None
     assert board_tree("maps", "data/maps", "maps", readme="Maps", in_up="check").in_up == "check"
-    with pytest.raises(ValueError, match="the step 'maps': in_up is 'fix' or 'check'"):
+    with pytest.raises(ValueError, match="the step 'maps': in_up is 'fix', 'check' or 'present'"):
         board_tree("maps", "data/maps", "maps", readme="Maps", in_up="sometimes")
 
 

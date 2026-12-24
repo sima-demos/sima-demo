@@ -21,7 +21,7 @@ from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, NoReturn, TypeGuard
+from typing import NoReturn, TypeGuard
 
 from sima_demo.boards import (
     Board,
@@ -143,12 +143,14 @@ from sima_demo.steps import (
     DEFAULT_STATE,
     Detailed,
     FunctionStep,
+    InUp,
     Problem,
     StatusPart,
     Step,
     StepBuilder,
     StepFailed,
     fixable_now,
+    in_up_value,
     kind_of,
     status_lines,
     status_ok,
@@ -487,7 +489,7 @@ class Demo:
         *,
         readme: str | None = None,
         fixable: bool = True,
-        in_up: Literal["fix", "check"] = "fix",
+        in_up: InUp = "fix",
         optional: bool = False,
         role: str | None = None,
     ) -> StepBuilder:
@@ -502,7 +504,8 @@ class Demo:
         The first call names the README section (under Requirements) its problems point to, and
         may set: `in_up="check"` (`up` only checks the step and fails with `run ./demo.py setup`
         when it is not ready, for work that takes long; fix steps listed before it still run in
-        `up`), `optional=True` (setup runs it only
+        `up`), `in_up="present"` (as `"check"`, but `up` runs with the step when its problem is
+        `outdated` and says so), `optional=True` (setup runs it only
         for `setup --only NAME`) and `role` (the role whose board the step's context is for;
         default the first role; `HOST` for a step on the host, with the first role's context).
         """
@@ -520,10 +523,16 @@ class Demo:
         return StepBuilder(step)
 
     def _check_steps(self) -> None:
-        """Every own step has what it needs to run (a demo author's mistake otherwise)."""
+        """Every own step has what it needs to run (a demo author's mistake otherwise). A step's
+        unknown `in_up` (one of the demo's own step classes: the library's steps refuse it when
+        made) fails every verb in one line, exit 1: 0.4.3 ran such a step as `"fix"`."""
         for step in self.steps:
             if isinstance(own := kind_of(step), FunctionStep) and (missing := own.missing()):
                 raise ValueError(missing)
+            try:
+                in_up_value(step.name, getattr(step, "in_up", "fix"))
+            except ValueError as error:  # a step class of the demo's own: one line, exit 1
+                raise Failed(str(error)) from error
             role = getattr(step, "role", None)
             if role is not None and role != HOST and role not in self.roles:
                 raise ValueError(self._role_error(step.name, role))
@@ -864,7 +873,9 @@ class _Session:
         Optional steps run only when `--only` names them (`--check` lists the others as
         SKIPPED); with `--only`, only the named steps run. In `up`, a step with `in_up="check"`
         is only checked: `up` fails when it is not ready, naming every such step that is not (the
-        fix steps listed before the first one still run).
+        fix steps listed before the first one still run). A step with `in_up="present"` is only
+        checked too, and counts as one of those, unless its problem is `outdated`: then `up`
+        says it runs with it OUTDATED and goes on.
 
         With `fix`, it stops at the first step whose fix failed or did not make it ready, or
         whose problem is a gate's (`ReportOnly.gate`), and lists the later steps as NOT RUN, so no
@@ -886,7 +897,8 @@ class _Session:
                         f"  {'SKIPPED':<9} {step.name} (optional: setup --only {step.name})"
                     )
                 continue
-            check_only = up and getattr(step, "in_up", "fix") == "check"
+            in_up = getattr(step, "in_up", "fix") if up else "fix"
+            check_only = in_up != "fix"
             if not_ready and not check_only:
                 continue  # up fails: nothing more is fixed, only the check-only steps are asked
             step_ctx = self._step_context(ctx, step)
@@ -898,6 +910,14 @@ class _Session:
                     fixable and getattr(step, "answers_the_board", False)
                 ):
                     ctx.log_setup(f"{step.name}: {problem.message}")
+                elif in_up == "present" and problem.state == "outdated":
+                    line = (
+                        f"{self._problem_line(step, problem)}; up runs with it, "
+                        "./demo.py setup brings it up to date"
+                    )
+                    self.host.say(line)
+                    ctx.log_setup(line.strip())
+                    continue
                 elif check_only:
                     not_ready.append(f"{step.name} is not ready ({problem.message})")
                     ctx.log_setup(f"{step.name}: {problem.message} (up only checks this step)")
@@ -916,12 +936,7 @@ class _Session:
                     detail = f" ({kind.detail(step_ctx)})" if isinstance(kind, Detailed) else ""
                     self.host.say(f"  {'ok':<9} {step.name}{detail}")
                 continue
-            # v0.2's text for the default state, the other states upper-case
-            state = problem.state if problem.state == DEFAULT_STATE else problem.state.upper()
-            self.host.say(
-                f"  {state:<9} {step.name}: {problem.message} "
-                f"[README.md, Requirements: {problem.readme}]"
-            )
+            self.host.say(self._problem_line(step, problem))
             left = True
             if (
                 fix
@@ -936,6 +951,16 @@ class _Session:
             error = Unreachable if self.board_silent else Failed
             raise error(f"{'; '.join(not_ready)}: run ./demo.py setup")
         return left
+
+    @staticmethod
+    def _problem_line(step: Step, problem: Problem) -> str:
+        """The line setup lists `step`'s problem with: its state, message and README section."""
+        # v0.2's text for the default state, the other states upper-case
+        state = problem.state if problem.state == DEFAULT_STATE else problem.state.upper()
+        return (
+            f"  {state:<9} {step.name}: {problem.message} "
+            f"[README.md, Requirements: {problem.readme}]"
+        )
 
     def _selected(self, step: Step) -> bool:
         """Whether this run goes through `step`: the `--only` ones, and an optional step only

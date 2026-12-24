@@ -234,9 +234,10 @@ def debs_installed(
 
     When the board user cannot use sudo without a password, it fails with the commands to run on
     the board by hand instead.
-    `up` only checks it unless `in_up="fix"` (it needs sudo and may take long). Its problems
-    point to the README section `readme`; `role` is the role whose board it installs on
-    (default: the first)."""
+    `up` only checks it unless `in_up="fix"` (it needs sudo and may take long); not a step for
+    `in_up="present"`, as its `outdated` may leave packages missing. Its problems point to the
+    README section `readme`; `role` is the role whose board it installs on (default: the
+    first)."""
     return _DebsInstalled(name, debs, packages, hold, archive, readme, role, in_up)
 
 

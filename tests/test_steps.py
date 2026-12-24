@@ -1805,10 +1805,13 @@ def test_every_step_checks_in_up_with_the_same_rule():
         ),
     ]
     for make in makers:
-        assert [make(value).in_up for value in ("fix", "check")] == ["fix", "check"]
+        values = ["fix", "check", "present"]
+        assert [make(value).in_up for value in values] == values
         with pytest.raises(ValueError) as refused:
             make("sometimes")
-        assert str(refused.value) == "the step 's': in_up is 'fix' or 'check', not 'sometimes'"
+        assert str(refused.value) == (
+            "the step 's': in_up is 'fix', 'check' or 'present', not 'sometimes'"
+        )
 
 
 # --- wrapped steps: a demo's check or fix around a library step ----------------------------------

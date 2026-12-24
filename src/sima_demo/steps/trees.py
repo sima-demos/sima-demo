@@ -411,7 +411,8 @@ def board_tree(
 
     The step is OK when the folder is on the board and its stamp equals the hash of the sources
     as they are now; the fix copies them all and swaps the copy in (the old folder deleted with
-    the guarded delete). `up` fixes it too unless `in_up="check"` (a tree whose copy takes long).
+    the guarded delete). `up` fixes it too unless `in_up` is `"check"` or `"present"` (a tree
+    whose copy takes long).
     Its problems point to the README section `readme`; `role` is the role whose board it fills
     (default: the first).
     """

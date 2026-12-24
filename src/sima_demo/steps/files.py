@@ -303,8 +303,9 @@ def board_files(
     one board command reads them all, and a problem names each missing, outdated and left-over
     file. The fix writes each missing or outdated file whole, and only those, and removes each
     one left over (`rm -f`: never a folder). A folder of the step that is a symlink, or lies in
-    one, is refused on the board. `up` fixes it too unless `in_up="check"`. Its problems point
-    to the README section `readme`; `role` is the role whose board it writes on (default: the
+    one, is refused on the board. `up` fixes it too unless `in_up` is `"check"` or `"present"`
+    (its `outdated` may leave files missing: not a step for `"present"`). Its problems point to
+    the README section `readme`; `role` is the role whose board it writes on (default: the
     first).
     """
     return _BoardFiles(name, folder, files, readme, role, in_up)

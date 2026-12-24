@@ -288,7 +288,7 @@ def test_the_steps_flags():
         board_files("../env", "env", lambda ctx: {}, readme="Env")
     with pytest.raises(ValueError, match="are a function of the context"):
         board_files("env", "env", {"a": "b"}, readme="Env")
-    with pytest.raises(ValueError, match="in_up is 'fix' or 'check'"):
+    with pytest.raises(ValueError, match="in_up is 'fix', 'check' or 'present'"):
         env_step(in_up="sometimes")
 
 

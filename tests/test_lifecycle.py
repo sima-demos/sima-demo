@@ -3354,6 +3354,160 @@ def test_setup_fixes_a_check_only_step(world: World):
     assert world.run(demo, "up").code == 0  # ready now: up only checks
 
 
+def stated_step(demo: Demo, name: str, state: str, calls: list[str], **options) -> None:
+    """A step whose check finds it not ready in `state` until its fix ran (`calls` says)."""
+
+    @demo.step(name, readme=name.title(), **options).check
+    def looked(ctx: Context) -> Problem | None:
+        calls.append(f"check {name}")
+        return None if f"fix {name}" in calls else Problem(f"{name} is {state}", "X", state=state)
+
+    @demo.step(name).fix
+    def made(ctx: Context) -> None:
+        calls.append(f"fix {name}")
+
+
+OUTDATED_IN_UP = (
+    "  OUTDATED  bags: bags is outdated [README.md, Requirements: X]; up runs with it, "
+    "./demo.py setup brings it up to date"
+)
+
+
+def test_up_runs_with_a_present_step_that_is_outdated(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    stated_step(demo, "bags", "outdated", calls, in_up="present")
+    stated_step(demo, "late", "missing", calls)
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert OUTDATED_IN_UP in result.lines
+    log = (world.checkout / ".demo" / "logs" / "setup.log").read_text()
+    assert f"{OUTDATED_IN_UP.strip()}\n" in log
+    assert calls == ["check bags", "check late", "fix late", "check late"]
+    assert world.started() and world.up_file.exists()
+
+
+@pytest.mark.parametrize("state", ["missing", "badsum"])
+def test_up_refuses_a_present_step_in_any_other_state(world: World, state: str):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    stated_step(demo, "bags", state, calls, in_up="present")
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert f"demo.py: bags is not ready (bags is {state}): run ./demo.py setup" in result.err
+    assert "OUTDATED" not in result.out
+    assert calls == ["check bags"] and world.started() == [] and not world.up_file.exists()
+
+
+def test_up_still_refuses_a_check_only_step_that_is_outdated(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    stated_step(demo, "bags", "outdated", calls, in_up="check")
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert "demo.py: bags is not ready (bags is outdated): run ./demo.py setup" in result.err
+    assert calls == ["check bags"] and world.started() == []
+
+
+def test_up_on_a_silent_board_still_names_an_outdated_check_only_step(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    stated_step(demo, "bags", "outdated", calls, in_up="check")
+    world.fake.unreachable = True
+    result = world.run(demo, "up")
+    assert result.code == 4
+    assert "demo.py: bags is not ready (bags is outdated): run ./demo.py setup" in result.err
+    assert "OUTDATED" not in result.out and world.started() == []
+
+
+def test_up_on_a_silent_board_blames_the_board_not_an_outdated_present_step(world: World):
+    """The board's own problem refuses up; the present step is not named as a blocker, so the
+    user is not sent to a long setup when a board that answers is all that is missing."""
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    stated_step(demo, "bags", "outdated", calls, in_up="present")
+    world.fake.unreachable = True
+    result = world.run(demo, "up")
+    assert result.code == 4
+    assert f"  missing   pairing: the board does not answer at {TARGET} " in result.out
+    assert OUTDATED_IN_UP in result.lines
+    assert result.err.splitlines()[-1] == (
+        "demo.py: setup is not complete: fix what is listed above, then run ./demo.py up again"
+    )
+    assert "bags is not ready" not in result.err and world.started() == []
+
+
+@pytest.mark.parametrize("present_first", [False, True])
+def test_up_names_only_the_check_only_step_beside_an_outdated_present_one(
+    world: World, present_first: bool
+):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    if present_first:
+        stated_step(demo, "bags", "outdated", calls, in_up="present")
+    long_step(demo, calls, ready_at=world.checkout / "built", in_up="check")
+    if not present_first:
+        stated_step(demo, "bags", "outdated", calls, in_up="present")
+    result = world.run(demo, "up")
+    assert result.code == 1
+    assert result.err.splitlines()[-1] == (
+        "demo.py: build is not ready (the build is missing): run ./demo.py setup"
+    )
+    assert OUTDATED_IN_UP in result.lines
+    order = ["check bags", "check"] if present_first else ["check", "check bags"]
+    assert calls == order and world.started() == []
+
+
+def test_setup_treats_a_present_step_as_any_step(world: World):
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    calls: list[str] = []
+    stated_step(demo, "bags", "outdated", calls, in_up="present")
+    check = world.run(demo, "setup", "--check")
+    assert check.code == 1
+    assert "  OUTDATED  bags: bags is outdated [README.md, Requirements: X]" in check.lines
+    assert calls == ["check bags"]
+    assert world.run(demo, "setup").code == 0
+    assert calls == ["check bags", "check bags", "fix bags", "check bags"]
+    up = world.run(demo, "up")
+    assert up.code == 0 and "OUTDATED" not in up.out
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+def test_a_class_step_with_an_unknown_in_up_is_refused(world: World, wrap: bool):
+    class Bags:
+        name = "bags"
+        fixable = False
+
+        def __init__(self, in_up: str):
+            self.in_up = in_up
+
+        def check(self, ctx: Context) -> None:
+            return None
+
+        def fix(self, ctx: Context) -> None:
+            raise AssertionError("never fixed")
+
+    def demo_with(in_up: str) -> Demo:
+        step = wrapped(Bags(in_up)) if wrap else Bags(in_up)
+        return Demo("demo-template", "tracker_demo", steps=[step])
+
+    for verb in (("setup", "--check"), ("up",), ("status",), ("down",)):
+        for wrong in ("sometimes", None):
+            result = world.run(demo_with(wrong), *verb)
+            assert (result.code, result.out) == (1, ""), verb
+            assert result.err == (
+                f"demo.py: the step 'bags': in_up is 'fix', 'check' or 'present', not {wrong!r}\n"
+            )
+    assert world.run(demo_with("present"), "setup", "--check").code == 0
+
+
 def test_optional_step_runs_only_with_only(world: World):
     demo, _ = make_demo(world)
     ready(world, demo)
