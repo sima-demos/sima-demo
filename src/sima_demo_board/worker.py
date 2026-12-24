@@ -95,8 +95,9 @@ class WorkerSnapshot:
 class Supervisor:
     """Keeps the worker `argv` (run with the environment `env`, `DEMO_STATUS_FD` added) running
     once started; `on_change(snapshot)` is called at each change, from the supervisor's thread
-    (the last, `stopped`, from the thread that stops it). `name` names it in its details (`model
-    worker exited with code 1`).
+    (the last, `stopped`, from the thread that stops it: `stop_all` stops each in a thread of its
+    own, so the `on_change` of different supervisors may then run at once). `name` names it in
+    its details (`model worker exited with code 1`).
 
     An app that stops tells every supervisor at once (`stop_all`): `./demo.py down` signals the
     app and its workers together, and a supervisor not told yet would take its worker's exit for
@@ -261,15 +262,29 @@ def stop_all(supervisors: Iterable[Supervisor]) -> None:
     """Stops every supervisor's worker: tells them all first (`request_stop`), so that none
     takes its worker's exit for a crash while another is still stopping, then stops them in
     parallel and returns once all are `stopped`. An app calls it as soon as it is told to stop,
-    before the rest of its teardown."""
+    before the rest of its teardown (or, when its main thread is busy, once that ends: its signal
+    handler calls each supervisor's `request_stop` then). Each `on_change` of `stopped` comes from
+    a thread of its own (`stop <name>`), so those of different supervisors may run at once. When a
+    stop raises (an `on_change` that fails, say), the others still finish, and the first error is
+    raised once all have."""
     supervisors = list(supervisors)
     for supervisor in supervisors:
         supervisor.request_stop()
+    errors: list[BaseException] = []
+
+    def stop(supervisor: Supervisor) -> None:
+        try:
+            supervisor.stop()
+        except BaseException as error:  # raised below, once every stop has ended
+            errors.append(error)
+
     threads = [
-        threading.Thread(target=supervisor.stop, name=f"stop {supervisor.name}")
+        threading.Thread(target=stop, args=(supervisor,), name=f"stop {supervisor.name}")
         for supervisor in supervisors
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
+    if errors:
+        raise errors[0]

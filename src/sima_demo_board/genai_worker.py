@@ -4,7 +4,8 @@ supervises (`worker.py`). The app starts it with
 
     worker = genai_worker.supervisor(manifest, port, on_change).start()
 
-stops it, with its other workers' supervisors, through `worker.stop_all`, and while it is ready
+stops it with `sima_demo_board.worker.stop_all([worker, ...])` (with its other workers'
+supervisors), and while it is ready
 reaches the models at `http://127.0.0.1:<port>` (GenAIServer's `/v1/chat/completions`,
 `/v1/audio/transcriptions`). It runs in the app's Python, which must import pyneat, as
 `python -u -m sima_demo_board.genai_worker` with the app's environment and:

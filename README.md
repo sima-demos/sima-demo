@@ -1342,7 +1342,7 @@ import sys
 from sima_demo_board.worker import Supervisor, stop_all
 
 
-def on_change(snapshot):  # at each change: from the supervisor's thread, `stopped` from stop()
+def on_change(snapshot):  # at each change, from the supervisor's thread (`stopped`: see below)
     print(f"worker: {snapshot.state}", flush=True)  # the app's log
     server.publish({"type": "worker", "worker": snapshot.view()})
 
@@ -1373,7 +1373,27 @@ that for a crash (`restarting`) and starts the worker again, a model load during
 `stop_all` tells every supervisor first (`supervisor.request_stop()`, which does not wait), then
 stops them in parallel (each `supervisor.stop()`: closes the worker's stdin, SIGTERM, SIGKILL
 after `stop_timeout_s`) and returns once each is `stopped`, without a `detail`. Stopping the
-supervisors one by one with `stop()` leaves that window open for all but the first.
+supervisors one by one with `stop()` leaves that window open for all but the first. Each
+supervisor's last `on_change`, `stopped`, comes from a `stop <name>` thread of `stop_all`'s, so
+the `on_change` of different supervisors may run at the same time: an `on_change` that shares
+state with another takes a lock. A stop that raises (a failing `on_change`) lets the others
+finish; `stop_all` then raises the first error.
+
+An app whose main thread does not wait on a stop event but runs a loop of its own (a video
+pipeline whose signal handler only ends the loop, its teardown after) tells its supervisors in
+the signal handler, which does not wait, and stops them once the loop has ended:
+
+```python
+def on_sigterm(signum, frame):
+    pipeline.stop()  # ends the loop
+    for supervisor in supervisors:
+        supervisor.request_stop()
+
+
+signal.signal(signal.SIGTERM, on_sigterm)
+pipeline.run()  # returns once the loop has ended and the pipeline is torn down
+stop_all(supervisors)
+```
 
 The worker writes JSON lines on the file descriptor in `DEMO_STATUS_FD`: `waiting` (what it does
 while it starts, any number), `ready`, and `error` (why it is about to exit). Its stdout and stderr

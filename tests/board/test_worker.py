@@ -12,7 +12,7 @@ import time
 import pytest
 from helpers import launch_worker, wait_for
 
-from sima_demo_board.worker import Supervisor, WorkerSnapshot, emit
+from sima_demo_board.worker import Supervisor, WorkerSnapshot, emit, stop_all
 
 # A worker that plays the parts the tests need, one per start: the modes are a comma-separated
 # list in FAKE_MODES, the n-th start taking the n-th (the last repeats).
@@ -255,6 +255,33 @@ def test_a_requested_stop_starts_no_worker_again_and_does_not_wait(worker, tmp_p
     assert supervisor.snapshot() == WorkerSnapshot("stopped")
 
 
+def test_stop_all_stops_never_started_and_already_stopped_supervisors(worker, tmp_path):
+    never = worker("ready")
+    stopped = worker("ready").start()
+    wait_for(lambda: stopped.snapshot().state == "ready")
+    stopped.stop()
+    changes = len(stopped.changes)
+    stop_all([never, stopped])
+    assert never.snapshot() == stopped.snapshot() == WorkerSnapshot("stopped")
+    assert len(stopped.changes) == changes  # no second `stopped`
+    assert (tmp_path / "count").read_text() == "1"  # only the one that was started ran
+
+
+def test_stop_all_raises_the_first_error_once_every_stop_has_ended(worker):
+    failing, other = worker("ready").start(), worker("ready").start()
+    wait_for(lambda: failing.snapshot().state == other.snapshot().state == "ready")
+
+    def on_change(snapshot):
+        if snapshot.state == "stopped":
+            raise RuntimeError("the page is gone")
+
+    failing.on_change = on_change
+    with pytest.raises(RuntimeError, match="the page is gone"):
+        stop_all([failing, other])
+    assert other.snapshot().state == "stopped"
+    assert other.process_exit_code() is not None  # its worker ended too
+
+
 # An app as a demo's is, with two supervised workers: it stops them with stop_all when it gets
 # SIGTERM. Its workers stop on the same SIGTERM, the first one slowly (a model server that takes
 # a while to stop); each snapshot it goes through is logged as a JSON line.
@@ -264,8 +291,12 @@ from sima_demo_board.worker import Supervisor, stop_all
 stop = threading.Event()
 signal.signal(signal.SIGTERM, lambda *_: stop.set())
 log = open(sys.argv[2], "a", buffering=1)
+log_lock = threading.Lock()  # stop_all's threads log at once
 def logged(name):
-    return lambda snapshot: log.write(json.dumps({"worker": name, **snapshot.view()}) + "\n")
+    def write(snapshot):
+        with log_lock:
+            log.write(json.dumps({"worker": name, **snapshot.view()}) + "\n")
+    return write
 supervisors = [
     Supervisor(name, [sys.executable, sys.argv[1]], dict(os.environ, STOP_S=stop_s),
                logged(name), delays_s=(0.05,))
