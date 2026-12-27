@@ -46,6 +46,15 @@ On the board, the library's own commands need:
 Nothing is installed on the board for the library: the board-side base needs only the board's
 Python.
 
+## What changed in 0.5.1
+
+A `demo.py` written for 0.5.0 keeps working; every name keeps its meaning.
+
+- **`models.hf_models(..., kind="dataset")`** fetches from a Hugging Face dataset repository
+  (`https://huggingface.co/datasets/<repo>/resolve/<revision>/<file>`) as it fetches from a model
+  repository: the same manifest, the same full commit id, public, no token. `kind` is `"model"`
+  (the default, as before) or `"dataset"`; any other value is refused when the demo is defined.
+
 ## What changed in 0.5.0
 
 A `demo.py` written for 0.4.3 keeps working; every name keeps its meaning. New names only add.
@@ -220,7 +229,7 @@ A patch release; everything 0.3.0 exports keeps its name and meaning.
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.5.0"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.5.1"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
@@ -925,7 +934,7 @@ Ready-made steps, in `sima_demo.steps`:
 | `insight.source(slot, codecs=None)` | Insight's source `src<slot>` has a stream, and with `codecs` (names as Insight gives them, `("h264", "h265")`) one in one of them. |
 | `models.model_browser(id, variant, file)` | A model package from the Model Browser (`sima-cli models download`). |
 | `models.release_models(manifest, repo, tag)` | The packages a manifest pins, from a GitHub release. |
-| `models.hf_models(manifest, repo, revision, into=None)` | The files a manifest pins, from a commit (its full id) of a public Hugging Face model repository, each at its path there: beside the manifest, or in the checkout's folder `into`. `manifest` may instead be a function of the context giving a list of `models.ModelFile(path, size, sha256)`, read from a manifest of the demo's own format; then `into` is required, and a `path` may hold folders (`detector/model.tar.gz`: names of letters, digits, `.`, `_` and `-`, each starting with a letter or digit, joined by `/`; never absolute, never `..`). A path that leads out of `into` through a symlink, or a function that fails or gives anything but distinct `ModelFile`s (one whose path is the folder of another's, `a` and `a/b`, included), fails the step in one line before anything is downloaded. |
+| `models.hf_models(manifest, repo, revision, into=None, kind="model")` | The files a manifest pins, from a commit (its full id) of a public Hugging Face model repository (with `kind="dataset"`, a dataset repository; any other `kind` is refused when the demo is defined), each at its path there: beside the manifest, or in the checkout's folder `into`. `manifest` may instead be a function of the context giving a list of `models.ModelFile(path, size, sha256)`, read from a manifest of the demo's own format; then `into` is required, and a `path` may hold folders (`detector/model.tar.gz`: names of letters, digits, `.`, `_` and `-`, each starting with a letter or digit, joined by `/`; never absolute, never `..`). A path that leads out of `into` through a symlink, or a function that fails or gives anything but distinct `ModelFile`s (one whose path is the folder of another's, `a` and `a/b`, included), fails the step in one line before anything is downloaded. |
 | `llima.llima_models(manifest, in_up="check")` | The LLiMa models `manifest` (a path in the checkout: the GenAI worker's JSON manifest, see [A GenAI worker](#a-genai-worker)) names are in the board's llima store, `llima.llima_store(ctx)`: llima's own on the NVMe drive (`/media/nvme/llima/models`, which the demos share), else `<home>/<demo>/models`. One `llima list` on the board says which are there; the fix pulls the others with the board's `llima pull` (internet on the board, several GB each) as a long board command named `llima` (`ctx.run_long`), printing `pulling <id>` as each starts. It never removes a model. A manifest that is missing or damaged, or a `llima` that does not answer, is its problem. The demo's `env` passes the store to the app (`"DEMO_LLIMA_STORE": llima_store(ctx)`). `up` only checks it unless `in_up="fix"`. |
 | `page.node(version, sha256)` | A Node for the page's build (the container's, or a checked download). |
 | `page.page(build_dir="ui")` | The page is built (`npm ci`, `npm run build`) when its inputs changed. |

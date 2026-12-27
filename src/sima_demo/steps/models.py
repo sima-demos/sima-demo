@@ -1,7 +1,8 @@
 """Ready-made steps for the demo's models: one package from SiMa's Model Browser, or the packages
 a manifest pins (name, size, sha256) from a release of the demo's GitHub repository or from a
-commit of a Hugging Face model repository. From Hugging Face, the files may also come from the
-demo's own list (`ModelFile`s, which may lie in folders), read from a manifest of its own format.
+commit of a Hugging Face model or dataset repository. From Hugging Face, the files may also come
+from the demo's own list (`ModelFile`s, which may lie in folders), read from a manifest of its own
+format.
 
 Downloads go to the checkout's `.demo/download`, which is made fresh for each fix and deleted
 after it (through the guarded delete); a package moves into place only once it is complete.
@@ -40,6 +41,10 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a model id, variant, tag or 
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 COMMIT = re.compile(r"[0-9a-f]{40}")  # a full git commit id
 DOWNLOAD = "download"  # in the checkout's .demo
+# The kinds of Hugging Face repository (each is the noun the messages use), and where each kind's
+# files are on huggingface.co: a model repository's at the root, a dataset repository's below
+# /datasets.
+HF_KINDS = {"model": "", "dataset": "datasets/"}
 
 
 def _name(value: str, what: str) -> str:
@@ -426,39 +431,49 @@ def release_models(manifest: str, repo: str, tag: str):
 
 
 class _HuggingFaceModels(_ManifestModels):
-    def __init__(self, manifest: Files, repo: str, revision: str, into: str | None):
+    def __init__(self, manifest: Files, repo: str, revision: str, into: str | None, kind: str):
         super().__init__(manifest, into)
-        self.repo = _repo(repo, "Hugging Face model repository")
+        if not isinstance(kind, str) or kind not in HF_KINDS:
+            raise ValueError(
+                f"{kind!r} is not a kind of Hugging Face repository "
+                f"({' or '.join(repr(known) for known in HF_KINDS)})"
+            )
+        self.kind = kind
+        self.repo = _repo(repo, f"Hugging Face {kind} repository")
         if not isinstance(revision, str) or not COMMIT.fullmatch(revision):
             raise ValueError(f"{revision!r} is not a full commit id (40 lowercase hex digits)")
         self.revision = revision
 
     def _source(self, ctx: Context) -> _Source:
-        return _HuggingFace(ctx, self.repo, self.revision)
+        return _HuggingFace(ctx, self.kind, self.repo, self.revision)
 
 
 @dataclass(frozen=True)
 class _HuggingFace:
-    """Downloads from one commit of a public Hugging Face model repository."""
+    """Downloads from one commit of a public Hugging Face model or dataset repository."""
 
     ctx: Context
+    kind: str  # a key of HF_KINDS
     repo: str
     revision: str
 
     def download(self, name: str, out: Path) -> None:
-        url = f"https://huggingface.co/{self.repo}/resolve/{self.revision}/{name}"
+        url = f"https://huggingface.co/{HF_KINDS[self.kind]}{self.repo}/resolve/{self.revision}/{name}"
         try:
             public_download(self.ctx, url, out)
         except StepFailed as error:
             raise StepFailed(f"{name} from {self.repo} at {self.revision[:12]}: {error}") from None
 
 
-def hf_models(manifest: Files, repo: str, revision: str, *, into: str | None = None):
-    """The model files from the commit `revision` (its full id) of the public Hugging Face model
-    repository `repo` (`owner/name`), each at its path in the repository: those `manifest` pins
+def hf_models(
+    manifest: Files, repo: str, revision: str, *, into: str | None = None, kind: str = "model"
+):
+    """The model files from the commit `revision` (its full id) of the public Hugging Face
+    repository `repo` (`owner/name`; a model repository, or with `kind="dataset"` a dataset
+    repository), each at its path in the repository: those `manifest` pins
     (a path in the checkout, e.g. `models/manifest`), beside it or in the checkout's folder
     `into`; or those a function of the context gives (`manifest(ctx)`, a list of `ModelFile`s
     whose paths may hold folders: the demo reads a manifest of its own format), in `into`, which
     it then needs. A path that leads out of the folder (through a symlink) fails the step before
     anything is downloaded."""
-    return _HuggingFaceModels(manifest, repo, revision, into)
+    return _HuggingFaceModels(manifest, repo, revision, into, kind)

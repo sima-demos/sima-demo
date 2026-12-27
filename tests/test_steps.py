@@ -815,6 +815,46 @@ def test_hf_models_refuse_arguments_they_cannot_use(arguments):
         hf_models(*arguments)
 
 
+def test_hf_models_download_from_a_dataset_repository(rig: Rig):
+    hugging_face(rig)
+    step = hf_models("models/manifest", HF_REPO, COMMIT, kind="dataset")
+    ctx = rig.ctx()
+    assert (step.name, step.readme, step.fixable) == ("models", "Models", True)
+    step.fix(ctx)
+    assert step.check(ctx) is None
+    for name, data in PACKAGES.items():
+        assert (rig.checkout / "models" / name).read_bytes() == data
+    assert rig.calls("curl") == [
+        f"curl -fsSL -g --max-time 1800 -o {rig.checkout}/.demo/download/{name} "
+        f"https://huggingface.co/datasets/{HF_REPO}/resolve/{COMMIT}/{name}"
+        for name in PACKAGES
+    ]
+
+
+def test_hf_models_kind_model_is_the_default(rig: Rig):
+    hugging_face(rig)
+    hf_models("models/manifest", HF_REPO, COMMIT, kind="model").fix(rig.ctx())
+    assert rig.calls("curl") == [
+        f"curl -fsSL -g --max-time 1800 -o {rig.checkout}/.demo/download/{name} "
+        f"https://huggingface.co/{HF_REPO}/resolve/{COMMIT}/{name}"
+        for name in PACKAGES
+    ]
+
+
+@pytest.mark.parametrize("kind", ["model", "dataset"])
+def test_hf_models_say_which_kind_of_repository_is_not_one(kind):
+    with pytest.raises(ValueError, match=f"is not a Hugging Face {kind} repository"):
+        hf_models("models/manifest", "no-owner", COMMIT, kind=kind)
+
+
+@pytest.mark.parametrize("kind", ["datasets", "Model", "space", "", None])
+def test_hf_models_refuse_a_kind_they_cannot_use(kind):
+    with pytest.raises(
+        ValueError, match=r"is not a kind of Hugging Face repository.*model.*dataset"
+    ):
+        hf_models("models/manifest", HF_REPO, COMMIT, kind=kind)
+
+
 # --- model files in folders, from the demo's own list ---------------------------------------------
 
 FOLDERED = {
