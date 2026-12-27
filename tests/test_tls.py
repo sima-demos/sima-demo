@@ -47,12 +47,15 @@ def san(cert: Path) -> str:
 
 
 def subject(cert: Path) -> str:
-    return subprocess.run(
-        ["openssl", "x509", "-noout", "-subject", "-in", str(cert)],
+    """The certificate's subject in RFC 2253 form (`CN=voice-demo`), which every OpenSSL prints
+    the same way (its default form's spacing differs between versions)."""
+    line = subprocess.run(
+        ["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", str(cert)],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
+    return line.strip().removeprefix("subject=").strip()
 
 
 @needs_openssl
@@ -64,7 +67,7 @@ def test_the_certificate_is_made_for_the_boards_address(tmp_path):
     step.fix(ctx)
     folder = ctx.checkout / "tls"
     assert "IP Address:192.0.2.10" in san(folder / "cert.pem")
-    assert subject(folder / "cert.pem") == "subject=CN = voice-demo\n"  # the demo's name
+    assert subject(folder / "cert.pem") == "CN=voice-demo"  # the demo's name
     assert (folder / "key.pem").stat().st_mode & 0o777 == 0o600
     assert (folder / "cert.pem").stat().st_mode & 0o777 == 0o644
     assert sorted(path.name for path in folder.iterdir()) == ["cert.pem", "key.pem"]

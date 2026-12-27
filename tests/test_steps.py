@@ -1057,6 +1057,32 @@ def test_hf_models_refuse_a_folder_they_cannot_use(manifest, into):
         hf_models(manifest, HF_REPO, COMMIT, into=into)
 
 
+@pytest.mark.parametrize("kind", ["model", "dataset"])
+def test_hf_models_name_their_files_and_folder_by_the_kind_of_repository(rig: Rig, kind):
+    """The messages a step's files and folder cause say "dataset" for a dataset repository and
+    "model" for a model repository."""
+    with pytest.raises(ValueError, match=f"the {kind} folder '/models' is not a path"):
+        hf_models(lambda ctx: [], HF_REPO, COMMIT, into="/models", kind=kind)
+    with pytest.raises(ValueError, match=f"{kind} files a function gives need the folder"):
+        hf_models(lambda ctx: [], HF_REPO, COMMIT, kind=kind)
+    step = hf_models(lambda ctx: 1 / 0, HF_REPO, COMMIT, into="models/packages", kind=kind)
+    with pytest.raises(StepFailed, match=f"^the demo's list of {kind} files \\(models\\): "):
+        step.check(rig.ctx())
+    outside = rig.root / "outside"
+    outside.mkdir()
+    packages = rig.checkout / "models" / "packages"
+    packages.mkdir(parents=True)
+    (packages / "tracker").symlink_to(outside)
+    step = hf_models(lambda ctx: model_files(), HF_REPO, COMMIT, into="models/packages", kind=kind)
+    with pytest.raises(StepFailed, match=f"^the {kind} file tracker/v2/model.tar.gz leads out of "):
+        step.check(rig.ctx())
+    present = hf_models(lambda ctx: model_files(), HF_REPO, COMMIT, into="models/other", kind=kind)
+    assert present.check(rig.ctx()).message == (
+        f"missing or not as the demo's list of {kind} files pins it: "
+        "detector/model.tar.gz tracker/v2/model.tar.gz"
+    )
+
+
 @pytest.mark.parametrize(
     "arguments",
     [

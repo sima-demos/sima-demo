@@ -232,7 +232,6 @@ def read_manifest(path: Path) -> list[Package]:
 
 
 Files = str | Callable[["Context"], Sequence[ModelFile]]  # a manifest, or the demo's own list
-LIST = "list of model files"  # a function's list, as messages call it ("the demo's ...")
 
 
 class _ManifestModels(ABC):
@@ -242,22 +241,28 @@ class _ManifestModels(ABC):
     name = "models"
     readme = "Models"
     fixable = True
+    kind = "model"  # what the files are, as messages call them ("model files"); a HF_KINDS key
 
     def __init__(self, manifest: Files, into: str | None = None):
         if callable(manifest):
             if into is None:
                 raise ValueError(
-                    "model files a function gives need the folder they go into (into=)"
+                    f"{self.kind} files a function gives need the folder they go into (into=)"
                 )
             self.manifest: str | None = None
             self.listed = manifest
         else:
             self.manifest = checkout_file(manifest, "manifest")
-        self.into = None if into is None else checkout_file(into, "model folder")
+        self.into = None if into is None else checkout_file(into, f"{self.kind} folder")
+
+    @property
+    def _list(self) -> str:
+        """A function's list, as messages call it (after "the demo's")."""
+        return f"list of {self.kind} files"
 
     @property
     def _pinned_by(self) -> str:
-        return self.manifest if self.manifest is not None else f"the demo's {LIST}"
+        return self.manifest if self.manifest is not None else f"the demo's {self._list}"
 
     def _files(self, ctx: Context) -> list[ModelFile]:
         """The files, each checked to land inside the folder: the manifest's (OSError,
@@ -270,7 +275,7 @@ class _ManifestModels(ABC):
                 for package in read_manifest(ctx.checkout / self.manifest)
             ]
         else:
-            with demo_code(f"{LIST} ({self.name})"):
+            with demo_code(f"{self._list} ({self.name})"):
                 files = list(self.listed(ctx))
                 for file in files:
                     if not isinstance(file, ModelFile):
@@ -283,7 +288,8 @@ class _ManifestModels(ABC):
         for file in files:
             if not Path(os.path.realpath(folder / file.path)).is_relative_to(real):
                 raise StepFailed(
-                    f"the model file {file.path} leads out of {self._folder_name} (a symlink?)"
+                    f"the {self.kind} file {file.path} leads out of {self._folder_name} "
+                    "(a symlink?)"
                 )
         return files
 
@@ -432,13 +438,13 @@ def release_models(manifest: str, repo: str, tag: str):
 
 class _HuggingFaceModels(_ManifestModels):
     def __init__(self, manifest: Files, repo: str, revision: str, into: str | None, kind: str):
-        super().__init__(manifest, into)
         if not isinstance(kind, str) or kind not in HF_KINDS:
             raise ValueError(
                 f"{kind!r} is not a kind of Hugging Face repository "
                 f"({' or '.join(repr(known) for known in HF_KINDS)})"
             )
         self.kind = kind
+        super().__init__(manifest, into)
         self.repo = _repo(repo, f"Hugging Face {kind} repository")
         if not isinstance(revision, str) or not COMMIT.fullmatch(revision):
             raise ValueError(f"{revision!r} is not a full commit id (40 lowercase hex digits)")
