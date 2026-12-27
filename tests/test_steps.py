@@ -2347,7 +2347,9 @@ def test_a_step_takes_the_name_and_readme_the_demo_gives(kind: str):
 
 
 @kinds
-@pytest.mark.parametrize("name", ["", "Bad Name", "a,b", "UPPER", "a/b", " x", "x\n", 7, b"x"])
+@pytest.mark.parametrize(
+    "name", ["", "Bad Name", "a,b", "UPPER", "a/b", " x", "x\n", "-x", "--only", 7, b"x"]
+)
 def test_a_bad_step_name_is_refused_with_a_sentence(kind: str, name):
     make, default, _ = NAMED_KINDS[kind]
     with pytest.raises(ValueError, match=rf"is not a name for the {default} step"):
@@ -2355,7 +2357,9 @@ def test_a_bad_step_name_is_refused_with_a_sentence(kind: str, name):
 
 
 @kinds
-@pytest.mark.parametrize("readme", ["", "  ", "Two\nlines", 7, b"Models"])
+@pytest.mark.parametrize(
+    "readme", ["", "  ", "Two\nlines", " Models", "Models ", "Models\n", 7, b"Models"]
+)
 def test_a_bad_readme_section_is_refused_with_a_sentence(kind: str, readme):
     make, default, _ = NAMED_KINDS[kind]
     with pytest.raises(ValueError, match=rf"is not a README section for the {default} step"):
@@ -2431,3 +2435,29 @@ def test_only_reaches_a_renamed_step(rig: Rig):
     assert not (rig.checkout / MODEL_FILE).exists()
     refused = rig.run(demo, "setup", "--only", "models")
     assert refused.code != 0
+    assert "--only names no step models" in refused.err
+
+
+# --- kinds a demo cannot hold twice ---------------------------------------------------------------
+
+
+def test_two_page_steps_are_refused_when_the_demo_is_defined():
+    with pytest.raises(ValueError, match=r"'page' and 'page2' are both page steps.*never settle"):
+        make_demo(page("ui2", name="page2"))
+
+
+def test_two_page_steps_are_refused_even_when_one_is_wrapped():
+    with pytest.raises(ValueError, match="both page steps"):
+        make_demo(wrapped(page("ui2", name="page2"), check=lambda ctx, step: step.check(ctx)))
+
+
+def test_two_cmake_cross_steps_with_one_target_are_refused_when_the_demo_is_defined():
+    first = cmake_cross("board/one", "prog")
+    second = cmake_cross("board/two", "prog", name="prog2")
+    with pytest.raises(ValueError, match=r"'prog' and 'prog2' both build the target 'prog'"):
+        make_demo(first, second)
+
+
+def test_two_cmake_cross_steps_with_two_targets_are_fine():
+    demo = make_demo(cmake_cross("board/one", "prog"), cmake_cross("board/two", "other"))
+    assert [step.name for step in demo.steps[-2:]] == ["prog", "other"]

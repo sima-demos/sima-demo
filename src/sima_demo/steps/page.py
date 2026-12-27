@@ -20,7 +20,10 @@ from sima_demo.steps._files import SHA256, checkout_file
 from sima_demo.steps.stamp import HostStamp, hash_files, sha256_of
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sima_demo.context import Context
+    from sima_demo.steps import Step
 
 NODE_VERSION = re.compile(r"\d+\.\d+\.\d+")
 NODE_ARCHES = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
@@ -147,6 +150,19 @@ def node(
     its `linux` tarball), in the checkout's `.demo/tools`. `name` and `readme` (default `node` and
     `Page`) name the step and the README section its problems point to."""
     return _Node(version, sha256, name, readme)
+
+
+def check_one_page(steps: Sequence[Step]) -> None:
+    """ValueError when two `page` steps are among `steps`: they would share the page's stamps
+    (`.demo/npm.hash`, `.demo/page.hash`), so each build would make the other's step outdated and
+    `setup` would never settle."""
+    pages = [step.name for step in steps if isinstance(kind_of(step), _Page)]
+    if len(pages) > 1:
+        raise ValueError(
+            f"the steps {pages[0]!r} and {pages[1]!r} are both page steps: a demo builds one page, "
+            f"and two share its stamps ({NPM_HASH}, {PAGE_HASH}), each making the other's build "
+            "outdated, so setup would never settle"
+        )
 
 
 def deps_hash(ui: Path) -> str:

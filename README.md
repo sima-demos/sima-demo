@@ -48,17 +48,22 @@ Python.
 
 ## What changed in 0.5.2
 
-A `demo.py` written for 0.5.1 keeps working; every name keeps its meaning.
+A `demo.py` written for 0.5.1 keeps working; every name keeps its meaning, except that the
+Model Browser step's README row changes (below).
 
 - **Every ready-made step takes `name=` and `readme=`**, so a demo can use one kind of step
   twice (two `hf_models`, two `insight`). `name` is the step's name (for `--only`, in `setup`'s
   lines and in the problems); `readme` is the README section, under Requirements, its problems
   point to. Both are keyword-only and default to the kind's own (`insight`/`Insight`,
   `models`/`Models`, ...); a step that already took a `name` (`board_tree`, `debs_installed`,
-  `docker_image`, ...) is as before. A name is letters `a-z`, digits, `_` and `-`, one name per
-  step in a demo; a `name` or `readme` that is no such text is refused when the demo is defined.
-  `llima_models(name=)` renames its long board command with it, and `cmake_cross(name=)` replaces
-  the target as the step's name. Until now `wrapped()` could not rename a step, and a demo set the
+  `docker_image`, ...) is as before. A name is letters `a-z`, digits, `_` and `-` (not starting
+  with `-`, which `--only` would read as an option), one name per step in a demo; a `readme` is
+  one line of text without space around it; anything else is refused when the demo is defined.
+  Two kinds cannot be used twice, as two would share their stamps in `.demo` and each build would
+  make the other's step outdated, so `setup` would never settle: a demo with two `page` steps, or
+  with two `cmake_cross` steps for one target (a second target is fine), is refused when it is
+  defined. `llima_models(name=)` renames its long board command with it, and
+  `cmake_cross(name=)` replaces the target as the step's name. Until now `wrapped()` could not rename a step, and a demo set the
   attributes on the library's step objects itself.
 - **`models.model_browser`'s README section is `Models`** (it was `Model`, a section demos do
   not have): its problems now say `README.md, Requirements: Models`, the row the other model
@@ -943,7 +948,7 @@ demo (another checkout seen over nfs).
 Ready-made steps, in `sima_demo.steps`. The steps below that have no `name` among their
 arguments take `name=None, readme=None` as keyword-only arguments, not shown in the table: the
 step's name and the README section its problems point to, by default the kind's own (`insight`
-and `Insight`, `model` and `Models`, ...), so that a demo can use a kind twice (`insight(0)` and
+and `Insight`; `model` and `Models` for the Model Browser step; ...), so that a demo can use a kind twice (`insight(0)` and
 `insight(1, name="insight_side", readme="Insight side")`).
 
 | Step | Ensures |

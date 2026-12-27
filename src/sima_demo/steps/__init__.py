@@ -88,17 +88,24 @@ def own_identity(
 ) -> tuple[str, str]:
     """The name and README section a ready-made step has: those the demo gave (`name=`,
     `readme=`, which let a demo use one kind of step twice), else the kind's own. A name that
-    cannot name a step (a-z, 0-9, `_`, `-`, as a long board command's), or a README section that
-    is no one line of text, is refused with a sentence."""
+    cannot name a step (a-z, 0-9, `_`, `-`, as a long board command's, and not starting with `-`),
+    or a README section that is no one line of text without space around it, is refused with a
+    sentence."""
     if name is None:
         name = default_name
-    elif not (isinstance(name, str) and PART_NAME.fullmatch(name)):
-        raise ValueError(f"{name!r} is not a name for the {default_name} step (a-z, 0-9, '_', '-')")
+    elif not (isinstance(name, str) and PART_NAME.fullmatch(name)) or name.startswith("-"):
+        raise ValueError(
+            f"{name!r} is not a name for the {default_name} step (a-z, 0-9, '_', '-'; not "
+            "starting with '-', which `--only` would read as an option)"
+        )
     if readme is None:
         readme = default_readme
-    elif not (isinstance(readme, str) and readme.strip() and readme.isprintable()):
+    elif not (
+        isinstance(readme, str) and readme and readme == readme.strip() and readme.isprintable()
+    ):
         raise ValueError(
-            f"{readme!r} is not a README section for the {default_name} step (one line of text)"
+            f"{readme!r} is not a README section for the {default_name} step (one line of text, "
+            "without space around it)"
         )
     return name, readme
 

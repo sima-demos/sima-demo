@@ -21,12 +21,15 @@ from typing import TYPE_CHECKING
 
 from sima_demo.context import HOST_STATE
 from sima_demo.safety import write_replacing
-from sima_demo.steps import Problem, StepFailed, own_identity
+from sima_demo.steps import Problem, StepFailed, kind_of, own_identity
 from sima_demo.steps._files import checkout_file
 from sima_demo.steps.stamp import HostStamp, hash_files
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sima_demo.context import Context
+    from sima_demo.steps import Step
 
 CMAKE = "cmake"  # in the checkout's .demo: the hashes of the builds' inputs and their trees
 TREES = "trees"  # in CMAKE: one build tree per target, apart from the hash files
@@ -164,6 +167,23 @@ class _CMakeCross:
         with built.open("rb") as copied:
             write_replacing(program, copied, mode=stat.S_IMODE(built.stat().st_mode))
         stamp.write(inputs)
+
+
+def check_cmake_targets(steps: Sequence[Step]) -> None:
+    """ValueError when two `cmake_cross` steps among `steps` build one target: they would share
+    its build tree and stamp (in `.demo/cmake`), so each build would make the other's outdated and
+    `setup` would never settle."""
+    seen: dict[str, str] = {}
+    for step in steps:
+        if isinstance(own := kind_of(step), _CMakeCross):
+            if own.target in seen:
+                raise ValueError(
+                    f"the cmake_cross steps {seen[own.target]!r} and {step.name!r} both build the "
+                    f"target {own.target!r}: they would share its build tree and stamp, each "
+                    "making the other's build outdated, so setup would never settle; give each "
+                    "its own target"
+                )
+            seen[own.target] = step.name
 
 
 def cmake_cross(

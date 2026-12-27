@@ -142,3 +142,27 @@ def test_the_step_pulls_in_setup_and_only_checks_in_up_unless_it_says_so():
 def test_the_manifest_is_a_path_in_the_checkout(manifest):
     with pytest.raises(ValueError, match="manifest"):
         llima_models(manifest)
+
+
+def test_a_renamed_step_pulls_as_a_long_command_of_its_new_name(tmp_path, monkeypatch):
+    _, ctx, fake = context(tmp_path)
+    step = llima_models("models/manifest.json", name="llima2", readme="Models 2")
+    assert (step.name, step.readme, step.long_command) == ("llima2", "Models 2", "llima2")
+    fake.on("llima list", stdout="")
+    assert step.check(ctx).readme == "Models 2"
+    runs = recorded_runs(ctx, monkeypatch)
+    step.fix(ctx)
+    assert [name for name, _, _ in runs] == ["llima2"]
+
+
+def test_two_llima_steps_with_two_names_are_two_long_commands():
+    demo = Demo(
+        "chat-demo",
+        "chat_app",
+        steps=[
+            checkout(),
+            llima_models("models/manifest.json"),
+            llima_models("models/second.json", name="llima2"),
+        ],
+    )
+    assert [step.long_command for step in demo.steps[1:]] == ["llima", "llima2"]
