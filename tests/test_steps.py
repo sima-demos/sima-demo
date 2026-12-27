@@ -10,6 +10,7 @@ temporary folder (the remover refuses anything else).
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -33,9 +34,12 @@ from sima_demo.safety import UnsafeDelete
 from sima_demo.state import StateError
 from sima_demo.steps import Problem, kind_of, wrapped
 from sima_demo.steps.board import baseline, checkout, key_values, neat, pairing
+from sima_demo.steps.cmake import cmake_cross
 from sima_demo.steps.insight import INSIGHT_URL, insight, insight_slot, slot_codec, source
+from sima_demo.steps.llima import llima_models
 from sima_demo.steps.models import ModelFile, hf_models, model_browser, release_models
 from sima_demo.steps.page import node, page
+from sima_demo.steps.tls import page_certificate
 from sima_demo.testing import make_context, stub_executables
 
 BOARD_IP = "192.0.2.68"  # documentation addresses (RFC 5737)
@@ -327,7 +331,8 @@ def test_check_lists_what_is_missing_and_changes_nothing(rig: Rig):
         assert f"  ok        {step}\n" in result.out
     assert "  ok        checkout (nfs)\n" in result.out
     assert (
-        f"  missing   model: {MODEL_FILE} is missing [README.md, Requirements: Model]" in result.out
+        f"  missing   model: {MODEL_FILE} is missing [README.md, Requirements: Models]"
+        in result.out
     )
     assert (
         "  missing   page: the page is not built, or its sources changed since "
@@ -483,7 +488,7 @@ def test_the_steps_point_to_their_readme_sections():
         "neat": "Neat",
         "insight": "Insight",
         "source": "Video source",
-        "model": "Model",
+        "model": "Models",
         "node": "Page",
         "page": "Page",
         "models": "Models",
@@ -988,7 +993,7 @@ def test_hf_models_broken_manifest_is_problem(rig: Rig):
     lines = checked.out.splitlines()
     assert lines[6:9] == [
         f"  missing   models: models could not be checked: {why} [README.md, Requirements: Models]",
-        f"  missing   model: {MODEL_FILE} is missing [README.md, Requirements: Model]",
+        f"  missing   model: {MODEL_FILE} is missing [README.md, Requirements: Models]",
         "  ok        node",
     ]
     fixed = rig.run(demo, "setup")
@@ -2284,3 +2289,145 @@ def test_a_machine_without_a_key_gets_one(rig: Rig):
 )
 def test_install_key_with_default_login_is_setup_s_and_up_s(rig: Rig, argv: list[str]):
     assert rig.run(make_demo(), *argv).code == 2
+
+
+# --- a step kind twice: name= and readme= --------------------------------------------------------
+
+# Every ready-made step that has no name argument of its own: how to make it, and its name and
+# README section when the demo gives none.
+NAMED_KINDS = {
+    "pairing": (lambda **given: pairing(**given), "pairing", "Pairing"),
+    "checkout": (lambda **given: checkout(**given), "checkout", "Checkout"),
+    "baseline": (lambda **given: baseline(**given), "baseline", "Board"),
+    "neat": (lambda **given: neat("0.6.2", **given), "neat", "Neat"),
+    "insight": (lambda **given: insight(0, **given), "insight", "Insight"),
+    "source": (lambda **given: source(1, **given), "source", "Video source"),
+    "model_browser": (
+        lambda **given: model_browser("yolo26n", "w8a8", MODEL_FILE, **given),
+        "model",
+        "Models",
+    ),
+    "release_models": (
+        lambda **given: release_models("models/manifest", REPO, TAG, **given),
+        "models",
+        "Models",
+    ),
+    "hf_models": (
+        lambda **given: hf_models("models/manifest", HF_REPO, COMMIT, **given),
+        "models",
+        "Models",
+    ),
+    "llima_models": (
+        lambda **given: llima_models("models/llima.json", **given),
+        "llima",
+        "Models",
+    ),
+    "node": (lambda **given: node(NODE_VERSION, {ARCH: "0" * 64}, **given), "node", "Page"),
+    "page": (lambda **given: page(**given), "page", "Page"),
+    "page_certificate": (lambda **given: page_certificate(**given), "tls", "Page"),
+    "cmake_cross": (lambda **given: cmake_cross("board/src", "prog", **given), "prog", "Build"),
+}
+kinds = pytest.mark.parametrize("kind", NAMED_KINDS)
+
+
+@kinds
+def test_a_step_without_name_and_readme_keeps_its_kinds(kind: str):
+    make, name, readme = NAMED_KINDS[kind]
+    step = make()
+    assert (step.name, step.readme) == (name, readme)
+
+
+@kinds
+def test_a_step_takes_the_name_and_readme_the_demo_gives(kind: str):
+    make, name, readme = NAMED_KINDS[kind]
+    step = make(name="second-one", readme="Second")
+    assert (step.name, step.readme) == ("second-one", "Second")
+    assert make(name="second_one").readme == readme  # each alone
+    assert make(readme="Second").name == name
+
+
+@kinds
+@pytest.mark.parametrize("name", ["", "Bad Name", "a,b", "UPPER", "a/b", " x", "x\n", 7, b"x"])
+def test_a_bad_step_name_is_refused_with_a_sentence(kind: str, name):
+    make, default, _ = NAMED_KINDS[kind]
+    with pytest.raises(ValueError, match=rf"is not a name for the {default} step"):
+        make(name=name)
+
+
+@kinds
+@pytest.mark.parametrize("readme", ["", "  ", "Two\nlines", 7, b"Models"])
+def test_a_bad_readme_section_is_refused_with_a_sentence(kind: str, readme):
+    make, default, _ = NAMED_KINDS[kind]
+    with pytest.raises(ValueError, match=rf"is not a README section for the {default} step"):
+        make(readme=readme)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        pairing,
+        checkout,
+        baseline,
+        neat,
+        insight,
+        source,
+        model_browser,
+        release_models,
+        hf_models,
+        llima_models,
+        node,
+        page,
+        page_certificate,
+        cmake_cross,
+    ],
+)
+def test_name_and_readme_are_keyword_only_and_default_to_none(factory):
+    for argument in ("name", "readme"):
+        parameter = inspect.signature(factory).parameters[argument]
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameter.default is None
+
+
+def test_a_demo_can_use_insight_and_hf_models_twice(rig: Rig):
+    hugging_face(rig)
+    demo = make_demo(
+        insight(1, name="insight_side", readme="Insight side"),
+        hf_models("models/manifest", HF_REPO, COMMIT),
+        hf_models(
+            "models/manifest", HF_REPO, COMMIT, into="models2", name="models2", readme="Models 2"
+        ),
+    )
+    result = rig.run(demo, "setup")
+    assert result.code == 0, result.out + result.err
+    for name, data in PACKAGES.items():
+        assert (rig.checkout / "models" / name).read_bytes() == data
+        assert (rig.checkout / "models2" / name).read_bytes() == data
+    checked = rig.run(demo, "setup", "--check")
+    assert checked.code == 0, checked.out + checked.err
+    for step in ("insight", "insight_side", "models", "models2"):
+        assert f"  ok        {step}\n" in checked.out
+    rig.channels = 1
+    problem = rig.run(demo, "setup", "--check").out
+    assert (
+        "Insight has channels 0..0, the demo shows on channel 1 "
+        "[README.md, Requirements: Insight side]" in problem
+    )
+
+
+def test_two_steps_of_one_kind_need_two_names(rig: Rig):
+    with pytest.raises(ValueError, match="a step named 'insight' already"):
+        make_demo(insight(1))
+
+
+def test_only_reaches_a_renamed_step(rig: Rig):
+    hugging_face(rig)
+    demo = make_demo(
+        hf_models("models/manifest", HF_REPO, COMMIT, into="models2", name="models2"),
+    )
+    result = rig.run(demo, "setup", "--only", "models2")
+    assert result.code == 0, result.out + result.err
+    assert (rig.checkout / "models2" / "palm_mpk.tar.gz").is_file()
+    assert not (rig.checkout / "models" / "palm_mpk.tar.gz").exists()
+    assert not (rig.checkout / MODEL_FILE).exists()
+    refused = rig.run(demo, "setup", "--only", "models")
+    assert refused.code != 0

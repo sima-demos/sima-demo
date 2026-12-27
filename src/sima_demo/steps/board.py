@@ -21,7 +21,7 @@ from sima_demo.remote import (
     make_board_folder,
     shell_python,
 )
-from sima_demo.steps import Problem, ReportOnly, StepFailed
+from sima_demo.steps import Problem, ReportOnly, StepFailed, own_identity
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -44,6 +44,9 @@ class _Pairing:
     fixable = False
     answers_the_board = True  # its fix makes a board that did not answer answer
 
+    def __init__(self, name: str | None, readme: str | None):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
+
     def fixable_for(self, ctx: Context) -> bool:
         return ctx.install_key
 
@@ -61,15 +64,19 @@ class _Pairing:
         install_key(ctx)
 
 
-def pairing():
-    """The board answers over ssh."""
-    return _Pairing()
+def pairing(*, name: str | None = None, readme: str | None = None):
+    """The board answers over ssh. `name` and `readme` (default `pairing` and `Pairing`) name the
+    step and the README section its problems point to."""
+    return _Pairing(name, readme)
 
 
 class _Checkout:
     name = "checkout"
     readme = "Checkout"
     fixable = True
+
+    def __init__(self, name: str | None, readme: str | None):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
 
     def check(self, ctx: Context) -> Problem | None:
         try:
@@ -107,11 +114,13 @@ class _Checkout:
         return f"not on the board, folder {ctx.layout.root}"
 
 
-def checkout():
+def checkout(*, name: str | None = None, readme: str | None = None):
     """The board runs the checkout: it sees it at the host's path (nfs), or up copies it into the
     demo's board folder (copy), which this step's fix makes; for a demo without its checkout on
-    the board (none) the fix makes that folder alone. It never copies anything itself."""
-    return _Checkout()
+    the board (none) the fix makes that folder alone. It never copies anything itself. `name` and
+    `readme` (default `checkout` and `Checkout`) name the step and the README section its problems
+    point to."""
+    return _Checkout(name, readme)
 
 
 def _min_free(min_free_mb: int | Mapping[str, int] | None, free_path: str) -> dict[str, int]:
@@ -210,7 +219,10 @@ class _Baseline(ReportOnly):
         clock_floor: str | None,
         role: str | None,
         addresses: Sequence[str] | Callable[[Context], Sequence[str]] = (),
+        name: str | None = None,
+        readme: str | None = None,
     ):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
         self.release = None if release is None else _wanted(release, "a firmware release")
         # not `self.python`: on `neat()` that is the Python's path, as 0.2's step had it
         self.python_version = None if python is None else _wanted(python, "a Python version")
@@ -353,6 +365,8 @@ def baseline(
     addresses: Sequence[str] | Callable[[Context], Sequence[str]] = (),
     clock_floor: str | None = None,
     role: str | None = None,
+    name: str | None = None,
+    readme: str | None = None,
 ):
     """What the board has, in one ssh call; every mismatch goes into one problem. Nothing is
     fixed. Each argument left out is not checked.
@@ -363,7 +377,8 @@ def baseline(
     packages that must be installed in any version. `min_free_mb`: free megabytes on `free_path`,
     or `{folder: megabytes}` for several folders (then `free_path` stays `/`). `addresses`: IP
     addresses the board must have (`ip addr`), or a function of the context returning them.
-    `clock_floor`: the board's date (`YYYY-MM-DD`) is not before it."""
+    `clock_floor`: the board's date (`YYYY-MM-DD`) is not before it. `name` and `readme` (default
+    `baseline` and `Board`) name the step and the README section its problems point to."""
     return _Baseline(
         release=release,
         python=python,
@@ -376,6 +391,8 @@ def baseline(
         addresses=addresses,
         clock_floor=clock_floor,
         role=role,
+        name=name,
+        readme=readme,
     )
 
 
@@ -385,7 +402,13 @@ class _Neat(_Baseline):
     name = "neat"
     readme = "Neat"
 
-    def __init__(self, version: str | Sequence[str], python: str | None):
+    def __init__(
+        self,
+        version: str | Sequence[str],
+        python: str | None,
+        name: str | None,
+        readme: str | None,
+    ):
         super().__init__(
             release=None,
             python=None,
@@ -397,6 +420,8 @@ class _Neat(_Baseline):
             free_path="/",
             clock_floor=None,
             role=None,
+            name=name,
+            readme=readme,
         )
         self.version = version
         self.python = self.neat_python  # 0.2's attributes: the version and the Python's path
@@ -412,7 +437,15 @@ class _Neat(_Baseline):
         )
 
 
-def neat(version: str | Sequence[str], python: str | None = None):
+def neat(
+    version: str | Sequence[str],
+    python: str | None = None,
+    *,
+    name: str | None = None,
+    readme: str | None = None,
+):
     """The board's pyneat is `version` (or any of a list of versions), in `python` (default: the
-    Python the demo's app runs with, `Demo(python=...)`, evaluated for the board)."""
-    return _Neat(version, python)
+    Python the demo's app runs with, `Demo(python=...)`, evaluated for the board). `name` and
+    `readme` (default `neat` and `Neat`) name the step and the README section its problems point
+    to."""
+    return _Neat(version, python, name, readme)

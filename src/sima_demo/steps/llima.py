@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 
 from sima_demo.context import NVME
 from sima_demo.errors import os_reason
-from sima_demo.steps import Problem, StepFailed, in_up_value
+from sima_demo.steps import Problem, StepFailed, in_up_value, own_identity
 from sima_demo.steps._files import checkout_file
 from sima_demo_board.genai_worker import load_manifest
 
@@ -42,9 +42,10 @@ class _LlimaModels:
     name = "llima"
     readme = "Models"
     fixable = True
-    long_command = name  # the pulls run as a long board command
 
-    def __init__(self, manifest: str, in_up: str):
+    def __init__(self, manifest: str, in_up: str, name: str | None, readme: str | None):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
+        self.long_command = self.name  # the pulls run as a long board command of that name
         self.manifest = checkout_file(manifest, "manifest")
         self.in_up = in_up_value(self.name, in_up)
 
@@ -95,9 +96,16 @@ class _LlimaModels:
         ctx.run_long(self.name, "\n".join(lines) + "\n", progress="^pulling ")
 
 
-def llima_models(manifest: str, *, in_up: Literal["fix", "check"] = "check"):
+def llima_models(
+    manifest: str,
+    *,
+    in_up: Literal["fix", "check"] = "check",
+    name: str | None = None,
+    readme: str | None = None,
+):
     """The LLiMa models `manifest` (a path in the checkout, the GenAI worker's manifest) names
     are in the board's llima store (`llima_store`): the fix pulls those it lacks with the board's
     `llima pull`, as a long board command (`ctx.run_long`, named `llima`). `up` only checks it
-    unless `in_up="fix"`."""
-    return _LlimaModels(manifest, in_up)
+    unless `in_up="fix"`. `name` and `readme` (default `llima` and `Models`) name the step, and the
+    long board command with it, and the README section its problems point to."""
+    return _LlimaModels(manifest, in_up, name, readme)

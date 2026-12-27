@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from sima_demo.context import HOST_STATE
 from sima_demo.safety import write_replacing
-from sima_demo.steps import Problem, StepFailed
+from sima_demo.steps import Problem, StepFailed, own_identity
 from sima_demo.steps._files import checkout_file
 from sima_demo.steps.stamp import HostStamp, hash_files
 
@@ -53,7 +53,15 @@ class _CMakeCross:
     readme = "Build"
     fixable = True
 
-    def __init__(self, source: str, target: str, build_dir: str, toolchain: str | None):
+    def __init__(
+        self,
+        source: str,
+        target: str,
+        build_dir: str,
+        toolchain: str | None,
+        name: str | None,
+        readme: str | None,
+    ):
         self.source = checkout_file(source, "source folder")
         if not isinstance(target, str) or not TARGET.fullmatch(target):
             raise ValueError(f"the target {target!r} is not a CMake target that is a file name")
@@ -71,7 +79,7 @@ class _CMakeCross:
             )
         self.toolchain = None if toolchain is None else checkout_file(toolchain, "toolchain file")
         self.target = target
-        self.name = target
+        self.name, self.readme = own_identity(target, self.readme, name, readme)
 
     def _tree(self, ctx: Context) -> Path:
         return ctx.host_state / CMAKE / TREES / self.target
@@ -159,7 +167,13 @@ class _CMakeCross:
 
 
 def cmake_cross(
-    source: str, target: str, *, build_dir: str = "board/build", toolchain: str | None = None
+    source: str,
+    target: str,
+    *,
+    build_dir: str = "board/build",
+    toolchain: str | None = None,
+    name: str | None = None,
+    readme: str | None = None,
 ):
     """The C++ program `target`, built with CMake from the checkout's folder `source` (with its
     CMakeLists.txt) for the board, is in the checkout's `<build_dir>/<target>`; built again when
@@ -167,6 +181,6 @@ def cmake_cross(
 
     The compiler is the environment's (`$CXX`, as the SDK's login shell sets it), or the one the
     checkout's `toolchain` file names (passed as CMAKE_TOOLCHAIN_FILE). The step is named after
-    the target; its problems point to the README section "Build".
+    the target and points to the README section "Build" unless `name` and `readme` say otherwise.
     """
-    return _CMakeCross(source, target, build_dir, toolchain)
+    return _CMakeCross(source, target, build_dir, toolchain, name, readme)

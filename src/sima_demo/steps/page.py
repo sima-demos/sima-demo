@@ -15,7 +15,7 @@ import tarfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sima_demo.steps import Problem, StepFailed, kind_of
+from sima_demo.steps import Problem, StepFailed, kind_of, own_identity
 from sima_demo.steps._files import SHA256, checkout_file
 from sima_demo.steps.stamp import HostStamp, hash_files, sha256_of
 
@@ -67,7 +67,8 @@ class _Node:
     readme = "Page"
     fixable = True
 
-    def __init__(self, version: str, sha256: dict[str, str]):
+    def __init__(self, version: str, sha256: dict[str, str], name: str | None, readme: str | None):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
         if not isinstance(version, str) or not NODE_VERSION.fullmatch(version):
             raise ValueError(f"{version!r} is not a Node version (like 24.22.2)")
         if (
@@ -134,11 +135,18 @@ class _Node:
                 ctx.delete_host_if_present(leftover)
 
 
-def node(version: str, sha256: dict[str, str]):
+def node(
+    version: str,
+    sha256: dict[str, str],
+    *,
+    name: str | None = None,
+    readme: str | None = None,
+):
     """A Node for the page's build: the container's when it is new enough, else Node `version`
     from nodejs.org, checked against `sha256` (architecture, `x64` or `arm64`, to the sha256 of
-    its `linux` tarball), in the checkout's `.demo/tools`."""
-    return _Node(version, sha256)
+    its `linux` tarball), in the checkout's `.demo/tools`. `name` and `readme` (default `node` and
+    `Page`) name the step and the README section its problems point to."""
+    return _Node(version, sha256, name, readme)
 
 
 def deps_hash(ui: Path) -> str:
@@ -161,7 +169,8 @@ class _Page:
     readme = "Page"
     fixable = True
 
-    def __init__(self, build_dir: str):
+    def __init__(self, build_dir: str, name: str | None, readme: str | None):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
         self.build_dir = checkout_file(build_dir, "page folder")
 
     def _missing(self) -> str:
@@ -201,8 +210,9 @@ class _Page:
         page_stamp.write(inputs)
 
 
-def page(build_dir: str = "ui"):
+def page(build_dir: str = "ui", *, name: str | None = None, readme: str | None = None):
     """The page in `build_dir` (a folder of the checkout) is built: `npm ci` when its packages
     changed, `npm run build` when its sources, packages or build settings changed. Its Node is
-    the demo's node step's, else the container's."""
-    return _Page(build_dir)
+    the demo's node step's, else the container's. `name` and `readme` (default `page` and `Page`)
+    name the step and the README section its problems point to."""
+    return _Page(build_dir, name, readme)

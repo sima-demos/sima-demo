@@ -83,6 +83,26 @@ def long_command_name(name: str, kind: str) -> str:
     return name
 
 
+def own_identity(
+    default_name: str, default_readme: str, name: object, readme: object
+) -> tuple[str, str]:
+    """The name and README section a ready-made step has: those the demo gave (`name=`,
+    `readme=`, which let a demo use one kind of step twice), else the kind's own. A name that
+    cannot name a step (a-z, 0-9, `_`, `-`, as a long board command's), or a README section that
+    is no one line of text, is refused with a sentence."""
+    if name is None:
+        name = default_name
+    elif not (isinstance(name, str) and PART_NAME.fullmatch(name)):
+        raise ValueError(f"{name!r} is not a name for the {default_name} step (a-z, 0-9, '_', '-')")
+    if readme is None:
+        readme = default_readme
+    elif not (isinstance(readme, str) and readme.strip() and readme.isprintable()):
+        raise ValueError(
+            f"{readme!r} is not a README section for the {default_name} step (one line of text)"
+        )
+    return name, readme
+
+
 class ReportOnly:
     """A step that setup cannot fix: it only reports what it finds. A subclass gives the `name`,
     the `readme` section its problems point to and `check(ctx)`. A problem of a step with

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 from sima_demo.boards import without_scope_id
 from sima_demo.safety import PARTIAL
-from sima_demo.steps import Problem, Step, kind_of
+from sima_demo.steps import Problem, Step, kind_of, own_identity
 from sima_demo_board.server import KEY_FILE
 
 if TYPE_CHECKING:
@@ -63,6 +63,9 @@ class _PageCertificate:
     name = "tls"
     readme = "Page"
     fixable = True
+
+    def __init__(self, name: str | None, readme: str | None):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
 
     def _paths(self, ctx: Context) -> tuple[str, str]:
         """The certificate's and the key's paths in the checkout."""
@@ -119,12 +122,13 @@ class _PageCertificate:
         ctx.give_to_board(key, cert)
 
 
-def page_certificate():
+def page_certificate(*, name: str | None = None, readme: str | None = None):
     """The page's certificate (the demo's `page_cert`) and its key beside it (`key.pem`), for
     the board's address: made by setup, and again when the board's address changed. Over nfs,
     the board's user must be able to read the key. A Demo with this step but no `page_cert`, or
-    one named `key.pem` or ending in `.partial`, is refused when it is made."""
-    return _PageCertificate()
+    one named `key.pem` or ending in `.partial`, is refused when it is made. `name` and `readme`
+    (default `tls` and `Page`) name the step and the README section its problems point to."""
+    return _PageCertificate(name, readme)
 
 
 def check_page_certificate(steps: Sequence[Step], page: Page | None) -> None:

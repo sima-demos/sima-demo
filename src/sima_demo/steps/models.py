@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from sima_demo.context import demo_code
-from sima_demo.steps import Problem, StepFailed
+from sima_demo.steps import Problem, StepFailed, own_identity
 from sima_demo.steps._files import (
     SHA256,
     checkout_file,
@@ -92,10 +92,13 @@ def _sima_cli_error(stdout: str) -> str | None:
 
 class _ModelBrowser:
     name = "model"
-    readme = "Model"
+    readme = "Models"
     fixable = True
 
-    def __init__(self, model_id: str, variant: str, file: str):
+    def __init__(
+        self, model_id: str, variant: str, file: str, name: str | None, readme: str | None
+    ):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
         self.model_id = _name(model_id, "model id")
         self.variant = _name(variant, "model variant")
         self.file = checkout_file(file, "model file")
@@ -151,11 +154,19 @@ class _ModelBrowser:
         return archive
 
 
-def model_browser(model_id: str, variant: str, file: str):
+def model_browser(
+    model_id: str,
+    variant: str,
+    file: str,
+    *,
+    name: str | None = None,
+    readme: str | None = None,
+):
     """The model package `file` (a path in the checkout, e.g. `models/<name>_mpk.tar.gz`) from the
     Model Browser's `model_id` `variant` (`sima-cli models download`), with its licence beside it
-    as `LICENSE.<model_id>`."""
-    return _ModelBrowser(model_id, variant, file)
+    as `LICENSE.<model_id>`. `name` and `readme` (default `model` and `Models`) name the step and
+    the README section its problems point to."""
+    return _ModelBrowser(model_id, variant, file, name, readme)
 
 
 # --- a release ------------------------------------------------------------------------------------
@@ -243,7 +254,14 @@ class _ManifestModels(ABC):
     fixable = True
     kind = "model"  # what the files are, as messages call them ("model files"); a HF_KINDS key
 
-    def __init__(self, manifest: Files, into: str | None = None):
+    def __init__(
+        self,
+        manifest: Files,
+        into: str | None = None,
+        name: str | None = None,
+        readme: str | None = None,
+    ):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
         if callable(manifest):
             if into is None:
                 raise ValueError(
@@ -353,8 +371,9 @@ class _Source(Protocol):
 
 
 class _ReleaseModels(_ManifestModels):
-    def __init__(self, manifest: str, repo: str, tag: str):
-        super().__init__(checkout_file(manifest, "manifest"))  # a release's assets lie flat
+    def __init__(self, manifest: str, repo: str, tag: str, name: str | None, readme: str | None):
+        # a release's assets lie flat
+        super().__init__(checkout_file(manifest, "manifest"), None, name, readme)
         self.repo = _repo(repo, "GitHub repository")
         self.tag = _name(tag, "release tag")
 
@@ -429,22 +448,35 @@ class _Release:
         return self._assets
 
 
-def release_models(manifest: str, repo: str, tag: str):
+def release_models(
+    manifest: str, repo: str, tag: str, *, name: str | None = None, readme: str | None = None
+):
     """The packages `manifest` (a path in the checkout, e.g. `models/manifest`) pins, beside it,
     from the release `tag` of the GitHub repository `repo` (`owner/name`). While the repository is
-    private, the download needs GH_TOKEN in the environment."""
-    return _ReleaseModels(manifest, repo, tag)
+    private, the download needs GH_TOKEN in the environment. `name` and `readme` (default `models`
+    and `Models`) name the step and the README section its problems point to: a demo with two
+    model steps gives each its own."""
+    return _ReleaseModels(manifest, repo, tag, name, readme)
 
 
 class _HuggingFaceModels(_ManifestModels):
-    def __init__(self, manifest: Files, repo: str, revision: str, into: str | None, kind: str):
+    def __init__(
+        self,
+        manifest: Files,
+        repo: str,
+        revision: str,
+        into: str | None,
+        kind: str,
+        name: str | None,
+        readme: str | None,
+    ):
         if not isinstance(kind, str) or kind not in HF_KINDS:
             raise ValueError(
                 f"{kind!r} is not a kind of Hugging Face repository "
                 f"({' or '.join(repr(known) for known in HF_KINDS)})"
             )
         self.kind = kind
-        super().__init__(manifest, into)
+        super().__init__(manifest, into, name, readme)
         self.repo = _repo(repo, f"Hugging Face {kind} repository")
         if not isinstance(revision, str) or not COMMIT.fullmatch(revision):
             raise ValueError(f"{revision!r} is not a full commit id (40 lowercase hex digits)")
@@ -472,7 +504,14 @@ class _HuggingFace:
 
 
 def hf_models(
-    manifest: Files, repo: str, revision: str, *, into: str | None = None, kind: str = "model"
+    manifest: Files,
+    repo: str,
+    revision: str,
+    *,
+    into: str | None = None,
+    kind: str = "model",
+    name: str | None = None,
+    readme: str | None = None,
 ):
     """The model files from the commit `revision` (its full id) of the public Hugging Face
     repository `repo` (`owner/name`; a model repository, or with `kind="dataset"` a dataset
@@ -481,5 +520,6 @@ def hf_models(
     `into`; or those a function of the context gives (`manifest(ctx)`, a list of `ModelFile`s
     whose paths may hold folders: the demo reads a manifest of its own format), in `into`, which
     it then needs. A path that leads out of the folder (through a symlink) fails the step before
-    anything is downloaded."""
-    return _HuggingFaceModels(manifest, repo, revision, into, kind)
+    anything is downloaded. `name` and `readme` (default `models` and `Models`) name the step and
+    the README section its problems point to: a demo with two model steps gives each its own."""
+    return _HuggingFaceModels(manifest, repo, revision, into, kind, name, readme)

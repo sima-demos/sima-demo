@@ -12,7 +12,7 @@ import json
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
-from sima_demo.steps import Problem, ReportOnly
+from sima_demo.steps import Problem, ReportOnly, own_identity
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -41,7 +41,8 @@ class _Insight(ReportOnly):
     name = "insight"
     readme = "Insight"
 
-    def __init__(self, channel: int):
+    def __init__(self, channel: int, name: str | None, readme: str | None):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
         self.channel = _number(channel, "channel")
 
     def check(self, ctx: Context) -> Problem | None:
@@ -64,9 +65,11 @@ class _Insight(ReportOnly):
         return "OK" if self.check(ctx) is None else "DOWN"
 
 
-def insight(channel: int):
-    """Insight answers and has the channel the demo shows on."""
-    return _Insight(channel)
+def insight(channel: int, *, name: str | None = None, readme: str | None = None):
+    """Insight answers and has the channel the demo shows on. `name` and `readme` (the step's
+    name and the README section its problems point to; default `insight` and `Insight`) let a
+    demo use the step twice."""
+    return _Insight(channel, name, readme)
 
 
 def insight_slot(ctx: Context, slot: int) -> dict | None:
@@ -108,7 +111,10 @@ class _Source(ReportOnly):
     name = "source"
     readme = "Video source"
 
-    def __init__(self, slot: int, codecs: Iterable[str] | None):
+    def __init__(
+        self, slot: int, codecs: Iterable[str] | None, name: str | None, readme: str | None
+    ):
+        self.name, self.readme = own_identity(self.name, self.readme, name, readme)
         self.slot = _number(slot, "source")
         self.codecs = _codec_names(codecs)
 
@@ -146,8 +152,15 @@ class _Source(ReportOnly):
         return self._problem(ctx)[1]
 
 
-def source(slot: int, codecs: Iterable[str] | None = None):
+def source(
+    slot: int,
+    codecs: Iterable[str] | None = None,
+    *,
+    name: str | None = None,
+    readme: str | None = None,
+):
     """Insight's source `src<slot>` has a stream: a clip or stream Insight plays (live), or a
     camera that publishes to it (external). With `codecs` (names as Insight gives them, e.g.
-    ("h264", "h265")) the stream must also be in one of them."""
-    return _Source(slot, codecs)
+    ("h264", "h265")) the stream must also be in one of them. `name` and `readme` (default
+    `source` and `Video source`) let a demo use the step twice."""
+    return _Source(slot, codecs, name, readme)

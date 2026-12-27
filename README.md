@@ -46,6 +46,24 @@ On the board, the library's own commands need:
 Nothing is installed on the board for the library: the board-side base needs only the board's
 Python.
 
+## What changed in 0.5.2
+
+A `demo.py` written for 0.5.1 keeps working; every name keeps its meaning.
+
+- **Every ready-made step takes `name=` and `readme=`**, so a demo can use one kind of step
+  twice (two `hf_models`, two `insight`). `name` is the step's name (for `--only`, in `setup`'s
+  lines and in the problems); `readme` is the README section, under Requirements, its problems
+  point to. Both are keyword-only and default to the kind's own (`insight`/`Insight`,
+  `models`/`Models`, ...); a step that already took a `name` (`board_tree`, `debs_installed`,
+  `docker_image`, ...) is as before. A name is letters `a-z`, digits, `_` and `-`, one name per
+  step in a demo; a `name` or `readme` that is no such text is refused when the demo is defined.
+  `llima_models(name=)` renames its long board command with it, and `cmake_cross(name=)` replaces
+  the target as the step's name. Until now `wrapped()` could not rename a step, and a demo set the
+  attributes on the library's step objects itself.
+- **`models.model_browser`'s README section is `Models`** (it was `Model`, a section demos do
+  not have): its problems now say `README.md, Requirements: Models`, the row the other model
+  steps point to. A demo that wants another row passes `readme=`.
+
 ## What changed in 0.5.1
 
 A `demo.py` written for 0.5.0 keeps working; every name keeps its meaning.
@@ -229,7 +247,7 @@ A patch release; everything 0.3.0 exports keeps its name and meaning.
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.5.1"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.5.2"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
@@ -922,7 +940,11 @@ Processes a run left behind in groups of their own are left alone, and so are an
 long commands, also one whose name starts the same, and those of another state folder of this
 demo (another checkout seen over nfs).
 
-Ready-made steps, in `sima_demo.steps`:
+Ready-made steps, in `sima_demo.steps`. The steps below that have no `name` among their
+arguments take `name=None, readme=None` as keyword-only arguments, not shown in the table: the
+step's name and the README section its problems point to, by default the kind's own (`insight`
+and `Insight`, `model` and `Models`, ...), so that a demo can use a kind twice (`insight(0)` and
+`insight(1, name="insight_side", readme="Insight side")`).
 
 | Step | Ensures |
 |---|---|
