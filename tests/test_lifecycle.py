@@ -1629,6 +1629,21 @@ def test_logs(world: World):
     assert world.run(demo, "logs").code == 2
 
 
+def test_logs_counts_lines_as_tail_does_on_the_board(world: World):
+    """A line ends at a newline only, as for the board's `tail -n` (copy mode): a carriage return
+    (a progress line that redraws itself) or a CRLF does not end one, and stays in the text."""
+    demo, _ = make_demo(world)
+    ready(world, demo)
+    world.run(demo, "up")
+    log = world.checkout / ".demo" / "app" / "logs" / "app.log"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"start\nloading 10%\rloading 100%\rloaded\nwindows\r\nready \xff\n")
+    world.environ["DEMO_LOG_LINES"] = "3"
+    assert world.run(demo, "logs").out == (
+        "loading 10%\rloading 100%\rloaded\nwindows\r\nready \ufffd\n"
+    )
+
+
 # --- the board and the host's address -----------------------------------------------------------
 
 

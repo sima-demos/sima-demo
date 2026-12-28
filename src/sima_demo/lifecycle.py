@@ -447,9 +447,9 @@ def _ended(placed: Placed) -> None:
 
 
 def tail(path: Path, lines: int, part: str) -> str:
-    """The last `lines` lines of the log `path`, a plain file read without following a symlink
-    at it or its folder and without waiting on a pipe: the app's folder may belong to the board
-    user.
+    """The last `lines` lines of the log `path` (UTF-8, an invalid byte as U+FFFD), a plain
+    file read without following a symlink at it or its folder and without waiting on a pipe: the
+    app's folder may belong to the board user.
 
     The log is first opened as a path only (`O_PATH`), which follows no symlink, opens no pipe and
     reads nothing, and it is read only once that says it is a plain file, through that very file
@@ -477,5 +477,8 @@ def tail(path: Path, lines: int, part: str) -> str:
             raise Failed(f"cannot read the {part} log {path}: {os_reason(error)}") from None
     finally:
         os.close(handle)
-    with open(log, errors="replace") as file:
-        return "".join(deque(file, maxlen=lines))
+    # Read as bytes: a line ends at a newline only, as for the board's `tail -n`. Read as text,
+    # a carriage return (a progress line redrawn in place) ended a line too, and the last `lines`
+    # held fewer of the log's lines than asked.
+    with open(log, "rb") as file:
+        return b"".join(deque(file, maxlen=lines)).decode(errors="replace")
