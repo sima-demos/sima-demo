@@ -21,7 +21,9 @@ from stack_world import (
     PAIRING,
     TARGET,
     World,
+    parts_demo,
     stack_demo,
+    staged_demo,
 )
 
 from sima_demo import (
@@ -35,11 +37,13 @@ from sima_demo import (
     Page,
     PageHealth,
     Part,
+    ReadyCheck,
     StepFailed,
     Stop,
     lifecycle,
 )
 from sima_demo.boards import Board
+from sima_demo.errors import NotUp, Unreachable
 from sima_demo.readiness import SECTION
 from sima_demo.safety import UnsafeDelete
 from sima_demo.state import load_up
@@ -701,6 +705,87 @@ def test_the_demos_env_cannot_set_the_librarys_variables(world: World, name: str
     assert result.code == 1
     assert result.err == f"demo.py: the demo's env cannot set {name!r}\n"
     assert world.events == []
+
+
+# --- waits ----------------------------------------------------------------------------------------
+
+
+def test_wait_for_started_needs_only_the_started_nodes(world: World):
+    world.never_ready = ("control",)
+    stack = world.start_parts(staged_demo(), world.host())["stack"]
+    lifecycle.wait_ready(stack, checks="started")
+    with pytest.raises(NotUp) as raised:
+        lifecycle.wait_ready(stack)
+    assert str(raised.value) == (
+        "the part stack gave no result in 300 s (waiting for the nodes control): "
+        "./demo.py logs stack"
+    )
+
+
+def test_the_started_loglines_are_read_by_their_index_in_started(world: World):
+    """The stack's LogLines is its second ready check, but its started one is the first."""
+    stack, laptop = staged_demo().parts
+    stack = replace(stack, ready=(ReadyCheck(lambda ctx: None), *stack.ready))
+    world.never_ready = ("control",)
+    placed = world.start_parts(parts_demo([stack, laptop]), world.host())
+    lifecycle.wait_ready(placed["stack"], checks="started")
+
+
+def test_the_timeout_counts_from_since(world: World):
+    world.never_ready = ("control",)
+    stack = world.start_parts(staged_demo(), world.host())["stack"]
+    slept = world.clock.slept
+    with pytest.raises(NotUp, match=r"^the part stack gave no result in 300 s "):
+        lifecycle.wait_ready(stack, since=world.clock() - 300 + 1)
+    assert world.clock.slept - slept == 1
+
+
+def test_another_part_ending_ends_the_wait(world: World):
+    """The laptop's gateway exits while up waits for the stack: the wait ends at once, with the
+    laptop's last lines, not at the stack's timeout."""
+    world.never_ready = ("control",)
+    host = world.host()
+    placed = world.start_parts(stack_demo(), host)
+    world.docker.say(CONTAINER, "gateway listening on 8090")
+    world.docker.say(CONTAINER, "lost the stack", stream="err")
+    slept = world.clock.slept
+
+    def sleep(seconds: float) -> None:
+        world.clock.sleep(seconds)
+        if world.clock.slept - slept >= 5:
+            world.docker.containers[CONTAINER].running = False
+
+    host.sleep = sleep
+    with pytest.raises(NotUp) as raised:
+        lifecycle.wait_ready(placed["stack"], others=[placed["laptop"]])
+    assert str(raised.value) == "up failed (./demo.py logs laptop)"
+    assert host.stderr.getvalue() == (
+        "the part laptop ended while starting; its last lines:\n"
+        "gateway listening on 8090\nlost the stack\n"
+    )
+    assert world.clock.slept - slept == 5
+
+
+def test_another_part_on_a_silent_board_does_not_end_the_wait(world: World):
+    world.silent_after_start = True
+    placed = world.start_parts(staged_demo(), world.host())
+    lifecycle.wait_ready(placed["laptop"], others=[placed["stack"]])  # the gateway answers
+
+
+def test_a_silent_board_while_waiting_for_started_is_unreachable(world: World):
+    """Review Focus 2 for the started checks: a board still silent at the stack's timeout."""
+    world.silent_after_start = True
+    host = world.host()
+    stack = world.start_parts(staged_demo(), host)["stack"]
+    with pytest.raises(Unreachable) as raised:
+        lifecycle.wait_ready(stack, checks="started")
+    assert str(raised.value) == (
+        f"the board does not answer at {TARGET}:22 while waiting for the part stack (300 s)"
+    )
+    assert f"  waiting for stack: the board {BOARD_IP} to answer (15 s)" in (
+        host.stdout.getvalue().splitlines()
+    )
+    assert world.clock.slept >= 300
 
 
 # --- down -----------------------------------------------------------------------------------------

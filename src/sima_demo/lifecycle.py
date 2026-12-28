@@ -3,7 +3,8 @@ until it is ready, stopping it, its state and its log.
 
 `Placed` is one part of one up (the mark `up` gave it) where a verb finds it: in its role's
 context on that role's board, or on this host in the demo's first role's context. `Watch` looks
-at its readiness; `wait_ready` looks until it is ready, ends or runs out of time.
+at its readiness (its `ready` checks, or its `started` ones); `wait_ready` looks until they are
+met, it or another part ends, or it runs out of time.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import os
 import shlex
 import stat
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from sima_demo.parts import (
     LogLines,
     PageHealth,
     Part,
+    Ready,
     ReadyCheck,
     Shell,
     part_log,
@@ -43,6 +45,7 @@ from sima_demo.parts import (
     part_timeout,
     part_variables,
     rendered_ready,
+    rendered_started,
     start_command,
     stop_part,
 )
@@ -215,11 +218,11 @@ class Placed:
 
 @dataclass(frozen=True)
 class Liveness:
-    """Whether a part runs, at one look: for a part with `LogLines`, its processes and its log
-    (`reads`, one for each LogLines by its index in `ready`: lines, processes and its machine's
-    clock); else its container of this up (`restarts` is Docker's count) or its processes.
-    `same` is what stays the same while it runs on: its container's id or its processes (None
-    for a LogLines part, whose nodes may restart)."""
+    """Whether a part runs, at one look: for a part with `LogLines` among the checks looked at,
+    its processes and its log (`reads`, one for each LogLines by its index in those checks: lines,
+    processes and its machine's clock); else its container of this up (`restarts` is Docker's
+    count) or its processes. `same` is what stays the same while it runs on: its container's id
+    or its processes (None for a LogLines part, whose nodes may restart)."""
 
     alive: bool
     restarts: int = 0
@@ -227,11 +230,17 @@ class Liveness:
     reads: dict[int, LogRead] = field(default_factory=dict)
 
 
-def liveness(placed: Placed, logs: Mapping[int, FollowedLog] | None = None) -> Liveness:
-    """One look at whether `placed` runs. A `LogLines` check's log is read on from where the
-    look before ended when `logs` has it (by its index in `ready`), else whole. Raises
-    BoardUnreachable when its board does not answer."""
+def liveness(
+    placed: Placed,
+    logs: Mapping[int, FollowedLog] | None = None,
+    checks: tuple[Ready, ...] | None = None,
+) -> Liveness:
+    """One look at whether `placed` runs, through the `LogLines` among `checks` (None: its
+    `ready`). A `LogLines` check's log is read on from where the look before ended when `logs`
+    has it (by its index in `checks`), else whole. Raises BoardUnreachable when its board does
+    not answer."""
     part = placed.part
+    checks = part.ready if checks is None else checks
 
     def read(index: int) -> LogRead:
         if logs is not None:
@@ -240,7 +249,7 @@ def liveness(placed: Placed, logs: Mapping[int, FollowedLog] | None = None) -> L
         return read_log_and_processes(placed.shell, log, placed.instance, part.name)
 
     reads = {
-        index: read(index) for index, check in enumerate(part.ready) if isinstance(check, LogLines)
+        index: read(index) for index, check in enumerate(checks) if isinstance(check, LogLines)
     }
     if reads:
         return Liveness(all(processes for _, processes, _ in reads.values()), reads=reads)
@@ -297,34 +306,43 @@ def with_restarts(restarts: int) -> str:
     return f", {restarts} restart{'s' if restarts > 1 else ''}"
 
 
-class Watch:
-    """Looks at a part's readiness, again and again while up waits: a `LogLines` check is ready
-    only once its nodes stayed ready for its hold time, which carries over from look to look,
-    as does where its read of the part's log ended (`FollowedLog`: the first look reads the
-    whole log, each later one only what it got since). Its readiness is rendered in the part's
-    context (`rendered_ready`): a mistake in a function of the demo's raises StepFailed here."""
+CHECKS = {"ready": rendered_ready, "started": rendered_started}  # the sets a Watch looks at
 
-    def __init__(self, placed: Placed):
+
+class Watch:
+    """Looks at a part's `checks` (its `ready` ones, or its `started` ones), again and again
+    while up waits: a `LogLines` check is met only once its nodes stayed ready for its hold time,
+    which carries over from look to look, as does where its read of the part's log ended
+    (`FollowedLog`: the first look reads the whole log, each later one only what it got since).
+    The checks are rendered in the part's context (`rendered_ready`, `rendered_started`): a
+    mistake in a function of the demo's raises StepFailed here."""
+
+    def __init__(self, placed: Placed, checks: str = "ready"):
         self.placed = placed
-        self.ready = rendered_ready(placed.ctx, placed.part)
+        self.checks = CHECKS[checks](placed.ctx, placed.part)
         self._holds = {
             index: ReadyHold(check)
-            for index, check in enumerate(self.ready)
+            for index, check in enumerate(self.checks)
             if isinstance(check, LogLines)
         }
         log = part_log(placed.ctx, placed.part)
         self._logs = {index: FollowedLog(log) for index in self._holds}
 
+    def alive(self) -> bool:
+        """Whether the part runs, at one look (`liveness`, its log read on). Raises
+        BoardUnreachable when its board does not answer."""
+        return liveness(self.placed, self._logs, self.checks).alive
+
     def look(self, *, hold: bool) -> Look:
-        """One look at every readiness of the part; `hold` asks LogLines' nodes to have stayed
+        """One look at every one of the part's checks; `hold` asks LogLines' nodes to have stayed
         ready (up's wait), without it ready nodes are ready (status). Raises BoardUnreachable
         when its board does not answer."""
         placed, part = self.placed, self.placed.part
-        live = liveness(placed, self._logs)
+        live = liveness(placed, self._logs, self.checks)
         look = Look(live.alive, restarts=live.restarts)
         if not live.alive:
             return look
-        for index, check in enumerate(self.ready):
+        for index, check in enumerate(self.checks):
             if isinstance(check, PageHealth):
                 self._page(look)
             elif isinstance(check, Http):
@@ -379,18 +397,35 @@ def crash_loop_reason(state: LogState, check: LogLines) -> str:
     return f"crash loop: {state.deaths_in_window} process deaths in {check.window_s:g} s"
 
 
-def wait_ready(placed: Placed) -> None:
-    """Wait until every readiness of `placed` is met, saying every 15 s what it still waits for.
-    Its end, a crash loop or another app on the page's port ends the wait at once, and so does
-    its `timeout_s` (`part_timeout`): NotUp. A look its board does not answer tells nothing: the
-    wait goes on, and a board still silent at the timeout is Unreachable."""
+def wait_ready(
+    placed: Placed,
+    *,
+    checks: str = "ready",
+    since: float | None = None,
+    others: Sequence[Placed] = (),
+) -> None:
+    """Wait until every one of `placed`'s `checks` (its `ready` ones, or its `started` ones) is
+    met, saying every 15 s what it still waits for. Its end, the end of one of `others` (parts
+    started before it), a crash loop or another app on the page's port ends the wait at once,
+    and so does its `timeout_s` (`part_timeout`) counted from `since` (the host's clock when it
+    started; None: now): NotUp. A look its board does not answer tells nothing: the wait goes
+    on, and a board still silent at the timeout is Unreachable; one of `others` whose board does
+    not answer is taken to run on."""
     host, part = placed.ctx.host, placed.part
     single = len(placed.ctx.demo.parts) == 1  # a demo of one part: the part is the demo
     whose = "" if single else f"{part.name}: "
-    watch = Watch(placed)
+    watch = Watch(placed, checks)
+    watching = [Watch(other) for other in others]
     timeout = part_timeout(placed.ctx, part)
-    started, shown = host.clock(), 0
+    since = host.clock() if since is None else since
+    shown = 0
     while True:
+        for other in watching:
+            try:
+                if not other.alive():
+                    _ended(other.placed)
+            except BoardUnreachable:
+                pass  # a look its board does not answer tells nothing of it
         silent = False
         try:
             look = watch.look(hold=True)
@@ -412,7 +447,7 @@ def wait_ready(placed: Placed) -> None:
             )
         if look.ready:
             return
-        waited = int(host.clock() - started)
+        waited = int(host.clock() - since)
         if waited >= timeout and silent:
             raise Unreachable(
                 f"the board does not answer at {describe(placed.ctx.board)} while waiting for "

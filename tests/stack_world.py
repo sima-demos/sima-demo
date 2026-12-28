@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import io
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from fakes import UNREACHABLE, Call, FakeBoard
@@ -26,6 +26,9 @@ from sima_demo import (
     Part,
     Stop,
 )
+from sima_demo.boards import Board
+from sima_demo.context import Context
+from sima_demo.lifecycle import Placed
 from sima_demo.readiness import SECTION
 from sima_demo.remote import Completed
 from sima_demo.state import load_up
@@ -39,6 +42,7 @@ IMAGE = "stack/laptop:1"
 IMAGE_ID = "sha256:" + "a" * 64
 CONTAINER = "stack-demo-laptop"
 EPOCH = 1_700_000_000  # the board's clock when the host's test clock starts
+INSTANCE = "test-instance"  # the mark of the parts `World.start_parts` starts
 GROUP = 5000  # the stack's process group on the board
 PLANNER, CONTROL = 5001, 5002
 
@@ -54,26 +58,39 @@ NODES = (
 )
 
 
+LAPTOP = Part(
+    "laptop",
+    HOST,
+    Container(IMAGE, ["gateway", "--port", "8090"]),
+    ready=(Http(8090, ok=(200, 503)),),
+)
+STACK = Part(
+    "stack",
+    "board",
+    Command("source setup.bash && ros2 launch stack.launch"),
+    ready=(LogLines(NODES),),
+    timeout_s=300,
+    stop=Stop((("INT", 10), ("TERM", 5))),
+)
+
+
 def stack_demo(**options) -> Demo:
     """A gateway container on the host serving the page, then a supervised stack on the board."""
+    return parts_demo([LAPTOP, STACK], **options)
+
+
+def staged_demo(**options) -> Demo:
+    """The stack on the board first, started once its first node is ready, then the gateway
+    container on the host, after the stack."""
+    stack = replace(STACK, started=(LogLines(NODES[:1]),))
+    return parts_demo([stack, replace(LAPTOP, after=("stack",))], **options)
+
+
+def parts_demo(parts: list[Part], **options) -> Demo:
+    """The stack demo with `parts`, its page served by the laptop part."""
     return Demo(
         "stack-demo",
-        parts=[
-            Part(
-                "laptop",
-                HOST,
-                Container(IMAGE, ["gateway", "--port", "8090"]),
-                ready=(Http(8090, ok=(200, 503)),),
-            ),
-            Part(
-                "stack",
-                "board",
-                Command("source setup.bash && ros2 launch stack.launch"),
-                ready=(LogLines(NODES),),
-                timeout_s=300,
-                stop=Stop((("INT", 10), ("TERM", 5))),
-            ),
-        ],
+        parts=parts,
         page=Page("laptop", 8090),
         settings={"rate": "10"},
         steps=[],
@@ -123,6 +140,7 @@ class World:
     crashes: bool = False  # the stack's nodes die over and over
     drops_at_start: bool = False  # the board stops answering when the stack starts
     silent_after_start: bool = False  # the board starts the stack, then stops answering
+    never_ready: tuple[str, ...] = ()  # the stack's nodes that never say they are ready
     started: list[str] = field(default_factory=list)  # the board's start commands
 
     def __post_init__(self):
@@ -163,8 +181,9 @@ class World:
             for _ in range(3):
                 self.say("[ERROR] [planner-1]: process has died [pid 5001, exit code -11]")
         else:
-            self.say("[planner-1] planner ready")
-            self.say("[control-2] control ready")
+            for label, node in (("planner-1", "planner"), ("control-2", "control")):
+                if node not in self.never_ready:
+                    self.say(f"[{label}] {node} ready")
         if self.drops_at_start or self.silent_after_start:
             self.fake.unreachable = True
         return UNREACHABLE if self.drops_at_start else Completed(0, "", "")
@@ -236,6 +255,17 @@ class World:
             stdout=io.StringIO(),
             stderr=io.StringIO(),
         )
+
+    def start_parts(self, demo: Demo, host: Host) -> dict[str, Placed]:
+        """`demo`'s parts started in their order as `up` starts them, but without waiting for
+        any, marked `INSTANCE`: for a test of a wait on its own."""
+        ctx = Context(demo, host, {"board": Board(BOARD_IP, user="sima")}, demo.settings)
+        placed = {}
+        for part in demo.parts:
+            where = ctx if part.where == HOST else ctx.for_role(part.where)
+            placed[part.name] = Placed(part, where, INSTANCE)
+            placed[part.name].start({}, "fingerprint", started="the test's start")
+        return placed
 
     def run(self, demo: Demo, *args: str, host: Host | None = None) -> Run:
         host = host or self.host()
