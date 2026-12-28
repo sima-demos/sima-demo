@@ -73,9 +73,12 @@ __all__ = [
     "part_state_dir",
     "part_timeout",
     "part_variables",
+    "rendered_checks",
     "rendered_ready",
+    "rendered_started",
     "rendered_shell",
     "start_command",
+    "started_checks",
     "stop_part",
     "stop_processes",
 ]
@@ -403,7 +406,9 @@ class Part:
     """One thing `up` starts, in the demo's order: its `name`, `where` it runs (`HOST` or a role),
     what it `run`s, when it is `ready` (all of them, within `timeout_s`, a number of seconds or a
     function of the context giving it) and how it `stop`s. `settings` names the settings in its
-    fingerprint: None, every setting."""
+    fingerprint: None, every setting. `started` are the checks that say it has started (what
+    parts that run `after` it wait for); None means its `ready` ones. `after` names earlier
+    parts that must have started before this one starts. Neither is in the fingerprint."""
 
     name: str
     where: str
@@ -413,6 +418,8 @@ class Part:
     stop: Stop = field(default_factory=Stop)
     max_restarts: int = 0
     settings: tuple[str, ...] | None = None
+    started: tuple[Ready, ...] | None = None
+    after: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not (isinstance(self.name, str) and PART_NAME.fullmatch(self.name)) or (
@@ -434,6 +441,19 @@ class Part:
                     f"the part {self.name}'s readiness is PageHealth, Http, LogLines or "
                     f"ReadyCheck, not {check!r}"
                 )
+        if self.started is not None:
+            _tuple(self, "started")
+            for check in self.started:
+                if not isinstance(check, Ready):
+                    raise ValueError(
+                        f"the part {self.name}'s started checks are PageHealth, Http, LogLines "
+                        f"or ReadyCheck, not {check!r}"
+                    )
+        if isinstance(self.after, str | bytes) or not (
+            isinstance(self.after, Sequence) and all(isinstance(name, str) for name in self.after)
+        ):
+            raise ValueError(f"the part {self.name}'s after is a tuple of part names")
+        object.__setattr__(self, "after", tuple(self.after))
         if not callable(self.timeout_s):
             _number(self.timeout_s, f"the part {self.name}'s timeout_s", positive=True)
         if self.settings is not None:
@@ -493,12 +513,27 @@ def part_timeout(ctx: Context, part: Part) -> float:
     return timeout
 
 
+def started_checks(part: Part) -> tuple[Ready, ...]:
+    """The checks that say `part` has started: its `started`, else its `ready`."""
+    return part.ready if part.started is None else part.started
+
+
 def rendered_ready(ctx: Context, part: Part) -> tuple[Ready, ...]:
-    """`part`'s readiness in `ctx` (as for `part_timeout`): an `Http`'s port and host and a
+    """`part`'s readiness in `ctx` (see `rendered_checks`)."""
+    return rendered_checks(ctx, part, part.ready)
+
+
+def rendered_started(ctx: Context, part: Part) -> tuple[Ready, ...]:
+    """`part`'s started checks in `ctx` (see `rendered_checks`)."""
+    return rendered_checks(ctx, part, started_checks(part))
+
+
+def rendered_checks(ctx: Context, part: Part, checks: tuple[Ready, ...]) -> tuple[Ready, ...]:
+    """`checks` of `part` in `ctx` (as for `part_timeout`): an `Http`'s port and host and a
     `LogLines`' nodes that are functions of the context are called with `ctx` (once per
     context). What they give is checked as values are: StepFailed naming the part."""
     rendered: list[Ready] = []
-    for check in part.ready:
+    for check in checks:
         if isinstance(check, Http):
             values = {
                 "port": ctx.evaluated(check.port, f"part {part.name}'s Http port"),

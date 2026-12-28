@@ -860,3 +860,71 @@ def test_kill_targets_never_name_init_or_every_process():
     stats = "101 S 1 100 100\n102 S 1 1 1\n103 S 1 0 0\n104 S 1 104 104\n"
     assert kill_targets([101, 102, 103, 104, 105], stats) == ["-100", "102", "103", "-104"]
     assert kill_targets([1], "1 S 0 1 1\n") == []
+
+
+def test_started_and_after_default_to_none_and_empty():
+    part = Part("a", HOST, Command("x"))
+    assert part.started is None
+    assert part.after == ()
+
+
+def test_started_is_checked_as_ready_is():
+    assert Part("a", HOST, Command("x"), started=[Http(1)]).started == (Http(1),)
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "the part a's started checks are PageHealth, Http, LogLines or ReadyCheck, not 'x'"
+        ),
+    ):
+        Part("a", HOST, Command("x"), started=("x",))
+
+
+def test_after_names_earlier_parts():
+    def demo(after) -> Demo:
+        return Demo(
+            "cats",
+            parts=[
+                Part("first", "board", Command("a")),
+                Part("second", "board", Command("b"), after=after),
+                Part("third", "board", Command("c")),
+            ],
+            steps=[],
+        )
+
+    assert demo(("first",)).parts[1].after == ("first",)
+    for after in (("second",), ("third",), ("nobody",)):
+        with pytest.raises(
+            ValueError,
+            match=re.escape(
+                f"the part second runs after {after[0]!r}, which is not an earlier part"
+            ),
+        ):
+            demo(after)
+    with pytest.raises(
+        ValueError, match=re.escape("the part second's after is a tuple of part names")
+    ):
+        demo("first")
+
+
+def test_started_pagehealth_only_on_the_page_part():
+    with pytest.raises(
+        ValueError,
+        match=re.escape("the part web waits for PageHealth but is not the page's part"),
+    ):
+        Demo("cats", parts=[web_part(started=(PageHealth(),))], steps=[])
+    page = Page("web", 8080)
+    Demo("cats", parts=[web_part(started=(PageHealth(),))], page=page, steps=[])
+
+
+def test_started_and_after_leave_the_fingerprint(tmp_path):
+    from dataclasses import replace
+
+    demo = Demo(
+        "cats",
+        parts=[Part("first", "board", Command("a")), web_part(ready=(Http(1),))],
+        steps=[],
+    )
+    ctx = make_context(demo, tmp_path / "checkout")
+    part = demo.parts[1]
+    other = replace(part, started=(Http(2),), after=("first",))
+    assert part_fingerprint(ctx, part, {}, None) == part_fingerprint(ctx, other, {}, None)

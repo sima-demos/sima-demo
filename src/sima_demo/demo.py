@@ -442,9 +442,14 @@ class Demo:
                         f"the part {part.name} is a PythonApp, which runs from the checkout on "
                         "the board: not with checkout=False"
                     )
-            if any(isinstance(check, PageHealth) for check in part.ready) and (
-                page is None or page.part != part.name
-            ):
+            for other in part.after:
+                if other not in names - {part.name}:
+                    raise ValueError(
+                        f"the part {part.name} runs after {other!r}, which is not an earlier part"
+                    )
+            if any(
+                isinstance(check, PageHealth) for check in (*part.ready, *(part.started or ()))
+            ) and (page is None or page.part != part.name):
                 raise ValueError(
                     f"the part {part.name} waits for PageHealth but is not the page's part"
                 )
