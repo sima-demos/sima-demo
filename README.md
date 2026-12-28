@@ -46,6 +46,35 @@ On the board, the library's own commands need:
 Nothing is installed on the board for the library: the board-side base needs only the board's
 Python.
 
+## What changed in 0.5.3
+
+A `demo.py` written for 0.5.2 keeps working, and so does its board app; every name keeps its
+meaning. New names only add.
+
+- **A run mark for pages that replay events** (`sima_demo_board.server`): with
+  `PageServer(..., run_mark=True)` every `/api/events` stream starts with
+  `{"type": "app", "run": "<mark>"}`, the mark of this run of the app (`server.run`, new at each
+  start of it), so a page that keeps replayed events (a chat) tells a reconnect from an app that
+  started again. It is off by default: an app of 0.5.2, and its tests, see the same events as
+  before. An app that sends such an event itself (the open-vocabulary tracker's `app` event)
+  moves over by dropping its own from its `initial_events` and setting `run_mark=True`; its page
+  reads the same event. See [A page that connects again](#a-page-that-connects-again).
+- **An answer's headers replace the default `Cache-Control: no-cache`**: a route may return
+  `(status, bytes, content type, headers)`, and `request.stream(status, content type, headers)`'s
+  headers now replace a default of the same name (in any case) instead of adding a second one, so
+  a `no-store` answer carries one `Cache-Control`; headers that are None are none. Content-Type
+  and Content-Length given as headers fail the request with a 500. (A handler's tuple of four
+  items is such an answer now, no longer a JSON list.)
+- **`sima_demo_board.log`**: `log(message)` prints a log line after the time it was written
+  (`2026-12-28T10:15:03+01:00 ...`), the format of the lines `up` and `setup` write in the logs;
+  `stamp()` is that time. The GenAI worker's `loaded <model> in <s> s` lines carry it now
+  (pyneat's own output is as it prints it), and so does the line a long board command's log gets
+  at each start (it was `2026-12-28 10:15:03`, without the zone).
+- **`logs` counts a log's lines as the board's `tail -n` does**: a log read on this host (nfs
+  mode, host parts) ended a line at a carriage return too, so a progress line redrawn in place
+  took up many of the `DEMO_LOG_LINES`, and its carriage returns became newlines. A line ends at
+  a newline only now, and the text is shown as written.
+
 ## What changed in 0.5.2
 
 A `demo.py` written for 0.5.1 keeps working; every name keeps its meaning, except that the
@@ -252,7 +281,7 @@ A patch release; everything 0.3.0 exports keeps its name and meaning.
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.5.2"]
+# dependencies = ["sima-demo @ git+https://github.com/sima-demos/sima-demo@v0.5.3"]
 # ///
 from sima_demo import Demo
 from sima_demo.boards import url_host
