@@ -1144,14 +1144,14 @@ class _Session:
             if any(name not in kept for name in part.after):
                 kept.discard(part.name)
         return _Plan(
-            record,
-            dict(ctx.settings),
-            envs,
-            fingerprints,
-            pushed,
-            running,
-            unchanged,
-            frozenset(kept),
+            record=record,
+            settings=dict(ctx.settings),
+            envs=envs,
+            fingerprints=fingerprints,
+            pushed=pushed,
+            running=running,
+            unchanged=unchanged,
+            kept=frozenset(kept),
         )
 
     def _runs(self, placed: Placed) -> bool:
@@ -1722,7 +1722,7 @@ class _Session:
         return EXIT_OK if passed else EXIT_FAILED
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class _Plan:
     """What an up decided before it changed anything (`_Session._plan`)."""
 

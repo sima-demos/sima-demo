@@ -56,7 +56,7 @@ A `demo.py` written for 0.4.4 keeps working; every name keeps its meaning. New n
   keeps running (an interrupted `up` may have left it starting), and it restarts whenever one of
   them does. See [Parts](#parts). Neither is in the part's fingerprint.
 - For a demo without them, two things differ from 0.4.4:
-  - While `up` waits for a part, a part it started earlier that ends now fails `up` at once, with
+  - While `up` waits for a part, a part placed before it that ends now fails `up` at once, with
     that part's last log lines (`the part X ended while starting; its last lines:`, then `up
     failed (./demo.py logs X)`). 0.4.4 looked at a part only while it waited for that part, so it
     could report the demo up with an earlier part dead.
@@ -404,13 +404,12 @@ demo = Demo(
 ```
 
 `Part(name, where, run, ready=(), timeout_s=120, stop=Stop(), max_restarts=0, settings=None,
-started=None, after=())`: a
-part runs on the host (`HOST`) or on a role's board (`where`), and `run` is a `PythonApp(module)`
-(a board app, as `Demo(name, app)` has it), a `Command` (any long-running bash text, on the host
-or a board; its log lines carry the epoch second they were written at) or a `Container` (a Docker
-container on the host, named `<demo>-<part>` and labelled with the demo, the up and its
-configuration; its image must be on the host, which the demo's setup sees to, with a
-`docker_image` step for instance).
+started=None, after=())`: a part runs on the host (`HOST`) or on a role's board (`where`), and
+`run` is a `PythonApp(module)` (a board app, as `Demo(name, app)` has it), a `Command` (any
+long-running bash text, on the host or a board; its log lines carry the epoch second they were
+written at) or a `Container` (a Docker container on the host, named `<demo>-<part>` and labelled
+with the demo, the up and its configuration; its image must be on the host, which the demo's setup
+sees to, with a `docker_image` step for instance).
 `Command(shell, env=None)` and `Container(image, command, mounts=(), env=None, network="host",
 ipc=None, user=None)` take their texts, image, command and mounts as values or as functions of the
 context; a mount is `(host path, container path, read-only)` and `user="host"` runs the container
@@ -471,22 +470,24 @@ record (`.demo/up.json`) has each part before it starts, so `down` finds whateve
 By default `up` starts a part once the one before it is ready. Two declarations change that, for a
 demo whose parts are tied more closely:
 
-- `started=(checks)` of a part names the checks that say it has *started*, as `ready` names the
-  ones that say it is ready (the same four kinds, and `PageHealth` only on the page's part). A part
-  without `started` has started when it is ready, as in 0.4.4. A part with it is not waited for
-  until it is ready: it is enough that its `started` checks are met, and its `ready` checks are
-  waited for after every part is started. This is for a part whose readiness needs another
-  part's data: a perception stack that is ready only once the sensor feed it reads is there.
+- `started=(checks)` of a part names the checks that say it has *started*, as `ready` names the ones
+  that say it is ready (the same four kinds, and `PageHealth` only on the page's part). A part
+  without `started` has started when it is ready, as in 0.4.4. A part with it is first waited for
+  only until its `started` checks are met; its `ready` checks are waited for after every part is
+  started. This is for a part whose readiness needs another part's data: a perception stack that is
+  ready only once the sensor feed it reads is there.
 - `after=("stack",)` of a part names earlier parts (in `parts`, before it; naming itself, a later
-  part or none refuses the demo: `the part X runs after 'Y', which is not an earlier part`). `up`
-  starts it once those parts have started, and never beside their start: when one of them
-  restarts, it restarts too (`restarting the part laptop: the part stack restarts, and laptop
+  part or an unknown name refuses the demo: `the part X runs after 'Y', which is not an earlier
+  part`). `up` starts it once those parts have started, and never beside their start: when one of
+  them restarts, it restarts too (`restarting the part laptop: the part stack restarts, and laptop
   never runs beside its start`), though its own fingerprint did not change. The other way round
-  nothing follows: only the laptop part changed, the stack keeps running. This is for a client
-  that must not exist while the board's processes start, a laptop that connects to the stack
-  and would trip over its start.
+  nothing follows: only the laptop part changed, the stack keeps running. This is for a client that
+  must not exist while the board's processes start, a laptop that connects to the stack and would
+  trip over its start.
 
 ```python
+from sima_demo import HOST, Command, Container, Demo, LogLines, Node, Page, PageHealth, Part
+
 stack = Part(
     "stack",
     "board",

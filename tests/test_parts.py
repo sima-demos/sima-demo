@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -892,6 +893,7 @@ def test_after_names_earlier_parts():
         )
 
     assert demo(("first",)).parts[1].after == ("first",)
+    assert demo(["first"]).parts[1].after == ("first",)  # a list, made a tuple
     for after in (("second",), ("third",), ("nobody",)):
         with pytest.raises(
             ValueError,
@@ -900,10 +902,11 @@ def test_after_names_earlier_parts():
             ),
         ):
             demo(after)
-    with pytest.raises(
-        ValueError, match=re.escape("the part second's after is a tuple of part names")
-    ):
-        demo("first")
+    for after in ("first", ("first", 1)):
+        with pytest.raises(
+            ValueError, match=re.escape("the part second's after is a tuple of part names")
+        ):
+            demo(after)
 
 
 def test_started_pagehealth_only_on_the_page_part():
@@ -917,8 +920,6 @@ def test_started_pagehealth_only_on_the_page_part():
 
 
 def test_started_and_after_leave_the_fingerprint(tmp_path):
-    from dataclasses import replace
-
     demo = Demo(
         "cats",
         parts=[Part("first", "board", Command("a")), web_part(ready=(Http(1),))],

@@ -408,7 +408,9 @@ class Part:
     function of the context giving it) and how it `stop`s. `settings` names the settings in its
     fingerprint: None, every setting. `started` are the checks that say it has started (what
     parts that run `after` it wait for); None means its `ready` ones. `after` names earlier
-    parts that must have started before this one starts. Neither is in the fingerprint."""
+    parts that must have started before this one starts; when one of them starts again, this
+    one is stopped first and started after it, so it never runs beside their start. Neither is
+    in the fingerprint."""
 
     name: str
     where: str
