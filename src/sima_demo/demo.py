@@ -1265,14 +1265,14 @@ class _Session:
 
     def _bring_up(self, ctx: Context, plan: _Plan) -> UpRecord:
         """Keep the parts that keep running, start the others, each in its place in the order
-        and only once the one before has started: its `started` checks are met (counted from
-        its start; a kept part's are not looked at), or, for a part without them, its `ready`
-        ones (a kept part's from now). Then up waits, in order, for the `ready` checks of the
-        parts with `started` ones, from the start of each (a kept one's from now). A wait ends
-        at once when a part placed before it ends (in these last waits: any other part). The
-        record has each part, in the demo's order, before it starts; when one fails, or a kept
-        one is not ready, the parts this up started are stopped again, the last first, and the
-        kept ones run on. Returns the record."""
+        and only once the one before has started: its `started` checks are met, or, for a part
+        without them, its `ready` ones (each counted from its start; a kept part's from now: an
+        interrupted up may have left it starting). Then up waits, in order, for the `ready`
+        checks of the parts with `started` ones, from the start of each (a kept one's from
+        now). A wait ends at once when a part placed before it ends (in these last waits: any
+        other part). The record has each part, in the demo's order, before it starts; when one
+        fails, or a kept one is not ready, the parts this up started are stopped again, the
+        last first, and the kept ones run on. Returns the record."""
         record = plan.record
         order = {part.name: index for index, part in enumerate(self.demo.parts)}
 
@@ -1322,7 +1322,7 @@ class _Session:
                     since, others = starts.get(part.name), list(placed_parts)
                     if part.started is None:  # its started checks are its ready ones: as v0.4.4
                         wait_ready(placed, since=since, others=others)
-                    elif since is not None:
+                    else:
                         wait_ready(placed, checks="started", since=since, others=others)
                 except UP_ERRORS as error:
                     self._roll_back(current, begun, error)

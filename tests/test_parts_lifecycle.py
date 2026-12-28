@@ -921,6 +921,42 @@ def test_a_part_kept_but_for_a_part_it_is_after_restarts_beside_a_kept_one(world
     assert [name for name, _, _ in world.recorded()] == ["viewer", "stack", "laptop"]
 
 
+def test_a_kept_stack_still_starting_holds_the_laptop_back(world: World):
+    """An up interrupted before the stack's started checks were met, then up again: the stack is
+    kept, and the laptop starts only once the planner, its started check, stayed ready for its
+    hold, counted from the second up."""
+    world.never_ready = ("planner", "control")
+    first = world.host()
+
+    def interrupt(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    first.sleep = interrupt  # the first wait is the stack's started one
+    demo = staged_demo()
+    assert world.run(demo, "up", host=first).code == 130
+    assert world.events == ["start stack"]
+    host = world.host()
+    begun = world.clock.slept
+    at_run: list[str] = []
+
+    def sleep(seconds: float) -> None:
+        world.clock.sleep(seconds)
+        if world.clock.slept - begun >= 5 and not said(world, PLANNER_READY):
+            assert "docker run" not in world.events
+            world.say(PLANNER_READY)
+        if "docker run" in world.events and not at_run:
+            at_run.extend(world.log)
+            world.say(CONTROL_READY)
+
+    host.sleep = sleep
+    result = world.run(demo, "up", host=host)
+    assert result.code == 0, result.out + result.err
+    assert world.events == ["start stack", "docker run"]
+    assert any(line.endswith(PLANNER_READY) for line in at_run)
+    assert result.lines == ["started the part laptop on this host", f"the demo is up: {PAGE}"]
+    assert world.recorded() == [("stack", "board", None), ("laptop", HOST, CONTAINER)]
+
+
 def test_a_changed_laptop_restarts_alone(world: World):
     """Review Focus 3: `after` works one way: a changed laptop leaves the stack running."""
     shell = {"text": "ros2 launch stack.launch"}

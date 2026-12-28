@@ -52,8 +52,9 @@ A `demo.py` written for 0.4.4 keeps working; every name keeps its meaning. New n
 
 - **`Part(started=, after=)`:** a part says when it has started (`started`, checks as `ready`
   has, for a part whose readiness needs the data of a part after it) and which earlier parts it
-  runs `after`: `up` starts it once their `started` checks are met, and it restarts whenever one
-  of them does. See [Parts](#parts). Neither is in the part's fingerprint.
+  runs `after`: `up` starts it once their `started` checks are met, also those of a part that
+  keeps running (an interrupted `up` may have left it starting), and it restarts whenever one of
+  them does. See [Parts](#parts). Neither is in the part's fingerprint.
 - For a demo without them, two things differ from 0.4.4:
   - While `up` waits for a part, a part it started earlier that ends now fails `up` at once, with
     that part's last log lines (`the part X ended while starting; its last lines:`, then `up
@@ -511,13 +512,13 @@ laptop = Part(
 demo = Demo("my-stack", parts=[stack, laptop], page=Page("laptop", 8090), steps=[...])
 ```
 
-`up` starts `stack`, waits until its planner is ready (`started`, from the stack's start, within
-its `timeout_s`), starts `laptop` and waits for it, then waits for the rest of the stack's `ready`
-(also from the stack's start, so within the same 300 s). Each wait ends at once when a part placed
-before it ends (in the last waits, any other part), with that part's last log lines. A kept
-part's `started` checks are not looked at; its `ready` ones count from now. A stack that never
-starts fails `up` at its timeout (`the part stack gave no result in 300 s (waiting for ...)`), and
-the laptop never started.
+`up` starts `stack`, waits until its planner is ready (`started`, from the stack's start, within its
+`timeout_s`), starts `laptop` and waits for it, then waits for the rest of the stack's `ready` (also
+from the stack's start, so within the same 300 s). Each wait ends at once when a part placed before
+it ends (in the last waits, any other part), with that part's last log lines. A kept part's
+`started` and `ready` checks count from now: a stack that an interrupted `up` left starting holds
+the laptop back until its planner is ready. A stack that never starts fails `up` at its timeout
+(`the part stack gave no result in 300 s (waiting for ...)`), and the laptop never started.
 
 The page of a host part is `http://localhost:<port>`; of a board part, the board's address. A page
 that is reached at another name or address (it is bound to `0.0.0.0`, say) says so with
