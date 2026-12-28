@@ -1342,12 +1342,45 @@ threading.Event().wait()  # or the app's own loop: the app ends when this return
 ```
 
 Built in: `GET /api/config`, `GET /api/health` (200 once `ready`; `up` waits for it, `status`
-reads it; see "Saying what the app waits for" below), `GET /api/events` (server-sent events: what the app `publish`es or `every` ticks),
+reads it; see "Saying what the app waits for" below), `GET /api/events` (server-sent events: what the app `publish`es or `every` ticks;
+with `run_mark=True` a mark of the app's run first, see "A page that connects again" below),
 `POST /api/offer?channel=N` (the page's WebRTC offer, relayed to Insight). Your `routes` map
 `(method, path)` to a handler; a path ending in `/` matches everything under it. Handlers return a
-JSON-able value or `(status, bytes, content type)`, or raise `ApiError(status, code, message)`.
+JSON-able value, `(status, bytes, content type)` or `(status, bytes, content type, headers)`, or
+raise `ApiError(status, code, message)`. Every answer carries `Cache-Control: no-cache`; a
+`Cache-Control` in its `headers` (or in `request.stream(status, content type, headers)`'s)
+replaces it, in any case (`{"Cache-Control": "no-store"}` for a picture the browser must not
+keep), and any other header is added. Content-Type and Content-Length are the answer's own: given
+as headers, they fail the request with a 500.
 `PageServer` listens on every IPv4 and, where the board has IPv6, every IPv6 address of the board.
 The board's Python environment is never modified: the base needs nothing installed.
+
+### A page that connects again
+
+A browser's `EventSource` connects again by itself after a network blip, and the stream then
+starts with the app's `initial_events` again. A page that keeps what they replay (a chat) needs to
+know whether the app it talks to is still the one it had: an app that sets
+`PageServer(..., run_mark=True)` sends every page that connects `{"type": "app", "run": "<mark>"}`
+first, before its `initial_events`: the mark of this run of the app (`server.run`, 16 hex
+digits, new each time the app starts). The same mark is a reconnect: what follows is what the
+page already shows. Another mark means the app started again: the page drops what it kept before
+it takes the replayed events.
+
+```ts
+events.addEventListener("message", (message) => {
+  const event = JSON.parse(message.data);
+  if (event.type === "app") {
+    if (run !== null && run !== event.run) chat = [];  // the app started again
+    run = event.run;
+  }
+});
+```
+
+`DEMO_INSTANCE` (the health's `instance`) is not that mark: an `up` that starts only the app again
+keeps it. Without `run_mark` (the default) the server sends no mark, and the events are the app's
+alone. An app that sends such an event itself (the open-vocabulary tracker's own `app` event, from
+before the server could) moves over by dropping it from its `initial_events` and setting
+`run_mark=True`; `server.run` gives it the mark where it needs it.
 
 ### Saying what the app waits for
 

@@ -10,7 +10,7 @@ import urllib.request
 import pytest
 from helpers import error_code, get, has_ipv6_loopback, start
 
-from sima_demo_board.server import ApiError, PageServer, page_tls
+from sima_demo_board.server import ApiError, PageServer, answer_headers, page_tls
 
 
 def test_config_is_a_dict_or_a_callable(page_dir):
@@ -147,6 +147,51 @@ def test_a_new_listener_first_gets_the_initial_events(page_dir):
         server.stop()
 
 
+def test_with_run_mark_a_new_listener_first_gets_the_runs_mark(page_dir):
+    initial = [{"type": "status", "n": 1}]
+    server, url = start(page_dir, initial_events=lambda: list(initial), run_mark=True)
+    try:
+        with urllib.request.urlopen(url + "/api/events", timeout=5) as stream:
+            wait_for_listener(server)
+            server.publish({"type": "stats"})
+            assert read_events(stream, 3) == [
+                {"type": "app", "run": server.run},
+                *initial,
+                {"type": "stats"},
+            ]
+    finally:
+        server.stop()
+
+
+def test_every_page_of_a_run_gets_its_mark_and_another_run_another(page_dir):
+    """A page tells a reconnect (the same mark) from an app that started again (another)."""
+    servers = [start(page_dir, run_mark=True) for _ in range(2)]
+    try:
+        marks = []
+        for _, url in (servers[0], servers[0], servers[1]):
+            with urllib.request.urlopen(url + "/api/events", timeout=5) as stream:
+                marks.append(read_events(stream, 1)[0])
+        first, again, other = marks
+        assert first == again == {"type": "app", "run": servers[0][0].run}
+        assert other == {"type": "app", "run": servers[1][0].run} != first
+        assert len(first["run"]) == 16
+    finally:
+        for server, _ in servers:
+            server.stop()
+
+
+def test_without_run_mark_the_events_are_the_apps_alone(page_dir):
+    """The mark is the app's choice: an app of 0.5.2 (its own `app` event, any event that is no
+    dict) sees its events as before."""
+    initial = [{"type": "app", "run": "the app's"}, "not a dict"]
+    server, url = start(page_dir, initial_events=lambda: list(initial))
+    try:
+        with urllib.request.urlopen(url + "/api/events", timeout=5) as stream:
+            assert read_events(stream, 2) == initial
+    finally:
+        server.stop()
+
+
 def test_an_idle_stream_gets_keep_alive_comments(page_dir):
     server, url = start(page_dir, keep_alive_s=0.05)
     try:
@@ -270,6 +315,55 @@ def test_a_registered_route_returns_json_or_a_full_answer(page_dir):
         assert get(url + "/api/models", data=b"{}")[0] == 404
     finally:
         server.stop()
+
+
+def test_an_answer_s_headers_replace_the_default_cache_control(page_dir):
+    no_store = {"cache-control": "no-store", "X-Frame": "a"}
+
+    def stream(request):
+        request.stream(200, "text/plain", {"Cache-Control": "no-store"}).write(b"streamed")
+
+    def typed_stream(request):
+        request.stream(200, "text/plain", {"Content-Type": "text/html"}).write(b"never")
+
+    routes = {
+        ("GET", "/api/view.jpg"): lambda request: (200, b"jpeg", "image/jpeg", no_store),
+        ("GET", "/api/plain"): lambda request: (200, b"plain", "text/plain"),
+        ("GET", "/api/none"): lambda request: (200, b"none", "text/plain", None),
+        ("GET", "/api/stream"): stream,
+        ("GET", "/api/length"): lambda request: (200, b"x", "text/plain", {"Content-Length": "9"}),
+        ("GET", "/api/typed"): typed_stream,
+    }
+    server, url = start(page_dir, routes=routes)
+    try:
+        for path, cache_control, body in (
+            ("/api/view.jpg", ["no-store"], b"jpeg"),
+            ("/api/plain", ["no-cache"], b"plain"),
+            ("/api/none", ["no-cache"], b"none"),
+            ("/api/stream", ["no-store"], b"streamed"),
+            ("/api/config", ["no-cache"], b'{"channel": 3}'),
+            ("/main.js", ["no-cache"], b"console.log(1)"),
+        ):
+            with urllib.request.urlopen(url + path, timeout=5) as answer:
+                assert answer.headers.get_all("Cache-Control") == cache_control, path
+                assert answer.read() == body
+        with urllib.request.urlopen(url + "/api/view.jpg", timeout=5) as answer:
+            assert answer.headers.get_all("X-Frame") == ["a"]
+            assert answer.headers.get_all("Content-Type") == ["image/jpeg"]
+        for path in ("/api/length", "/api/typed"):  # the answer's own header: a bug of the route
+            code, _, body = get(url + path)
+            assert (code, error_code(body)) == (500, "internal_error"), path
+    finally:
+        server.stop()
+
+
+def test_answer_headers():
+    assert answer_headers({}) == answer_headers(None) == {"Cache-Control": "no-cache"}
+    assert answer_headers({"CACHE-CONTROL": "no-store"}) == {"CACHE-CONTROL": "no-store"}
+    assert answer_headers({"X-Id": "1"}) == {"Cache-Control": "no-cache", "X-Id": "1"}
+    for own in ("Content-Type", "content-length"):
+        with pytest.raises(ValueError, match=f"{own} is the answer's own"):
+            answer_headers({own: "1"})
 
 
 def test_a_route_may_not_replace_a_built_in(page_dir):

@@ -10,7 +10,10 @@ Built in:
   waits for it and `status` reads it.
 - `GET /api/events`: server-sent events, the dicts the app `publish`es (or `every` publishes), each
   to every page that listens; `initial_events` first for a page that just connected, a keep-alive
-  comment when nothing happens.
+  comment when nothing happens. With `run_mark`, a page that connects gets
+  `{"type": "app", "run": ...}` before them: the mark of this run of the app (`server.run`, new
+  at each start of it). Another mark than the page had means the app started again (what it
+  replays is new), the same one a reconnect.
 - `POST /api/offer?channel=N`: the page's WebRTC offer, relayed to Insight at `offer_url`
   (`{channel}` filled in), status and body unchanged. Insight refuses offers from pages of
   another origin, so the page cannot post there itself.
@@ -19,8 +22,11 @@ Built in:
 
 The demo's own routes go in `routes`, `{("POST", "/api/mode"): handler}`. A path ending in `/`
 matches everything under it (`request.rest` is the remainder). A handler gets a `Request` and
-returns `(status, body bytes, content type)` or a JSON-able value (answered with 200); it raises
-`ApiError` for an error the page should see, or answers itself with `request.stream(...)`.
+returns `(status, body bytes, content type)`, the same with a dict of headers (or None, for none)
+as a fourth item, or a JSON-able value (answered with 200); it raises `ApiError` for an error the
+page should see, or answers itself with `request.stream(...)`. Every answer carries
+`Cache-Control: no-cache` unless its headers name a `Cache-Control` of their own (`no-store`,
+say), which replaces it.
 
 With an `ssl_context` the server speaks HTTPS (each handshake in its connection's own thread);
 `page_tls(cert)` is the one for the certificate and key the demo's `page_certificate` step makes.
@@ -33,6 +39,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import socket
 import ssl
 import sys
@@ -64,6 +71,10 @@ CONTENT_TYPES = {
 }
 MAX_OFFER_BYTES = 64 * 1024  # Insight's own limit
 KEY_FILE = "key.pem"  # the page's key, beside its certificate
+# Every answer's headers, unless it gives its own of the name (in any case): a page always asks
+# again, so a new build or a changed answer is seen at once.
+DEFAULT_HEADERS = {"Cache-Control": "no-cache"}
+OWN_HEADERS = ("Content-Type", "Content-Length")  # an answer's own, never given as headers
 BUILT_IN = (
     ("GET", "/api/config"),
     ("GET", "/api/health"),
@@ -91,6 +102,20 @@ def page_tls(cert: Path) -> ssl.SSLContext:
             "both, then ./demo.py setup makes them again"
         ) from None
     return context
+
+
+def answer_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """The headers of an answer besides its Content-Type and Content-Length: `DEFAULT_HEADERS`,
+    each replaced by a header of `headers` (None: none) of the same name in any case, and
+    `headers`. ValueError for a Content-Type or Content-Length in `headers`: the answer sets
+    those."""
+    headers = headers or {}
+    given = {name.lower(): name for name in headers}
+    for name in OWN_HEADERS:
+        if name.lower() in given:
+            raise ValueError(f"{given[name.lower()]} is the answer's own, not one of its headers")
+    defaults = {name: value for name, value in DEFAULT_HEADERS.items() if name.lower() not in given}
+    return {**defaults, **headers}
 
 
 def api_error(code: str, message: str) -> dict:
@@ -129,9 +154,12 @@ class Request:
             raise ApiError(413, too_large, f"the request is larger than {limit} bytes")
         return self._handler.rfile.read(int(length))
 
-    def stream(self, status: int, content_type: str, headers: Mapping[str, str] = {}) -> BinaryIO:
+    def stream(
+        self, status: int, content_type: str, headers: Mapping[str, str] | None = None
+    ) -> BinaryIO:
         """Sends the headers of an answer whose length is not known yet (it ends when the
-        connection closes) and returns the stream to write it to."""
+        connection closes) and returns the stream to write it to. `headers` replace the defaults
+        of the same name (`answer_headers`)."""
         self._handler.start_stream(status, content_type, headers)
         return self._handler.wfile
 
@@ -173,6 +201,7 @@ class PageServer(ThreadingHTTPServer):
         ssl_context: ssl.SSLContext | None = None,
         keep_alive_s: float = 15.0,
         max_queued_events: int = 1000,
+        run_mark: bool = False,
     ):
         routes = dict(routes or {})
         for method, path in BUILT_IN:
@@ -189,6 +218,10 @@ class PageServer(ThreadingHTTPServer):
         self.health = health
         self.routes = routes
         self.instance = os.environ.get("DEMO_INSTANCE", "") if instance is None else instance
+        # This run's mark, the `app` event a page gets first with `run_mark`. DEMO_INSTANCE is
+        # up's, which an up that starts only the app again keeps: the run is this process's.
+        self.run = secrets.token_hex(8)
+        self.run_mark = run_mark
         self.initial_events = initial_events
         self.api_prefixes = api_prefixes
         self.ssl_context = ssl_context
@@ -298,13 +331,19 @@ class PageServer(ThreadingHTTPServer):
             return sum(not listener.closed for listener in self._listeners)
 
     def subscribe(self) -> tuple[_Listener, list[dict]]:
-        """A new listener and the events it starts with (the app's `initial_events` and the current
-        value of each `every`). Both are taken under the lock `publish` takes, so no event is in
-        the starting events and in the queue as well, and none falls between them."""
+        """A new listener and the events it starts with (with `run_mark` the `app` event with
+        this run's mark, then the app's `initial_events` and the current value of each `every`).
+        Both are taken under the lock `publish` takes, so no event is in the starting events and
+        in the queue as well, and none falls between them."""
         listener = _Listener(self.max_queued_events)
         with self.events_lock:
+            mark = [{"type": "app", "run": self.run}] if self.run_mark else []
             ticks = (self._tick(make) for _, make, _ in self._tickers)
-            first = [*self.initial_events(), *(event for event in ticks if event is not None)]
+            first = [
+                *mark,
+                *self.initial_events(),
+                *(event for event in ticks if event is not None),
+            ]
             self._listeners.append(listener)
         return listener, first
 
@@ -412,7 +451,7 @@ class _Handler(BaseHTTPRequestHandler):
         result = handler(request)
         if self.headers_sent:  # the handler answered itself, with `request.stream`
             return
-        if isinstance(result, tuple) and len(result) == 3:
+        if isinstance(result, tuple) and len(result) in (3, 4):
             self._send(*result)
         else:
             self._json(200, result)
@@ -463,16 +502,17 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             server.unsubscribe(listener)
 
-    def start_stream(self, status: int, content_type: str, headers: Mapping[str, str] = {}):
-        """The headers of an answer that ends when the connection closes."""
+    def start_stream(
+        self, status: int, content_type: str, headers: Mapping[str, str] | None = None
+    ):
+        """The headers of an answer that ends when the connection closes; `headers` replace the
+        defaults of the same name (`answer_headers`)."""
+        extra = answer_headers(headers)  # before anything is sent: a refusal is a 500 still
         self.headers_sent = True
         self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Cache-Control", "no-cache")
-        for name, value in headers.items():
-            self.send_header(name, value)
-        self.end_headers()
+        self._send_headers(extra)
 
     def _event(self, event: dict):
         self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
@@ -509,17 +549,29 @@ class _Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, data):
         self._send(status, json.dumps(data).encode(), "application/json")
 
-    def _send(self, status: int, payload: bytes, content_type: str):
+    def _send(
+        self,
+        status: int,
+        payload: bytes,
+        content_type: str,
+        headers: Mapping[str, str] | None = None,
+    ):
+        """A whole answer; `headers` replace the defaults of the same name (`answer_headers`)."""
+        extra = answer_headers(headers)  # before anything is sent: a refusal is a 500 still
         self.headers_sent = True
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
+            self._send_headers(extra)
             self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the client went away
+
+    def _send_headers(self, headers: Mapping[str, str]):
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
 
     def log_message(self, *args):
         pass  # requests are not worth a log line on a booth
