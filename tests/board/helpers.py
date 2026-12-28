@@ -17,6 +17,8 @@ from sima_demo_board.server import PageServer
 from sima_demo_board.worker import STATUS_FD
 
 FAKE_PYNEAT = Path(__file__).parent / "fake"  # holds the fake `pyneat` package
+# A time in the library's log format (`sima_demo_board.log.stamp`).
+STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d"
 
 
 class FakeInsight(ThreadingHTTPServer):

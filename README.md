@@ -1355,6 +1355,14 @@ as headers, they fail the request with a 500.
 `PageServer` listens on every IPv4 and, where the board has IPv6, every IPv6 address of the board.
 The board's Python environment is never modified: the base needs nothing installed.
 
+The app's output is its log. `sima_demo_board.log.log(message)` prints a line with the time it was
+written, `2026-12-28T10:15:03+01:00 loaded the detector`: the format of the line `up` writes at
+each start of the log, of setup.log's, of a long board command's and of the GenAI worker's lines,
+so one log reads in one format. `sima_demo_board.log.stamp()` is that time alone. Each time is in
+the zone of the machine that wrote it: a line the host writes (setup.log, the header `up` writes
+into the app's log) carries the host's, a line the board writes (the app's, a long command's
+header) the board's, so two lines of one log may show different offsets for the same moment.
+
 ### A page that connects again
 
 A browser's `EventSource` connects again by itself after a network blip, and the stream then
@@ -1546,7 +1554,8 @@ stop_all([worker])  # sima_demo_board.worker.stop_all, as soon as the app stops
 app's Python (which must import pyneat: the default, `~/pyneat/bin/python`, does), with the app's
 environment (which has `DEMO_LLIMA_STORE`) and `DEMO_LLIMA_MANIFEST` and `DEMO_GENAI_PORT`;
 `options` go to the Supervisor. While it loads, its `waiting` is `loading <served> (<n> of <count>
-models)`, and each load's time goes to the app's log. A model that fails to load or warm up (the
+models)`, and each load's time goes to the app's log, as a line with the time it was written
+(`sima_demo_board.log`). A model that fails to load or warm up (the
 MLA's memory is full, say) ends the worker with an error naming the model; so do a missing
 setting, a manifest that is not one and a Python without pyneat.
 

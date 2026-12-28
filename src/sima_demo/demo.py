@@ -17,7 +17,6 @@ import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
 from types import MappingProxyType
@@ -159,6 +158,7 @@ from sima_demo.steps.page import check_one_page
 from sima_demo.steps.tls import check_page_certificate
 from sima_demo.steps.trees import check_board_trees, check_build_dependencies
 from sima_demo.tools import Tool, ToolContext, check_tools, help_lines
+from sima_demo_board.log import stamp
 
 DEFAULT_PYTHON = "~/pyneat/bin/python"
 # What makes a folder the checkout of a demo without a board app (one with the app has the app).
@@ -882,7 +882,7 @@ class _Session:
         left = False
         not_ready: list[str] = []  # up: the check-only steps that are not ready
         if fix:
-            now = datetime.now().astimezone().isoformat(timespec="seconds")
+            now = stamp()
             on = describe_boards(ctx.boards)
             ctx.log_setup(f"\n--- {now}: ./demo.py {self.args.verb} on {on}")
         for index, step in enumerate(self.demo.steps):
@@ -1233,7 +1233,7 @@ class _Session:
             if record is not None:
                 self._forget()
             instance = f"{int(time.time())}-{os.getpid()}-{secrets.randbelow(1 << 16)}"
-            started = datetime.now().astimezone().isoformat(timespec="seconds")
+            started = stamp()
             kept_records = []
         current = UpRecord(
             instance=instance,

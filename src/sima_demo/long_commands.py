@@ -60,6 +60,7 @@ from sima_demo.safety import (
 from sima_demo.state import StateError
 from sima_demo.steps import StepFailed
 from sima_demo.steps.stamp import board_path
+from sima_demo_board.log import DATE_FORMAT
 
 if TYPE_CHECKING:
     from sima_demo.context import Context
@@ -255,7 +256,7 @@ def _start(ctx: Context, long: _Long, script: str, sha256: str) -> int | None:
             long.write_text(script, sha256),
             f"{long.write(SCRIPT, sha256)} || exit 1",
             f"cd {q(ctx.state_dir)} || exit 1",
-            f"printf '\\n{long.header}\\n' \"$(date '+%F %T')\" >> {q(long.log)} || exit 1",
+            f"printf '\\n{long.header}\\n' \"$(date {q(DATE_FORMAT)})\" >> {q(long.log)} || exit 1",
             f"size=$(stat -c %s -- {q(long.log)}) || exit 1",
             f"{start} 9>&-",  # the wrapper does not hold the lock
             f'i=0; while [ ! -e {pid} ] && [ "$i" -lt {START_TRIES} ]; do '

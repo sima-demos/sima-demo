@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pyneat  # the fake, from tests/board/fake
 import pytest
-from helpers import FAKE_PYNEAT, launch_worker, wait_for
+from helpers import FAKE_PYNEAT, STAMP, launch_worker, wait_for
 
 from sima_demo_board.genai_worker import Model, http_warm, load_manifest, run, supervisor
 
@@ -119,7 +119,9 @@ def test_loads_and_warms_each_model_in_manifest_order(server, capsys):
     ]
     assert warmed == [CHAT, ASR]
     log = capsys.readouterr().out.splitlines()
-    assert [line.split(" in ")[0] for line in log] == ["loaded qwen3-vl-2b", "loaded whisper-small"]
+    loaded = [re.fullmatch(rf"({STAMP}) loaded (\S+) in \d+\.\d s", line) for line in log]
+    assert all(loaded), log  # each line with its time, as the library's log lines have
+    assert [match[2] for match in loaded] == ["qwen3-vl-2b", "whisper-small"]
 
 
 def test_failed_load_reports_error_and_returns_1(server, monkeypatch):

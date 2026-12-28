@@ -42,7 +42,7 @@ from sima_demo.testing import BOARD_ADDRESS, Call, FakeBoard, make_context
 FOLDER = "/home/sima/sima-demo/cats"  # the demo's board folder (copy mode)
 LOGS = f"{FOLDER}/state/logs"
 SCRIPT = "colcon build --packages-up-to 'my pkg' && echo \"done: $HOME\""
-HEADER = b"\n--- 2026-12-16 10:00:00: ./demo.py setup starts build\n"  # a start's log line
+HEADER = b"\n--- 2026-12-16T10:00:00+01:00: ./demo.py setup starts build\n"  # a start's log line
 SUFFIXES = (
     ".exit",
     ".taken",
@@ -131,6 +131,7 @@ class LongBoard:
             return Completed(0, "running\n", "")
         self.exit = self.taken = None  # removed first
         [self.script] = re.findall(r"printf '%s\\n' ([0-9a-f]{64}) > ", call.remote)
+        assert '"$(date +%FT%T%:z)" >> ' in call.remote  # the library's one log format
         self.log += HEADER
         size = len(self.log)
         if self.start_fails is not None:

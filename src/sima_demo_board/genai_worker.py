@@ -20,8 +20,9 @@ llima id (its folder in the store), the name GenAIServer serves it under, and it
 demo's own (a label for the page, a licence): the worker ignores them, `Model.extra` has them.
 
 While it loads, it says `loading <served> (<n> of <count> models)` (the supervisor's `waiting`);
-each load's time goes to the app's log. A model that fails to load or warm up ends it with an
-error naming the model, and the supervisor starts it again.
+each load's time goes to the app's log (a line with its time, `sima_demo_board.log`). A model that
+fails to load or warm up ends it with an error naming the model, and the supervisor starts it
+again.
 """
 
 import io
@@ -39,6 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
 
+from sima_demo_board.log import log
 from sima_demo_board.settings import env_settings
 from sima_demo_board.worker import Supervisor, WorkerSnapshot, emit, status_pipe, stop_event
 
@@ -139,7 +141,7 @@ def run(
             started = time.monotonic()
             server.add_model(str(store / model.id), model.served)
             warm(model)
-            print(f"loaded {model.served} in {time.monotonic() - started:.1f} s", flush=True)
+            log(f"loaded {model.served} in {time.monotonic() - started:.1f} s")
             if stop.is_set():
                 break
         else:
