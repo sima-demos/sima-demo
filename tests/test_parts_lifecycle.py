@@ -788,6 +788,229 @@ def test_a_silent_board_while_waiting_for_started_is_unreachable(world: World):
     assert world.clock.slept >= 300
 
 
+# --- staged start ---------------------------------------------------------------------------------
+
+PLANNER_READY = "[planner-1] planner ready"
+CONTROL_READY = "[control-2] control ready"
+AFTER_STACK = (
+    "restarting the part laptop: the part stack restarts, and laptop never runs beside its start"
+)
+
+
+def said(world: World, line: str) -> bool:
+    return any(entry.endswith(f" {line}") for entry in world.log)
+
+
+def staged_shell_demo(shell: dict[str, str], laptop: list[str] | None = None) -> Demo:
+    """The staged demo whose stack runs `shell["text"]` and whose laptop runs `laptop`, as they
+    are at each up."""
+    stack, gateway = staged_demo().parts
+    stack = replace(stack, run=Command(lambda ctx: shell["text"]))
+    if laptop is not None:
+        gateway = replace(gateway, run=Container(IMAGE, lambda ctx: laptop))
+    return parts_demo([stack, gateway])
+
+
+def test_staged_up_starts_the_laptop_once_the_stack_has_started(world: World):
+    """The planner's ready line (the stack's started check) comes 5 s after the start and the
+    control's only after the laptop's start: up starts the laptop once the planner stayed ready
+    for its hold, and is up only once the control is ready too."""
+    world.never_ready = ("planner", "control")
+    host = world.host()
+    at_run: list[str] = []
+
+    def sleep(seconds: float) -> None:
+        world.clock.sleep(seconds)
+        if world.clock.slept >= 5 and not said(world, PLANNER_READY):
+            assert "docker run" not in world.events
+            world.say(PLANNER_READY)
+        if "docker run" in world.events and not at_run:
+            at_run.extend(world.log)
+            world.say(CONTROL_READY)
+
+    host.sleep = sleep
+    result = world.run(staged_demo(), "up", host=host)
+    assert result.code == 0, result.out + result.err
+    assert world.events == ["start stack", "docker run"]
+    assert any(line.endswith(PLANNER_READY) for line in at_run)
+    assert not any(line.endswith(CONTROL_READY) for line in at_run)  # held back until the run
+    assert said(world, CONTROL_READY)  # up waited for it
+    assert result.lines == [
+        "started the part stack on 192.0.2.68",
+        "started the part laptop on this host",
+        f"the demo is up: {PAGE}",
+    ]
+    assert world.recorded() == [("stack", "board", None), ("laptop", HOST, CONTAINER)]
+
+
+def test_a_stack_that_never_starts_never_starts_the_laptop(world: World):
+    """Review Focus 1: no node says it is ready: up fails at the stack's timeout naming the node
+    of its started check, never starts the laptop and stops the stack again."""
+    world.never_ready = ("planner", "control")
+    result = world.run(staged_demo(), "up")
+    assert result.code == 5, result.out + result.err
+    assert result.err.endswith(
+        "demo.py: the part stack gave no result in 300 s (waiting for the nodes planner): "
+        "./demo.py logs stack\n"
+    )
+    assert "stopping what this up started: stack" in result.err
+    assert world.events == ["start stack", "stop stack (-INT)"]
+    assert world.processes == {} and world.docker.containers == {}
+    assert not world.up_file.exists()
+
+
+def test_a_restarted_stack_takes_the_laptop_with_it(world: World):
+    shell = {"text": "ros2 launch stack.launch"}
+    demo = staged_shell_demo(shell)
+    assert world.run(demo, "up").code == 0
+    shell["text"] = "ros2 launch stack.launch rviz:=false"
+    world.events.clear()
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert result.lines == [
+        "the part stack changed since up started it: stopping the demo",
+        AFTER_STACK,
+        "started the part stack on 192.0.2.68",
+        "started the part laptop on this host",
+        f"the demo is up: {PAGE}",
+    ]
+    assert world.events == ["docker stop", "stop stack (-INT)", "start stack", "docker run"]
+    assert "rviz:=false" in world.started[-1]
+
+
+def test_a_gone_stack_takes_the_laptop_with_it(world: World):
+    """The board rebooted: the stack is gone and the laptop still runs; up stops the laptop
+    before the stack's start and starts it again after."""
+    demo = staged_demo()
+    assert world.run(demo, "up").code == 0
+    world.processes, world.instance = {}, None
+    world.events.clear()
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert result.lines == [
+        "the part stack up started before is gone (./demo.py logs stack): starting it again",
+        AFTER_STACK,
+        "started the part stack on 192.0.2.68",
+        "started the part laptop on this host",
+        f"the demo is up: {PAGE}",
+    ]
+    assert world.events == ["docker stop", "start stack", "docker run"]
+
+
+def test_a_part_kept_but_for_a_part_it_is_after_restarts_beside_a_kept_one(world: World):
+    """A viewer before the staged stack reads no setting and keeps running; the stack reads
+    `rate`: a changed `rate` restarts the stack, and the laptop with it, each with its reason."""
+    stack, laptop = staged_demo().parts
+    viewer = Part("viewer", HOST, Container(IMAGE, ["viewer"]), settings=())
+    demo = parts_demo([viewer, replace(stack, settings=("rate",)), replace(laptop, settings=())])
+    assert world.run(demo, "up").code == 0
+    viewer_id = world.docker.containers["stack-demo-viewer"].id
+    world.events.clear()
+    result = world.run(demo, "up", "--set", "rate=20")
+    assert result.code == 0, result.out + result.err
+    assert result.lines == [
+        "the settings of the part stack changed since up started it: restarting it",
+        AFTER_STACK,
+        "started the part stack on 192.0.2.68",
+        "started the part laptop on this host",
+        f"the demo is up: {PAGE}",
+    ]
+    assert world.events == ["docker stop", "stop stack (-INT)", "start stack", "docker run"]
+    kept = world.docker.containers["stack-demo-viewer"]
+    assert kept.id == viewer_id and kept.running
+    assert [name for name, _, _ in world.recorded()] == ["viewer", "stack", "laptop"]
+
+
+def test_a_changed_laptop_restarts_alone(world: World):
+    """Review Focus 3: `after` works one way: a changed laptop leaves the stack running."""
+    shell = {"text": "ros2 launch stack.launch"}
+    laptop = ["gateway", "--port", "8090"]
+    demo = staged_shell_demo(shell, laptop)
+    assert world.run(demo, "up").code == 0
+    instance = world.instance
+    laptop.append("--verbose")
+    world.events.clear()
+    result = world.run(demo, "up")
+    assert result.code == 0, result.out + result.err
+    assert result.lines == [
+        "the part laptop changed since up started it: restarting it",
+        "started the part laptop on this host",
+        f"the demo is up: {PAGE}",
+    ]
+    assert world.events == ["docker stop", "docker run"]
+    assert world.instance == instance and len(world.started) == 1
+
+
+def test_the_laptop_ending_while_up_waits_for_the_stack_fails_up_at_once(world: World):
+    """The gateway exits after its start while up waits for the stack's control node: up fails
+    at once naming the laptop, not at the stack's timeout, and stops both."""
+    world.never_ready = ("control",)
+    host = world.host()
+
+    def sleep(seconds: float) -> None:
+        world.clock.sleep(seconds)
+        if world.events == ["start stack", "docker run"]:
+            world.docker.containers[CONTAINER].running = False
+
+    host.sleep = sleep
+    result = world.run(staged_demo(), "up", host=host)
+    assert result.code == 5, result.out + result.err
+    assert "the part laptop ended while starting; its last lines:" in result.err
+    assert result.err.endswith("demo.py: up failed (./demo.py logs laptop)\n")
+    assert "stopping what this up started: laptop, stack" in result.err
+    assert world.clock.slept < 300
+    assert world.events == ["start stack", "docker run", "docker stop", "stop stack (-INT)"]
+
+
+def test_the_stacks_ready_wait_counts_from_its_start_not_from_the_laptops(world: World):
+    """The planner says it is ready 20 s in, the control never: the stack's ready wait after the
+    laptop's start still ends 300 s after the stack's start, not 300 s after its started wait."""
+    world.never_ready = ("planner", "control")
+    host = world.host()
+    waited = []  # the clock at each sleep of up's waits, before the roll-back's stops
+
+    def sleep(seconds: float) -> None:
+        world.clock.sleep(seconds)
+        if world.clock.slept >= 20 and not said(world, PLANNER_READY):
+            world.say(PLANNER_READY)
+        if "docker stop" not in world.events:
+            waited.append(world.clock.slept)
+
+    host.sleep = sleep
+    result = world.run(staged_demo(), "up", host=host)
+    assert result.code == 5, result.out + result.err
+    assert result.err == (
+        "stopping what this up started: laptop, stack\n"
+        "demo.py: the part stack gave no result in 300 s (waiting for the nodes control): "
+        "./demo.py logs stack\n"
+    )
+    assert world.events == ["start stack", "docker run", "docker stop", "stop stack (-INT)"]
+    assert waited[-1] == 300  # not 300 s plus the ~23 s of its started wait
+    assert "  waiting for stack: the nodes planner (15 s)" in result.lines  # the started wait
+    assert "  waiting for stack: the nodes control (30 s)" in result.lines  # counted on
+
+
+def test_the_stack_ending_while_up_waits_for_the_laptop_fails_up_at_once(world: World):
+    """The stack's processes vanish while up waits for the gateway's answer: the laptop's wait,
+    watching the stack, fails up at once naming the stack."""
+    host = world.host()
+    host.http_status = lambda url: None  # the gateway never answers
+
+    def sleep(seconds: float) -> None:
+        world.clock.sleep(seconds)
+        if "docker run" in world.events and world.clock.slept >= 10:
+            world.processes, world.instance = {}, None
+
+    host.sleep = sleep
+    result = world.run(staged_demo(), "up", host=host)
+    assert result.code == 5, result.out + result.err
+    assert "the part stack ended while starting; its last lines:" in result.err
+    assert result.err.endswith("demo.py: up failed (./demo.py logs stack)\n")
+    assert "stopping what this up started: laptop, stack" in result.err
+    assert world.clock.slept < 20
+    assert world.events[:3] == ["start stack", "docker run", "docker stop"]
+
+
 # --- down -----------------------------------------------------------------------------------------
 
 

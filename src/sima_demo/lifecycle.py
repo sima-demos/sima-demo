@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from sima_demo.boards import describe, url_host
 from sima_demo.context import Context, demo_code
@@ -307,6 +308,7 @@ def with_restarts(restarts: int) -> str:
 
 
 CHECKS = {"ready": rendered_ready, "started": rendered_started}  # the sets a Watch looks at
+Checks = Literal["ready", "started"]  # their names
 
 
 class Watch:
@@ -317,7 +319,7 @@ class Watch:
     The checks are rendered in the part's context (`rendered_ready`, `rendered_started`): a
     mistake in a function of the demo's raises StepFailed here."""
 
-    def __init__(self, placed: Placed, checks: str = "ready"):
+    def __init__(self, placed: Placed, checks: Checks = "ready"):
         self.placed = placed
         self.checks = CHECKS[checks](placed.ctx, placed.part)
         self._holds = {
@@ -400,7 +402,7 @@ def crash_loop_reason(state: LogState, check: LogLines) -> str:
 def wait_ready(
     placed: Placed,
     *,
-    checks: str = "ready",
+    checks: Checks = "ready",
     since: float | None = None,
     others: Sequence[Placed] = (),
 ) -> None:
